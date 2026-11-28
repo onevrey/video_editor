@@ -1,0 +1,9 @@
+[package]
+name = "video-studio"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.29"
+rfd = "0.15"
+
