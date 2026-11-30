@@ -61,7 +61,6 @@ struct JobConfig {
     subtitle_color: Color32,
     subtitle_outline_color: Color32,
     subtitle_outline: bool,
-    subtitles: Option<PathBuf>,
     auto_subtitles: bool,
 }
 
@@ -83,7 +82,6 @@ struct App {
     video_path: String,
     banner_path: String,
     output_folder: String,
-    subtitle_path: String,
     parts: usize,
     background: BackgroundMode,
     speed: f32,
@@ -93,7 +91,6 @@ struct App {
     text_outline_color: Color32,
     text_outline: bool,
     use_subtitles: bool,
-    auto_subtitles: bool,
     subtitle_color: Color32,
     subtitle_outline_color: Color32,
     subtitle_outline: bool,
@@ -160,7 +157,6 @@ impl App {
             video_path: String::new(),
             banner_path: String::new(),
             output_folder: String::new(),
-            subtitle_path: String::new(),
             parts: 1,
             background: BackgroundMode::Blur,
             speed: 1.0,
@@ -170,7 +166,6 @@ impl App {
             text_outline_color: Color32::BLACK,
             text_outline: true,
             use_subtitles: false,
-            auto_subtitles: false,
             subtitle_color: Color32::WHITE,
             subtitle_outline_color: Color32::BLACK,
             subtitle_outline: true,
@@ -202,9 +197,6 @@ impl App {
             "banner" => dialog
                 .add_filter("Медиафайлы", &["mov", "mp4", "gif", "png", "jpg", "jpeg"])
                 .pick_file(),
-            "subtitle" => dialog
-                .add_filter("Субтитры", &["srt", "ass", "ssa"])
-                .pick_file(),
             _ => None,
         };
         if let Some(path) = selected {
@@ -226,7 +218,6 @@ impl App {
                     self.banner_path = path.to_string_lossy().into_owned();
                     self.load_banner_preview(path);
                 }
-                "subtitle" => self.subtitle_path = path.to_string_lossy().into_owned(),
                 _ => {}
             }
         }
@@ -278,11 +269,6 @@ impl App {
             self.set_log_message("Выберите существующую папку сохранения");
             return;
         }
-        if self.use_subtitles && !self.auto_subtitles && !Path::new(&self.subtitle_path).is_file() {
-            self.set_log_message("Выберите файл субтитров SRT/ASS");
-            return;
-        }
-
         let config = JobConfig {
             input,
             banner: if self.banner_path.trim().is_empty() {
@@ -299,12 +285,7 @@ impl App {
             text_color: self.text_color,
             text_outline_color: self.text_outline_color,
             text_outline: self.text_outline,
-            subtitles: if self.use_subtitles && !self.auto_subtitles {
-                Some(PathBuf::from(self.subtitle_path.trim()))
-            } else {
-                None
-            },
-            auto_subtitles: self.use_subtitles && self.auto_subtitles,
+            auto_subtitles: self.use_subtitles,
             subtitle_color: self.subtitle_color,
             subtitle_outline_color: self.subtitle_outline_color,
             subtitle_outline: self.subtitle_outline,
@@ -628,7 +609,7 @@ impl App {
                 ui,
                 "",
                 "Субтитры",
-                "Файл SRT/ASS или автоматическое распознавание",
+                "Автоматическое распознавание речи",
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.checkbox(
@@ -638,30 +619,6 @@ impl App {
             });
         });
         if self.use_subtitles {
-            ui.horizontal(|ui| {
-                ui.radio_value(
-                    &mut self.auto_subtitles,
-                    false,
-                    RichText::new("Мой файл").color(TEXT),
-                );
-                ui.radio_value(
-                    &mut self.auto_subtitles,
-                    true,
-                    RichText::new("Распознать речь").color(TEXT),
-                );
-            });
-            if self.auto_subtitles {
-                ui.label(
-                    RichText::new("Автораспознавание речи")
-                        .size(10.0)
-                        .color(MUTED),
-                );
-            } else {
-                if path_picker_row(ui, &mut self.subtitle_path, "Файл .srt или .ass…", "Обзор")
-                {
-                    self.choose_file("subtitle");
-                }
-            }
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Цвет субтитров").size(11.0).color(MUTED));
                 color_field(ui, &mut self.subtitle_color, color_picker_position);
@@ -1116,32 +1073,6 @@ fn path_input(
     (clicked, changed)
 }
 
-fn path_picker_row(ui: &mut egui::Ui, value: &mut String, hint: &str, button_label: &str) -> bool {
-    let button_width = button_text_width(
-        ui,
-        button_label,
-        egui::TextStyle::Button.resolve(ui.style()),
-    );
-    let input_width = (ui.available_width() - button_width - ui.spacing().item_spacing.x).max(1.0);
-    let mut clicked = false;
-    ui.horizontal(|ui| {
-        clicked = ui
-            .add_sized(
-                Vec2::new(button_width, ui.spacing().interact_size.y),
-                egui::Button::new(RichText::new(button_label).color(INPUT_TEXT))
-                    .fill(Color32::WHITE),
-            )
-            .clicked();
-        ui.add(
-            egui::TextEdit::singleline(value)
-                .hint_text(RichText::new(hint).color(INPUT_HINT))
-                .text_color(INPUT_TEXT)
-                .desired_width(input_width),
-        );
-    });
-    clicked
-}
-
 fn button_text_width(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 {
     let text_width = ui.fonts(|fonts| {
         fonts
@@ -1161,7 +1092,7 @@ fn color_field(ui: &mut egui::Ui, color: &mut Color32, popup_position: Option<eg
         Vec2::new(24.0, 20.0),
         egui::Button::new("")
             .fill(*color)
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(90, 96, 108)))
+            .stroke(Stroke::NONE)
             .rounding(4.0),
     );
     if response.clicked() {
@@ -1720,7 +1651,7 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
     let count = config.parts.clamp(1, 100);
     let split = count > 1;
     let segment_duration = duration / count as f64;
-    let has_subtitles = config.auto_subtitles || config.subtitles.is_some();
+    let has_subtitles = config.auto_subtitles;
     let footer_bottom = if config.footer.is_empty() {
         1922.0
     } else {
@@ -1829,8 +1760,7 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                 current = with_text;
             }
 
-            let subtitle_source = config.subtitles.as_ref().or(generated_subtitles.as_ref());
-            let subtitle_file = if let Some(subtitle) = subtitle_source {
+            if let Some(subtitle) = generated_subtitles.as_ref() {
                 let extension = subtitle
                     .extension()
                     .and_then(|extension| extension.to_str())
@@ -1838,15 +1768,10 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                     .to_ascii_lowercase();
                 let shifted = workspace.join(format!("subtitles_{index}.{extension}"));
                 shift_subtitle_file(subtitle, &shifted, start, part_duration)?;
-                Some(shifted)
-            } else {
-                None
-            };
-            if let Some(subtitle) = subtitle_file {
                 let with_subs = workspace.join(format!("subtitles_{index}.mp4"));
                 add_subtitles(
                     &current,
-                    &subtitle,
+                    &shifted,
                     &with_subs,
                     &config,
                     &font_path,
