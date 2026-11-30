@@ -1,9 +1,14 @@
 use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke, Vec2};
 use std::{
     fs,
+    fs::OpenOptions,
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        mpsc::{self, Receiver, Sender},
+        Mutex, OnceLock,
+    },
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -21,6 +26,18 @@ const PREVIEW_FRAME_HEIGHT: usize = 480;
 const PREVIEW_TEXT_LINE_LIMIT: usize = 15;
 const HEADER_TEXT_LIMIT: usize = 60;
 const FOOTER_TEXT_LIMIT: usize = 15;
+const SUBTITLE_WRAP_TARGET: usize = 30;
+const SUBTITLE_MAX_LINE: usize = 40;
+const SUBTITLE_LINE_HEIGHT: f64 = 48.0;
+const SUBTITLE_TOP_Y: f64 = 1400.0;
+const MAX_LOG_LINES: usize = 10_000;
+
+struct AppLogger {
+    path: PathBuf,
+    line_count: usize,
+}
+
+static APP_LOGGER: OnceLock<Mutex<Option<AppLogger>>> = OnceLock::new();
 
 #[derive(Clone, Copy, PartialEq)]
 enum BackgroundMode {
@@ -45,7 +62,7 @@ struct JobConfig {
     subtitle_outline_color: Color32,
     subtitle_outline: bool,
     subtitles: Option<PathBuf>,
-    whisper: Option<(PathBuf, PathBuf)>,
+    auto_subtitles: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -55,13 +72,18 @@ struct TextStyle {
     outline: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct SubtitleCue {
+    start: f64,
+    end: f64,
+    text: String,
+}
+
 struct App {
     video_path: String,
     banner_path: String,
     output_folder: String,
     subtitle_path: String,
-    whisper_exe: String,
-    whisper_model: String,
     parts: usize,
     background: BackgroundMode,
     speed: f32,
@@ -129,13 +151,16 @@ impl App {
         );
         let (sender, receiver) = mpsc::channel();
         let media_tools_available = tool_exists("ffmpeg") && tool_exists("ffprobe");
-        Self {
+        let initial_message = if media_tools_available {
+            "Студия готова к работе."
+        } else {
+            "Установите FFmpeg и добавьте ffmpeg/ffprobe в PATH."
+        };
+        let mut app = Self {
             video_path: String::new(),
             banner_path: String::new(),
             output_folder: String::new(),
             subtitle_path: String::new(),
-            whisper_exe: String::new(),
-            whisper_model: String::new(),
             parts: 1,
             background: BackgroundMode::Blur,
             speed: 1.0,
@@ -151,11 +176,7 @@ impl App {
             subtitle_outline: true,
             running: false,
             progress: 0.0,
-            log_message: if media_tools_available {
-                "Студия готова к работе.".into()
-            } else {
-                "Установите FFmpeg и добавьте ffmpeg/ffprobe в PATH.".into()
-            },
+            log_message: String::new(),
             logo,
             preview_texture: None,
             preview_blur_texture: None,
@@ -167,7 +188,9 @@ impl App {
             color_picker_position: None,
             receiver: Some(receiver),
             sender,
-        }
+        };
+        app.set_log_message(initial_message);
+        app
     }
 
     fn choose_file(&mut self, kind: &str) {
@@ -215,24 +238,6 @@ impl App {
         }
     }
 
-    fn choose_whisper(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("whisper.cpp executable", &["exe"])
-            .pick_file()
-        {
-            self.whisper_exe = path.to_string_lossy().into_owned();
-        }
-    }
-
-    fn choose_model(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Whisper model", &["bin", "gguf"])
-            .pick_file()
-        {
-            self.whisper_model = path.to_string_lossy().into_owned();
-        }
-    }
-
     fn clear_video_preview(&mut self) {
         self.preview_generation = self.preview_generation.wrapping_add(1);
         self.preview_texture = None;
@@ -273,14 +278,6 @@ impl App {
             self.set_log_message("Выберите существующую папку сохранения");
             return;
         }
-        if self.use_subtitles
-            && self.auto_subtitles
-            && (!Path::new(&self.whisper_exe).is_file()
-                || !Path::new(&self.whisper_model).is_file())
-        {
-            self.set_log_message("Укажите whisper-cli и файл модели");
-            return;
-        }
         if self.use_subtitles && !self.auto_subtitles && !Path::new(&self.subtitle_path).is_file() {
             self.set_log_message("Выберите файл субтитров SRT/ASS");
             return;
@@ -307,14 +304,7 @@ impl App {
             } else {
                 None
             },
-            whisper: if self.use_subtitles && self.auto_subtitles {
-                Some((
-                    PathBuf::from(self.whisper_exe.trim()),
-                    PathBuf::from(self.whisper_model.trim()),
-                ))
-            } else {
-                None
-            },
+            auto_subtitles: self.use_subtitles && self.auto_subtitles,
             subtitle_color: self.subtitle_color,
             subtitle_outline_color: self.subtitle_outline_color,
             subtitle_outline: self.subtitle_outline,
@@ -380,8 +370,8 @@ impl App {
                                 )
                             });
                         }
-                        Err(_) => {
-                            self.set_log_message("Не удалось создать превью.");
+                        Err(error) => {
+                            self.set_log_message(format!("Не удалось создать превью: {error}"));
                         }
                     }
                 }
@@ -405,8 +395,10 @@ impl App {
                                 egui::TextureOptions::LINEAR,
                             ));
                         }
-                        Err(_) => {
-                            self.set_log_message("Не удалось создать превью баннера.");
+                        Err(error) => {
+                            self.set_log_message(format!(
+                                "Не удалось создать превью баннера: {error}"
+                            ));
                         }
                     }
                 }
@@ -415,7 +407,7 @@ impl App {
         }
     }
 
-    fn draw_main(&mut self, ui: &mut egui::Ui) {
+    fn draw_main(&mut self, ui: &mut egui::Ui, viewport_size: Vec2) {
         ui.horizontal(|ui| {
             ui.add(egui::Image::new((self.logo.id(), Vec2::splat(44.0))));
             ui.add_space(12.0);
@@ -435,7 +427,7 @@ impl App {
         });
         ui.add_space(16.0);
 
-        let available = ui.available_width();
+        let available = viewport_size.x;
         let left_width = (available * 0.58).clamp(360.0, 620.0);
         let right_width = (available - left_width - 12.0).clamp(280.0, 460.0);
         let content_width = left_width + right_width + 12.0;
@@ -446,7 +438,7 @@ impl App {
         ui.horizontal_top(|ui| {
             ui.add_space(horizontal_offset);
             ui.allocate_ui_with_layout(
-                Vec2::new(left_width, ui.available_height()),
+                Vec2::new(left_width, viewport_size.y),
                 Layout::top_down(Align::Min),
                 |ui| {
                     card(ui, |ui| self.draw_media_card(ui));
@@ -459,7 +451,7 @@ impl App {
             );
             ui.add_space(12.0);
             ui.allocate_ui_with_layout(
-                Vec2::new(right_width, ui.available_height()),
+                Vec2::new(right_width, viewport_size.y),
                 Layout::top_down(Align::Min),
                 |ui| {
                     card(ui, |ui| self.draw_preview_card(ui));
@@ -659,19 +651,11 @@ impl App {
                 );
             });
             if self.auto_subtitles {
-                if path_picker_row(ui, &mut self.whisper_exe, "Путь к whisper-cli.exe…", "Обзор")
-                {
-                    self.choose_whisper();
-                }
-                ui.add_space(6.0);
-                if path_picker_row(
-                    ui,
-                    &mut self.whisper_model,
-                    "Путь к модели Whisper…",
-                    "Обзор",
-                ) {
-                    self.choose_model();
-                }
+                ui.label(
+                    RichText::new("Автораспознавание речи")
+                        .size(10.0)
+                        .color(MUTED),
+                );
             } else {
                 if path_picker_row(ui, &mut self.subtitle_path, "Файл .srt или .ass…", "Обзор")
                 {
@@ -692,7 +676,7 @@ impl App {
     }
 
     fn draw_preview_card(&mut self, ui: &mut egui::Ui) {
-        section_title(ui, "", "Предпросмотр", "Вертикальный формат · 9:16");
+        section_title(ui, "", "Предпросмотр", "Вертикальный формат");
         ui.add_space(10.0);
         let (rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 218.0), egui::Sense::hover());
@@ -776,16 +760,9 @@ impl App {
                 icon_color,
             );
         }
-        let banner_rect = self.banner_source_size.map(|source_size| {
-            let banner_size = source_size * (preview.width() / 1080.0);
-            egui::Rect::from_min_size(
-                egui::pos2(
-                    preview.center().x - banner_size.x * 0.5,
-                    preview.bottom() - banner_size.y,
-                ),
-                banner_size,
-            )
-        });
+        let banner_rect = self
+            .banner_source_size
+            .map(|source_size| fitted_banner_preview_rect(screen, source_size));
         if let (Some(texture), Some(banner_rect)) =
             (self.banner_preview_texture.as_ref(), banner_rect)
         {
@@ -895,7 +872,11 @@ impl App {
     }
 
     fn set_log_message(&mut self, message: impl Into<String>) {
-        self.log_message = compact_log_message(&message.into());
+        let message = message.into();
+        self.log_message = compact_log_message(&message);
+        if let Err(error) = append_app_log(&message) {
+            self.log_message = compact_log_message(&format!("Ошибка записи app.log: {error}"));
+        }
     }
 }
 
@@ -909,7 +890,11 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::symmetric(32.0, 18.0)),
             )
             .show(ctx, |ui| {
-                self.draw_main(ui);
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .show_viewport(ui, |ui, viewport| {
+                        self.draw_main(ui, viewport.size());
+                    });
             });
         if self.running || self.preview_loading {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -983,6 +968,76 @@ fn compact_log_message(message: &str) -> String {
         compact.push('…');
     }
     compact
+}
+
+fn append_app_log(message: &str) -> Result<(), String> {
+    let logger = APP_LOGGER.get_or_init(|| Mutex::new(None));
+    let mut logger = logger
+        .lock()
+        .map_err(|_| "не удалось получить доступ к журналу приложения".to_owned())?;
+    if logger.is_none() {
+        let path = std::env::current_dir()
+            .map_err(|error| format!("не удалось определить папку журнала: {error}"))?
+            .join("app.log");
+        let line_count = match fs::File::open(&path) {
+            Ok(file) => {
+                let mut count = 0;
+                for line in BufReader::new(file).lines() {
+                    line.map_err(|error| {
+                        format!("не удалось прочитать {}: {error}", path.display())
+                    })?;
+                    count += 1;
+                }
+                count
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => {
+                return Err(format!("не удалось открыть {}: {error}", path.display()));
+            }
+        };
+        *logger = Some(AppLogger { path, line_count });
+    }
+
+    let logger = logger
+        .as_mut()
+        .ok_or_else(|| "журнал приложения не инициализирован".to_owned())?;
+    if logger.line_count >= MAX_LOG_LINES {
+        let contents = fs::read_to_string(&logger.path)
+            .map_err(|error| format!("не удалось прочитать {}: {error}", logger.path.display()))?;
+        let retained = retain_recent_log_lines(&contents, MAX_LOG_LINES - 1);
+        fs::write(&logger.path, &retained)
+            .map_err(|error| format!("не удалось обновить {}: {error}", logger.path.display()))?;
+        logger.line_count = retained.lines().count();
+    }
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let flattened = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&logger.path)
+        .map_err(|error| format!("не удалось записать {}: {error}", logger.path.display()))?;
+    writeln!(
+        file,
+        "[{}.{:03}] {flattened}",
+        timestamp.as_secs(),
+        timestamp.subsec_millis()
+    )
+    .map_err(|error| format!("не удалось записать {}: {error}", logger.path.display()))?;
+    logger.line_count += 1;
+    Ok(())
+}
+
+fn retain_recent_log_lines(contents: &str, max_lines: usize) -> String {
+    let lines = contents.lines().collect::<Vec<_>>();
+    let first_line = lines.len().saturating_sub(max_lines);
+    let mut retained = lines[first_line..].join("\n");
+    if !retained.is_empty() {
+        retained.push('\n');
+    }
+    retained
 }
 
 fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) -> egui::Rect {
@@ -1665,6 +1720,19 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
     let count = config.parts.clamp(1, 100);
     let split = count > 1;
     let segment_duration = duration / count as f64;
+    let has_subtitles = config.auto_subtitles || config.subtitles.is_some();
+    let footer_bottom = if config.footer.is_empty() {
+        1922.0
+    } else {
+        let banner_dimensions = config
+            .banner
+            .as_ref()
+            .filter(|banner| banner.is_file())
+            .map(|banner| probe_video_dimensions(banner))
+            .transpose()?;
+        footer_bottom_y(banner_dimensions)
+    };
+    let subtitle_top = if has_subtitles { SUBTITLE_TOP_Y } else { 0.0 };
     let workspace = std::env::temp_dir().join(format!(
         "frame-studio-{}-{}",
         std::process::id(),
@@ -1690,6 +1758,15 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
     let result = (|| {
         fs::write(&font_path, include_bytes!("../Rubik.ttf"))
             .map_err(|e| format!("Не удалось подготовить шрифт Rubik: {e}"))?;
+        let generated_subtitles = if config.auto_subtitles {
+            log(tx, "Распознавание речи через Whisper (Python)…".into());
+            Some(transcribe(
+                &config.input,
+                &workspace.join("transcript.srt"),
+            )?)
+        } else {
+            None
+        };
         for index in 0..count {
             let raw = workspace.join(format!("input_{index}.mp4"));
             let start = if split {
@@ -1742,6 +1819,7 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                     &config.header,
                     &config.footer,
                     &font_path,
+                    footer_bottom,
                     TextStyle {
                         color: config.text_color,
                         outline_color: config.text_outline_color,
@@ -1751,10 +1829,8 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                 current = with_text;
             }
 
-            let subtitle_file = if let Some((exe, model)) = &config.whisper {
-                log(tx, "Распознавание речи через whisper.cpp…".into());
-                Some(transcribe(exe, model, &current, &workspace, index)?)
-            } else if let Some(subtitle) = &config.subtitles {
+            let subtitle_source = config.subtitles.as_ref().or(generated_subtitles.as_ref());
+            let subtitle_file = if let Some(subtitle) = subtitle_source {
                 let extension = subtitle
                     .extension()
                     .and_then(|extension| extension.to_str())
@@ -1768,7 +1844,14 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
             };
             if let Some(subtitle) = subtitle_file {
                 let with_subs = workspace.join(format!("subtitles_{index}.mp4"));
-                add_subtitles(&current, &subtitle, &with_subs, &config, &font_path)?;
+                add_subtitles(
+                    &current,
+                    &subtitle,
+                    &with_subs,
+                    &config,
+                    &font_path,
+                    subtitle_top,
+                )?;
                 current = with_subs;
             }
 
@@ -1904,6 +1987,7 @@ fn add_text(
     header: &str,
     footer: &str,
     font_path: &Path,
+    footer_bottom: f64,
     style: TextStyle,
 ) -> Result<(), String> {
     let font_path = escape_filter_path(font_path);
@@ -1912,16 +1996,30 @@ fn add_text(
     let border_width = if style.outline { "3" } else { "0" };
     let mut filters = Vec::new();
     if !header.is_empty() {
-        filters.push(format!(
-            "drawtext=fontfile='{font_path}':text='{}':fontcolor={color}:fontsize=72:x=(w-text_w)/2:y=h*0.06:borderw={border_width}:bordercolor={border_color}",
-            escape_drawtext(header),
-        ));
+        let header_lines = wrap_preview_text(header, PREVIEW_TEXT_LINE_LIMIT, HEADER_TEXT_LIMIT);
+        for (line_index, line) in header_lines.iter().enumerate() {
+            let header_text_path = output.with_extension(format!("header_{line_index}.txt"));
+            fs::write(&header_text_path, line)
+                .map_err(|error| format!("Не удалось подготовить текст заголовка: {error}"))?;
+            let header_text_path = escape_filter_path(&header_text_path);
+            filters.push(format!(
+                "drawtext=fontfile='{font_path}':textfile='{header_text_path}':expansion=none:fontcolor={color}:fontsize=72:x=(w-text_w)/2:y=h*0.06+{line_index}*86.4:borderw={border_width}:bordercolor={border_color}",
+            ));
+        }
     }
     if !footer.is_empty() {
-        filters.push(format!(
-            "drawtext=fontfile='{font_path}':text='{}':fontcolor={color}:fontsize=56:x=(w-text_w)/2:y=h*0.84:borderw={border_width}:bordercolor={border_color}",
-            escape_drawtext(footer),
-        ));
+        let footer_lines = wrap_preview_text(footer, PREVIEW_TEXT_LINE_LIMIT, FOOTER_TEXT_LIMIT);
+        for (line_index, line) in footer_lines.iter().enumerate() {
+            let footer_text_path = output.with_extension(format!("footer_{line_index}.txt"));
+            fs::write(&footer_text_path, line)
+                .map_err(|error| format!("Не удалось подготовить текст подвала: {error}"))?;
+            let footer_text_path = escape_filter_path(&footer_text_path);
+            let lines_below = footer_lines.len() - line_index - 1;
+            filters.push(format!(
+                "drawtext=fontfile='{font_path}':textfile='{footer_text_path}':expansion=none:fontcolor={color}:fontsize=56:x=(w-text_w)/2:y=h*{:.6}-text_h-2-{lines_below}*67.2:borderw={border_width}:bordercolor={border_color}",
+                footer_bottom / 1920.0,
+            ));
+        }
     }
     run_command(
         Command::new("ffmpeg")
@@ -1953,25 +2051,43 @@ fn add_subtitles(
     output: &Path,
     config: &JobConfig,
     font_path: &Path,
+    subtitle_top: f64,
 ) -> Result<(), String> {
-    let file = escape_filter_path(subtitle);
-    let fonts_dir = font_path
-        .parent()
-        .ok_or_else(|| "Не удалось определить папку шрифта Rubik".to_owned())?;
-    let fonts_dir = escape_filter_path(fonts_dir);
-    let outline = if config.subtitle_outline { "3" } else { "0" };
-    let primary_color = color_to_ass(config.subtitle_color);
-    let outline_color = color_to_ass(config.subtitle_outline_color);
-    let filter = format!(
-        "subtitles='{file}':fontsdir='{fonts_dir}':force_style='FontName=Rubik,FontSize=40,PrimaryColour={primary_color},OutlineColour={outline_color},Outline={outline},Alignment=2,MarginV=550'"
-    );
+    let cues = read_subtitle_cues(subtitle)?;
+    if cues.is_empty() {
+        return Err(format!(
+            "В файле субтитров нет распознаваемых реплик: {}",
+            subtitle.display()
+        ));
+    }
+
+    let font_path = escape_filter_path(font_path);
+    let color = color_to_ffmpeg(config.subtitle_color);
+    let outline_color = color_to_ffmpeg(config.subtitle_outline_color);
+    let outline_width = if config.subtitle_outline { "3" } else { "0" };
+    let mut filters = Vec::new();
+    for (cue_index, cue) in cues.iter().enumerate() {
+        let lines = wrap_subtitle_text(&cue.text);
+        for (line_index, line) in lines.iter().enumerate() {
+            let text_path = output.with_extension(format!("subtitle_{cue_index}_{line_index}.txt"));
+            fs::write(&text_path, line)
+                .map_err(|error| format!("Не удалось подготовить текст субтитров: {error}"))?;
+            let text_path = escape_filter_path(&text_path);
+            filters.push(format!(
+                "drawtext=fontfile='{font_path}':textfile='{text_path}':expansion=none:fontcolor={color}:fontsize=40:x=(w-text_w)/2:y={:.1}:borderw={outline_width}:bordercolor={outline_color}:enable='between(t,{:.3},{:.3})'",
+                subtitle_top + line_index as f64 * SUBTITLE_LINE_HEIGHT,
+                cue.start,
+                cue.end,
+            ));
+        }
+    }
     run_command(
         Command::new("ffmpeg")
             .args(["-y", "-i"])
             .arg(input)
             .args([
                 "-vf",
-                &filter,
+                &filters.join(","),
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -1990,17 +2106,128 @@ fn add_subtitles(
     )
 }
 
+fn read_subtitle_cues(subtitle: &Path) -> Result<Vec<SubtitleCue>, String> {
+    let content = fs::read_to_string(subtitle)
+        .map_err(|error| format!("Не удалось прочитать субтитры {}: {error}", subtitle.display()))?;
+    let extension = subtitle
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    match extension.as_str() {
+        "srt" => Ok(parse_srt_cues(&content)),
+        "ass" | "ssa" => Ok(parse_ass_cues(&content)),
+        _ => Err(format!("Неподдерживаемый формат субтитров: {extension}")),
+    }
+}
+
+fn parse_srt_cues(content: &str) -> Vec<SubtitleCue> {
+    let normalized = content.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    normalized
+        .split("\n\n")
+        .filter_map(|block| {
+            let lines = block.lines().collect::<Vec<_>>();
+            let timing_index = lines.iter().position(|line| line.contains("-->"))?;
+            let (start, end) = parse_srt_range(lines[timing_index])?;
+            let text = strip_subtitle_markup(&lines[timing_index + 1..].join("\n"));
+            (!text.trim().is_empty() && end > start).then_some(SubtitleCue { start, end, text })
+        })
+        .collect()
+}
+
+fn parse_ass_cues(content: &str) -> Vec<SubtitleCue> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let dialogue = line.strip_prefix("Dialogue:")?.trim_start();
+            let fields = dialogue.splitn(10, ',').collect::<Vec<_>>();
+            if fields.len() != 10 {
+                return None;
+            }
+            let start = parse_ass_time(fields[1])?;
+            let end = parse_ass_time(fields[2])?;
+            let text = strip_subtitle_markup(fields[9])
+                .replace("\\N", "\n")
+                .replace("\\n", "\n")
+                .replace("\\h", " ");
+            (!text.trim().is_empty() && end > start).then_some(SubtitleCue { start, end, text })
+        })
+        .collect()
+}
+
+fn strip_subtitle_markup(text: &str) -> String {
+    let mut plain_text = String::with_capacity(text.len());
+    let mut in_ass_override = false;
+    let mut in_html_tag = false;
+    for character in text.chars() {
+        match character {
+            '{' if !in_html_tag => in_ass_override = true,
+            '}' if in_ass_override => in_ass_override = false,
+            '<' if !in_ass_override => in_html_tag = true,
+            '>' if in_html_tag => in_html_tag = false,
+            _ if !in_ass_override && !in_html_tag => plain_text.push(character),
+            _ => {}
+        }
+    }
+    plain_text
+}
+
+fn wrap_subtitle_text(text: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_length = 0;
+
+    for paragraph in text.lines() {
+        for word in paragraph.split_whitespace() {
+            let word_length = word.chars().count();
+            if word_length > SUBTITLE_MAX_LINE {
+                if !current.is_empty() {
+                    lines.push(std::mem::take(&mut current));
+                }
+
+                let characters = word.chars().collect::<Vec<_>>();
+                for chunk in characters.chunks(SUBTITLE_WRAP_TARGET) {
+                    lines.push(chunk.iter().collect());
+                }
+                continue;
+            }
+
+            if current.is_empty() {
+                current.push_str(word);
+                current_length = word_length;
+                continue;
+            }
+
+            let combined_length = current_length + 1 + word_length;
+            if combined_length <= SUBTITLE_MAX_LINE {
+                current.push(' ');
+                current.push_str(word);
+                current_length = combined_length;
+            } else {
+                lines.push(std::mem::take(&mut current));
+                current.push_str(word);
+                current_length = word_length;
+            }
+        }
+
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        }
+    }
+
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
 fn color_to_ffmpeg(color: Color32) -> String {
     let [red, green, blue, alpha] = color.to_srgba_unmultiplied();
     format!(
         "0x{red:02X}{green:02X}{blue:02X}@{:.3}",
         alpha as f32 / 255.0
     )
-}
-
-fn color_to_ass(color: Color32) -> String {
-    let [red, green, blue, alpha] = color.to_srgba_unmultiplied();
-    format!("&H{:02X}{blue:02X}{green:02X}{red:02X}", 255 - alpha)
 }
 
 fn speed_up(input: &Path, output: &Path, speed: f32, audio: bool) -> Result<(), String> {
@@ -2031,7 +2258,7 @@ fn add_banner(input: &Path, banner: &Path, output: &Path) -> Result<(), String> 
             .arg(banner)
             .args([
                 "-filter_complex",
-                "[0:v][1:v]overlay=(main_w-overlay_w)/2:main_h-overlay_h:shortest=1[v]",
+                "[1:v]scale=w='min(iw,1080)':h='min(ih,1920)':force_original_aspect_ratio=decrease:force_divisible_by=2[banner];[0:v][banner]overlay=(main_w-overlay_w)/2:main_h-overlay_h:shortest=1[v]",
                 "-map",
                 "[v]",
                 "-map",
@@ -2055,32 +2282,37 @@ fn add_banner(input: &Path, banner: &Path, output: &Path) -> Result<(), String> 
     )
 }
 
-fn transcribe(
-    exe: &Path,
-    model: &Path,
-    input: &Path,
-    workspace: &Path,
-    index: usize,
-) -> Result<PathBuf, String> {
-    let prefix = workspace.join(format!("transcript_{index}"));
+fn transcribe(input: &Path, output: &Path) -> Result<PathBuf, String> {
+    let script = transcription_script_path()?;
     run_command(
-        Command::new(exe)
-            .args(["-m"])
-            .arg(model)
-            .args(["-f"])
-            .arg(input)
-            .args(["-osrt", "-of"])
-            .arg(&prefix),
-        "Распознавание речи whisper.cpp",
+        Command::new("python").arg(script).arg(input).arg(output),
+        "Распознавание речи Whisper через Python",
     )?;
-    let subtitle = prefix.with_extension("srt");
-    if !subtitle.is_file() {
+    if !output.is_file() {
         return Err(format!(
-            "whisper.cpp не создал файл субтитров: {}",
-            subtitle.display()
+            "Python-скрипт Whisper не создал файл субтитров: {}",
+            output.display()
         ));
     }
-    Ok(subtitle)
+    Ok(output.to_path_buf())
+}
+
+fn transcription_script_path() -> Result<PathBuf, String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("Не удалось определить путь приложения: {error}"))?;
+    let executable_script = executable
+        .parent()
+        .ok_or_else(|| "Не удалось определить папку приложения".to_owned())?
+        .join("transcribe.py");
+    if executable_script.is_file() {
+        return Ok(executable_script);
+    }
+
+    let source_script = Path::new(env!("CARGO_MANIFEST_DIR")).join("transcribe.py");
+    if source_script.is_file() {
+        return Ok(source_script);
+    }
+    Err("Не найден transcribe.py (положите его рядом с приложением)".to_owned())
 }
 
 fn shift_subtitle_file(
@@ -2223,6 +2455,31 @@ fn format_ass_time(value: f64) -> String {
     format!("{hours}:{minutes:02}:{seconds:02}.{remainder:02}")
 }
 
+fn footer_bottom_y(banner_dimensions: Option<(usize, usize)>) -> f64 {
+    let banner_height = banner_dimensions
+        .map(|(width, height)| {
+            let scale = (1080.0 / width as f64).min(1920.0 / height as f64).min(1.0);
+            height as f64 * scale
+        })
+        .unwrap_or(0.0);
+    (1920.0 - banner_height + 2.0).max(40.0)
+}
+
+fn fitted_banner_preview_rect(screen: egui::Rect, source_size: Vec2) -> egui::Rect {
+    let output_scale = (1080.0 / source_size.x)
+        .min(1920.0 / source_size.y)
+        .min(1.0);
+    let preview_scale = (screen.width() / 1080.0).min(screen.height() / 1920.0);
+    let banner_size = source_size * (output_scale * preview_scale);
+    egui::Rect::from_min_size(
+        egui::pos2(
+            screen.center().x - banner_size.x * 0.5,
+            screen.bottom() - banner_size.y,
+        ),
+        banner_size,
+    )
+}
+
 fn run_command(command: &mut Command, label: &str) -> Result<(), String> {
     let output = command
         .output()
@@ -2255,18 +2512,6 @@ fn lowercase_first_character(text: &str) -> String {
     result
 }
 
-fn escape_drawtext(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace(':', "\\:")
-        .replace('\'', "\\'")
-        .replace('%', "\\%")
-        .replace(',', "\\,")
-        .replace('[', "\\[")
-        .replace(']', "\\]")
-        .replace('\n', " ")
-}
-
 fn escape_filter_path(path: &Path) -> String {
     path.to_string_lossy()
         .replace('\\', "/")
@@ -2286,10 +2531,10 @@ fn main() -> eframe::Result<()> {
             .with_fullscreen(false)
             .with_decorations(true)
             .with_inner_size([1433.0, 958.0])
-            .with_resizable(false)
+            .with_resizable(true)
             .with_close_button(true)
             .with_minimize_button(true)
-            .with_maximize_button(false)
+            .with_maximize_button(true)
             .with_icon(icon),
         ..Default::default()
     };
@@ -2303,10 +2548,11 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        color_to_ass, color_to_ffmpeg, compact_log_message, lowercase_first_character, shift_ass,
-        shift_srt, wrap_preview_text,
+        color_to_ffmpeg, compact_log_message, fitted_banner_preview_rect, footer_bottom_y,
+        lowercase_first_character, parse_ass_cues, parse_srt_cues, retain_recent_log_lines,
+        shift_ass, shift_srt, wrap_preview_text, wrap_subtitle_text, SubtitleCue, SUBTITLE_TOP_Y,
     };
-    use eframe::egui::Color32;
+    use eframe::egui::{pos2, Color32, Rect, Vec2};
 
     #[test]
     fn compacts_log_messages_to_one_bounded_line() {
@@ -2319,6 +2565,51 @@ mod tests {
         assert_eq!(compact.chars().count(), 181);
         assert!(compact.ends_with('…'));
         assert!(!compact.contains('\n'));
+    }
+
+    #[test]
+    fn retains_the_newest_log_lines_with_a_trailing_newline() {
+        let contents = (1..=10_001)
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let retained = retain_recent_log_lines(&contents, 9_999);
+        let lines = retained.lines().collect::<Vec<_>>();
+
+        assert_eq!(lines.len(), 9_999);
+        assert_eq!(lines.first(), Some(&"3"));
+        assert_eq!(lines.last(), Some(&"10001"));
+        assert!(retained.ends_with('\n'));
+    }
+
+    #[test]
+    fn retains_no_log_lines_when_limit_is_zero() {
+        assert_eq!(retain_recent_log_lines("one\ntwo\n", 0), "");
+    }
+
+    #[test]
+    fn places_footer_above_the_fitted_banner_or_bottom_margin() {
+        assert_eq!(footer_bottom_y(None), 1922.0);
+        assert!((footer_bottom_y(Some((1600, 900))) - 1314.5).abs() < 0.01);
+        assert_eq!(footer_bottom_y(Some((300, 200))), 1722.0);
+    }
+
+    #[test]
+    fn fixes_subtitles_at_fourteen_hundred_pixels_from_the_top() {
+        assert_eq!(SUBTITLE_TOP_Y, 1400.0);
+    }
+
+    #[test]
+    fn preview_banner_fits_without_upscaling_and_stays_bottom_aligned() {
+        let screen = Rect::from_min_max(pos2(10.0, 20.0), pos2(118.0, 212.0));
+
+        let large_banner = fitted_banner_preview_rect(screen, Vec2::new(1600.0, 900.0));
+        assert!((large_banner.width() - 108.0).abs() < 0.01);
+        assert!((large_banner.bottom() - screen.bottom()).abs() < 0.01);
+
+        let small_banner = fitted_banner_preview_rect(screen, Vec2::new(300.0, 200.0));
+        assert!((small_banner.width() - 30.0).abs() < 0.01);
+        assert!((small_banner.bottom() - screen.bottom()).abs() < 0.01);
     }
 
     #[test]
@@ -2347,13 +2638,53 @@ mod tests {
     }
 
     #[test]
-    fn converts_custom_colors_to_ffmpeg_and_ass_formats() {
+    fn wraps_subtitles_at_word_boundaries_and_splits_very_long_words() {
+        assert_eq!(
+            wrap_subtitle_text("123456789012345678901234567890 abcdefghi"),
+            ["123456789012345678901234567890 abcdefghi"]
+        );
+        assert_eq!(
+            wrap_subtitle_text("123456789012345678901234567890 abcdefghij"),
+            ["123456789012345678901234567890", "abcdefghij"]
+        );
+
+        let long_word = "я".repeat(41);
+        let wrapped = wrap_subtitle_text(&long_word);
+        assert_eq!(wrapped, ["я".repeat(30), "я".repeat(11)]);
+    }
+
+    #[test]
+    fn parses_srt_cues_for_plain_text_rendering() {
+        let input = "\u{feff}1\r\n00:00:01,250 --> 00:00:02,750\r\n<i>Привет</i>\r\n\r\n";
+        assert_eq!(
+            parse_srt_cues(input),
+            [SubtitleCue {
+                start: 1.25,
+                end: 2.75,
+                text: "Привет".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn parses_ass_cues_and_strips_ass_style_markup() {
+        let input = "[Events]\nDialogue: 0,0:00:01.20,0:00:03.40,Default,,0,0,0,,{\\i1}Привет\\Nмир{\\i0}";
+        assert_eq!(
+            parse_ass_cues(input),
+            [SubtitleCue {
+                start: 1.2,
+                end: 3.4,
+                text: "Привет\nмир".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn converts_custom_colors_to_ffmpeg_format() {
         let color = Color32::from_rgb(0x12, 0x34, 0x56);
         assert_eq!(color_to_ffmpeg(color), "0x123456@1.000");
-        assert_eq!(color_to_ass(color), "&H00563412");
         let translucent = Color32::from_rgba_unmultiplied(0x10, 0x30, 0x50, 128);
         assert_eq!(color_to_ffmpeg(translucent), "0x113151@0.502");
-        assert_eq!(color_to_ass(translucent), "&H7F513111");
     }
 
     #[test]
