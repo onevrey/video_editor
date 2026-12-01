@@ -2,7 +2,7 @@ use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke, Vec2};
 use std::{
     fs,
     fs::OpenOptions,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -28,9 +28,12 @@ const HEADER_TEXT_LIMIT: usize = 60;
 const FOOTER_TEXT_LIMIT: usize = 15;
 const SUBTITLE_WRAP_TARGET: usize = 30;
 const SUBTITLE_MAX_LINE: usize = 40;
-const SUBTITLE_LINE_HEIGHT: f64 = 48.0;
-const SUBTITLE_TOP_Y: f64 = 1400.0;
+const SUBTITLE_LINE_HEIGHT: f64 = 56.0;
+const SUBTITLE_TOP_Y: f64 = 1360.0;
+const SUBTITLE_BASELINE_OFFSET: f64 = 28.0;
 const MAX_LOG_LINES: usize = 10_000;
+const MAX_PARTS: usize = 100;
+const TRANSCRIBE_PROGRESS_SHARE: f32 = 0.10;
 
 struct AppLogger {
     path: PathBuf,
@@ -51,6 +54,11 @@ struct JobConfig {
     banner: Option<PathBuf>,
     output: PathBuf,
     parts: usize,
+    part_settings: Vec<PartSettings>,
+}
+
+#[derive(Clone)]
+struct PartSettings {
     background: BackgroundMode,
     speed: f32,
     header: String,
@@ -58,10 +66,28 @@ struct JobConfig {
     text_color: Color32,
     text_outline_color: Color32,
     text_outline: bool,
+    use_subtitles: bool,
     subtitle_color: Color32,
     subtitle_outline_color: Color32,
     subtitle_outline: bool,
-    auto_subtitles: bool,
+}
+
+impl Default for PartSettings {
+    fn default() -> Self {
+        Self {
+            background: BackgroundMode::Blur,
+            speed: 1.0,
+            header: String::new(),
+            footer: String::new(),
+            text_color: Color32::WHITE,
+            text_outline_color: Color32::BLACK,
+            text_outline: true,
+            use_subtitles: false,
+            subtitle_color: Color32::WHITE,
+            subtitle_outline_color: Color32::BLACK,
+            subtitle_outline: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -83,17 +109,9 @@ struct App {
     banner_path: String,
     output_folder: String,
     parts: usize,
-    background: BackgroundMode,
-    speed: f32,
-    header: String,
-    footer: String,
-    text_color: Color32,
-    text_outline_color: Color32,
-    text_outline: bool,
-    use_subtitles: bool,
-    subtitle_color: Color32,
-    subtitle_outline_color: Color32,
-    subtitle_outline: bool,
+    part_settings: Vec<PartSettings>,
+    selected_part: usize,
+    log_card_height: Option<f32>,
     running: bool,
     progress: f32,
     logo: egui::TextureHandle,
@@ -116,6 +134,25 @@ enum WorkerMessage {
     Finished(Result<PathBuf, String>),
     PreviewReady(u64, Result<PreviewFrame, String>),
     BannerPreviewReady(u64, Result<BannerPreviewFrame, String>),
+}
+
+struct ProgressReporter<'a> {
+    tx: &'a Sender<WorkerMessage>,
+    value: f32,
+}
+
+impl<'a> ProgressReporter<'a> {
+    fn new(tx: &'a Sender<WorkerMessage>) -> Self {
+        Self { tx, value: 0.0 }
+    }
+
+    fn report(&mut self, value: f32) {
+        let next = value.clamp(0.0, 1.0);
+        if next > self.value {
+            self.value = next;
+            let _ = self.tx.send(WorkerMessage::Progress(next));
+        }
+    }
 }
 
 struct PreviewFrame {
@@ -158,17 +195,9 @@ impl App {
             banner_path: String::new(),
             output_folder: String::new(),
             parts: 1,
-            background: BackgroundMode::Blur,
-            speed: 1.0,
-            header: String::new(),
-            footer: String::new(),
-            text_color: Color32::WHITE,
-            text_outline_color: Color32::BLACK,
-            text_outline: true,
-            use_subtitles: false,
-            subtitle_color: Color32::WHITE,
-            subtitle_outline_color: Color32::BLACK,
-            subtitle_outline: true,
+            part_settings: vec![PartSettings::default()],
+            selected_part: 0,
+            log_card_height: None,
             running: false,
             progress: 0.0,
             log_message: String::new(),
@@ -186,6 +215,40 @@ impl App {
         };
         app.set_log_message(initial_message);
         app
+    }
+
+    fn current_part(&self) -> &PartSettings {
+        let index = self
+            .selected_part
+            .min(self.part_settings.len().saturating_sub(1));
+        &self.part_settings[index]
+    }
+
+    fn current_part_mut(&mut self) -> &mut PartSettings {
+        let index = self
+            .selected_part
+            .min(self.part_settings.len().saturating_sub(1));
+        &mut self.part_settings[index]
+    }
+
+    fn sync_part_settings(&mut self) {
+        self.parts = self.parts.clamp(1, MAX_PARTS);
+        if self.part_settings.is_empty() {
+            self.part_settings.push(PartSettings::default());
+        }
+        let template = self.part_settings[self.part_settings.len() - 1].clone();
+        while self.part_settings.len() < self.parts {
+            self.part_settings.push(template.clone());
+        }
+        self.selected_part = self.selected_part.min(self.parts - 1);
+    }
+
+    fn apply_current_part_to_all(&mut self) {
+        let template = self.current_part().clone();
+        self.sync_part_settings();
+        for settings in self.part_settings.iter_mut().take(self.parts) {
+            *settings = template.clone();
+        }
     }
 
     fn choose_file(&mut self, kind: &str) {
@@ -277,18 +340,17 @@ impl App {
                 Some(PathBuf::from(self.banner_path.trim()))
             },
             output: output_dir,
-            parts: self.parts.clamp(1, 100),
-            background: self.background,
-            speed: self.speed,
-            header: self.header.trim().to_owned(),
-            footer: self.footer.trim().to_owned(),
-            text_color: self.text_color,
-            text_outline_color: self.text_outline_color,
-            text_outline: self.text_outline,
-            auto_subtitles: self.use_subtitles,
-            subtitle_color: self.subtitle_color,
-            subtitle_outline_color: self.subtitle_outline_color,
-            subtitle_outline: self.subtitle_outline,
+            parts: self.parts.clamp(1, MAX_PARTS),
+            part_settings: self
+                .part_settings
+                .iter()
+                .take(self.parts.clamp(1, MAX_PARTS))
+                .map(|settings| PartSettings {
+                    header: settings.header.trim().to_owned(),
+                    footer: settings.footer.trim().to_owned(),
+                    ..settings.clone()
+                })
+                .collect(),
         };
         self.running = true;
         self.progress = 0.0;
@@ -439,7 +501,13 @@ impl App {
                     ui.add_space(10.0);
                     card(ui, |ui| self.draw_queue_card(ui));
                     ui.add_space(10.0);
-                    let log_height = (settings_bottom - ui.cursor().min.y).max(0.0);
+                    let available_log_height = (settings_bottom - ui.cursor().min.y).max(0.0);
+                    let log_height = if self.parts == 1 {
+                        self.log_card_height = Some(available_log_height);
+                        available_log_height
+                    } else {
+                        self.log_card_height.unwrap_or(available_log_height)
+                    };
                     let log_rect =
                         card_with_min_height(ui, log_height, |ui| self.draw_log_card(ui));
                     color_picker_position = Some(egui::pos2(log_rect.left(), subtitle_top));
@@ -502,6 +570,7 @@ impl App {
     fn draw_settings_card(&mut self, ui: &mut egui::Ui) {
         section_title(ui, "", "Обработка", "Формат, нарезка и оформление");
         ui.add_space(8.0);
+        let mut parts = self.parts;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Количество частей").size(11.0).color(MUTED));
             ui.scope(|ui| {
@@ -514,10 +583,10 @@ impl App {
                 visuals.widgets.active.weak_bg_fill = Color32::WHITE;
                 visuals.widgets.open.bg_fill = Color32::WHITE;
                 visuals.widgets.open.weak_bg_fill = Color32::WHITE;
-                ui.add(egui::DragValue::new(&mut self.parts).range(1..=100));
+                ui.add(egui::DragValue::new(&mut parts).range(1..=MAX_PARTS));
             });
             ui.label(
-                RichText::new(if self.parts == 1 {
+                RichText::new(if parts == 1 {
                     "Без нарезки"
                 } else {
                     "Частей на выходе"
@@ -526,7 +595,16 @@ impl App {
                 .color(MUTED),
             );
         });
+        if parts != self.parts {
+            self.parts = parts.clamp(1, MAX_PARTS);
+            self.sync_part_settings();
+        }
+        if self.parts > 1 {
+            self.draw_part_selector(ui);
+        }
+
         let color_picker_position = self.color_picker_position;
+        let part = self.current_part_mut();
         ui.add_space(8.0);
         ui.label(
             RichText::new("Цвет фона")
@@ -534,8 +612,8 @@ impl App {
                 .color(MUTED),
         );
         ui.horizontal(|ui| {
-            selectable_chip(ui, &mut self.background, BackgroundMode::Blur, "Размытие");
-            selectable_chip(ui, &mut self.background, BackgroundMode::Black, "Чёрный");
+            selectable_chip(ui, &mut part.background, BackgroundMode::Blur, "Размытие");
+            selectable_chip(ui, &mut part.background, BackgroundMode::Black, "Чёрный");
         });
         ui.add_space(8.0);
         let speed_value_width = 32.0;
@@ -558,7 +636,7 @@ impl App {
             ui.add_sized(
                 Vec2::new(speed_value_width, 30.0),
                 egui::Label::new(
-                    RichText::new(format!("{:.0}×", self.speed))
+                    RichText::new(format!("{:.0}×", part.speed))
                         .color(TEXT)
                         .strong(),
                 ),
@@ -566,7 +644,7 @@ impl App {
             ui.scope(|ui| {
                 ui.spacing_mut().slider_width = slider_width;
                 ui.add(
-                    egui::Slider::new(&mut self.speed, 1.0..=5.0)
+                    egui::Slider::new(&mut part.speed, 1.0..=5.0)
                         .step_by(1.0)
                         .show_value(false),
                 );
@@ -576,7 +654,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Заголовок").size(11.0).color(MUTED));
             ui.add(
-                egui::TextEdit::singleline(&mut self.header)
+                egui::TextEdit::singleline(&mut part.header)
                     .char_limit(HEADER_TEXT_LIMIT)
                     .hint_text(RichText::new("Текст сверху…").color(INPUT_HINT))
                     .text_color(INPUT_TEXT)
@@ -586,7 +664,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Подвал").size(11.0).color(MUTED));
             ui.add(
-                egui::TextEdit::singleline(&mut self.footer)
+                egui::TextEdit::singleline(&mut part.footer)
                     .char_limit(FOOTER_TEXT_LIMIT)
                     .hint_text(RichText::new("Текст снизу…").color(INPUT_HINT))
                     .text_color(INPUT_TEXT)
@@ -595,45 +673,121 @@ impl App {
         });
         ui.horizontal(|ui| {
             ui.label(RichText::new("Цвет текста").size(11.0).color(MUTED));
-            color_field(ui, &mut self.text_color, color_picker_position);
-            ui.checkbox(&mut self.text_outline, RichText::new("Обводка").color(TEXT));
+            color_field(ui, &mut part.text_color, color_picker_position);
+            ui.checkbox(&mut part.text_outline, RichText::new("Обводка").color(TEXT));
             ui.label(RichText::new("Цвет обводки").size(11.0).color(MUTED));
-            color_field(ui, &mut self.text_outline_color, color_picker_position);
+            color_field(ui, &mut part.text_outline_color, color_picker_position);
+        });
+    }
+
+    fn draw_part_selector(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Настройки части {} из {}",
+                    self.selected_part + 1,
+                    self.parts
+                ))
+                .size(11.0)
+                .color(MUTED),
+            );
+            for index in 0..self.parts {
+                let selected = self.selected_part == index;
+                let button = egui::Button::new(
+                    RichText::new((index + 1).to_string())
+                        .size(11.0)
+                        .color(INPUT_TEXT)
+                        .strong(),
+                )
+                .fill(if selected {
+                    Color32::from_rgb(225, 221, 255)
+                } else {
+                    Color32::WHITE
+                })
+                .rounding(7.0);
+                if ui.add(button).clicked() {
+                    self.selected_part = index;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let button = egui::Button::new(
+                RichText::new("Применить ко всем частям")
+                    .size(11.0)
+                    .color(INPUT_TEXT),
+            )
+            .fill(Color32::WHITE)
+            .rounding(7.0);
+            if ui.add(button).clicked() {
+                self.apply_current_part_to_all();
+            }
+            ui.label(
+                RichText::new("Копирует настройки текущей части во все остальные")
+                    .size(10.0)
+                    .color(MUTED),
+            );
         });
     }
 
     fn draw_subtitle_card(&mut self, ui: &mut egui::Ui) {
         let color_picker_position = self.color_picker_position;
+        let has_several_parts = self.parts > 1;
+        let selected_part = self.selected_part;
+        let use_subtitles = self.current_part().use_subtitles;
         ui.horizontal(|ui| {
             section_title(
                 ui,
                 "",
                 "Субтитры",
-                "Автоматическое распознавание речи",
+                if has_several_parts {
+                    "Автоматическое распознавание речи для выбранной части"
+                } else {
+                    "Автоматическое распознавание речи"
+                },
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.checkbox(
-                    &mut self.use_subtitles,
-                    RichText::new("Добавить").color(TEXT),
-                );
+                let mut enabled = use_subtitles;
+                if ui
+                    .checkbox(&mut enabled, RichText::new("Добавить").color(TEXT))
+                    .changed()
+                {
+                    if let Some(settings) = self.part_settings.get_mut(selected_part) {
+                        settings.use_subtitles = enabled;
+                    }
+                }
             });
         });
-        if self.use_subtitles {
+        if self.current_part().use_subtitles {
+            let part = self.current_part_mut();
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Цвет субтитров").size(11.0).color(MUTED));
-                color_field(ui, &mut self.subtitle_color, color_picker_position);
+                color_field(ui, &mut part.subtitle_color, color_picker_position);
                 ui.checkbox(
-                    &mut self.subtitle_outline,
+                    &mut part.subtitle_outline,
                     RichText::new("Обводка").color(TEXT),
                 );
                 ui.label(RichText::new("Цвет обводки").size(11.0).color(MUTED));
-                color_field(ui, &mut self.subtitle_outline_color, color_picker_position);
+                color_field(ui, &mut part.subtitle_outline_color, color_picker_position);
             });
+        }
+        if has_several_parts {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Часть {} из {}: субтитры настраиваются отдельно для каждой части",
+                    selected_part + 1,
+                    self.parts
+                ))
+                .size(10.0)
+                .color(MUTED),
+            );
         }
     }
 
     fn draw_preview_card(&mut self, ui: &mut egui::Ui) {
         section_title(ui, "", "Предпросмотр", "Вертикальный формат");
+        let part = self.current_part();
         ui.add_space(10.0);
         let (rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 218.0), egui::Sense::hover());
@@ -651,7 +805,7 @@ impl App {
         let screen_rounding = 9.0 * preview_scale;
         ui.painter()
             .rect_filled(screen, screen_rounding, Color32::BLACK);
-        let blur_preview = if self.background == BackgroundMode::Blur {
+        let blur_preview = if part.background == BackgroundMode::Blur {
             self.preview_blur_texture.as_ref()
         } else {
             None
@@ -735,7 +889,7 @@ impl App {
         let font_size = 9.0;
         let line_height = font_size * 1.2;
         let header_lines =
-            wrap_preview_text(&self.header, PREVIEW_TEXT_LINE_LIMIT, HEADER_TEXT_LIMIT);
+            wrap_preview_text(&part.header, PREVIEW_TEXT_LINE_LIMIT, HEADER_TEXT_LIMIT);
         for (index, line) in header_lines.iter().enumerate() {
             paint_preview_text(
                 ui.painter(),
@@ -745,13 +899,29 @@ impl App {
                 ),
                 line,
                 egui::FontId::proportional(font_size),
-                self.text_color,
-                self.text_outline.then_some(self.text_outline_color),
+                part.text_color,
+                part.text_outline.then_some(part.text_outline_color),
+                preview_scale,
+            );
+        }
+        if part.use_subtitles {
+            paint_preview_text(
+                ui.painter(),
+                egui::pos2(
+                    preview.center().x,
+                    screen.top() + screen.height() * (SUBTITLE_TOP_Y as f32 / 1920.0),
+                ),
+                "Субтитры",
+                egui::FontId::proportional(font_size),
+                part.subtitle_color,
+                part
+                    .subtitle_outline
+                    .then_some(part.subtitle_outline_color),
                 preview_scale,
             );
         }
         let footer_lines =
-            wrap_preview_text(&self.footer, PREVIEW_TEXT_LINE_LIMIT, FOOTER_TEXT_LIMIT);
+            wrap_preview_text(&part.footer, PREVIEW_TEXT_LINE_LIMIT, FOOTER_TEXT_LIMIT);
         let footer_bottom = banner_rect
             .map(|rect| rect.top())
             .unwrap_or(screen.bottom())
@@ -766,8 +936,8 @@ impl App {
                 ),
                 line,
                 egui::FontId::proportional(font_size),
-                self.text_color,
-                self.text_outline.then_some(self.text_outline_color),
+                part.text_color,
+                part.text_outline.then_some(part.text_outline_color),
                 preview_scale,
             );
         }
@@ -1648,22 +1818,26 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
         .map_err(|e| format!("Не удалось создать папку экспорта: {e}"))?;
 
     let duration = probe_duration(&config.input)?;
-    let count = config.parts.clamp(1, 100);
+    let count = config.parts.clamp(1, MAX_PARTS);
     let split = count > 1;
     let segment_duration = duration / count as f64;
-    let has_subtitles = config.auto_subtitles;
-    let footer_bottom = if config.footer.is_empty() {
-        1922.0
-    } else {
-        let banner_dimensions = config
-            .banner
-            .as_ref()
-            .filter(|banner| banner.is_file())
-            .map(|banner| probe_video_dimensions(banner))
-            .transpose()?;
-        footer_bottom_y(banner_dimensions)
-    };
-    let subtitle_top = if has_subtitles { SUBTITLE_TOP_Y } else { 0.0 };
+    let part_settings: Vec<PartSettings> = (0..count)
+        .map(|index| {
+            config
+                .part_settings
+                .get(index)
+                .or_else(|| config.part_settings.last())
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    let needs_subtitles = part_settings.iter().any(|settings| settings.use_subtitles);
+    let banner_dimensions = config
+        .banner
+        .as_ref()
+        .filter(|banner| banner.is_file())
+        .map(|banner| probe_video_dimensions(banner))
+        .transpose()?;
     let workspace = std::env::temp_dir().join(format!(
         "frame-studio-{}-{}",
         std::process::id(),
@@ -1686,20 +1860,29 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
         ),
     );
 
+    let mut progress = ProgressReporter::new(tx);
     let result = (|| {
         fs::write(&font_path, include_bytes!("../Rubik.ttf"))
             .map_err(|e| format!("Не удалось подготовить шрифт Rubik: {e}"))?;
-        let generated_subtitles = if config.auto_subtitles {
+        let generated_subtitles = if needs_subtitles {
             log(tx, "Распознавание речи через Whisper (Python)…".into());
-            Some(transcribe(
-                &config.input,
-                &workspace.join("transcript.srt"),
-            )?)
+            let subtitles = transcribe(&config.input, &workspace.join("transcript.srt"))?;
+            log(tx, "Распознавание речи завершено.".into());
+            progress.report(TRANSCRIBE_PROGRESS_SHARE);
+            Some(subtitles)
         } else {
             None
         };
+        let parts_share = 1.0 - if needs_subtitles { TRANSCRIBE_PROGRESS_SHARE } else { 0.0 };
+        let part_span = parts_share / count as f32;
         for index in 0..count {
-            let raw = workspace.join(format!("input_{index}.mp4"));
+            let settings = &part_settings[index];
+            let part_number = index + 1;
+            let part_base = if needs_subtitles {
+                TRANSCRIBE_PROGRESS_SHARE
+            } else {
+                0.0
+            } + index as f32 * part_span;
             let start = if split {
                 index as f64 * segment_duration
             } else {
@@ -1710,80 +1893,202 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
             } else {
                 segment_duration
             };
-            if split {
-                run_command(
-                    Command::new("ffmpeg")
-                        .args(["-y", "-ss"])
-                        .arg(format!("{start:.3}"))
-                        .arg("-i")
-                        .arg(&config.input)
-                        .arg("-t")
-                        .arg(format!("{part_duration:.3}"))
-                        .args(["-c", "copy", "-avoid_negative_ts", "make_zero"])
-                        .arg(&raw),
-                    "Нарезка исходного видео",
-                )?;
-            } else {
-                fs::copy(&config.input, &raw)
-                    .map_err(|e| format!("Не удалось подготовить исходный файл: {e}"))?;
-            }
+
+            let has_header = !settings.header.is_empty();
+            let has_footer = !settings.footer.is_empty();
+            let has_subtitles = settings.use_subtitles && generated_subtitles.is_some();
+            let has_speed = (settings.speed - 1.0).abs() > 0.01;
+            let has_banner = config
+                .banner
+                .as_ref()
+                .map(|banner| banner.is_file())
+                .unwrap_or(false);
+
+            let w_vertical = 50.0f32;
+            let w_header = if has_header { 8.0 } else { 0.0 };
+            let w_footer = if has_footer { 6.0 } else { 0.0 };
+            let w_subtitles = if has_subtitles { 20.0 } else { 0.0 };
+            let w_speed = if has_speed { 8.0 } else { 0.0 };
+            let w_banner = if has_banner { 6.0 } else { 0.0 };
+            let w_save = 2.0f32;
+            let weight_total =
+                w_vertical + w_header + w_footer + w_subtitles + w_speed + w_banner + w_save;
+            let mut part_done = 0.0f32;
 
             let vertical = workspace.join(format!("vertical_{index}.mp4"));
-            convert_vertical(&raw, &vertical, config.background)?;
+            let segment = if split {
+                Some((start, part_duration))
+            } else {
+                None
+            };
             log(
                 tx,
                 format!(
-                    "Фрагмент {}/{}: вертикальный формат готов",
-                    index + 1,
-                    count
+                    "Фрагмент {part_number}/{count}: вертикальный формат, фон — {}…",
+                    background_label(settings.background)
                 ),
             );
-            tx.send(WorkerMessage::Progress(index as f32 / count as f32 * 0.72))
-                .ok();
+            convert_vertical(
+                &config.input,
+                &vertical,
+                settings.background,
+                segment,
+                part_duration,
+                &mut |fraction: f32| {
+                    progress.report(
+                        part_base
+                            + part_span * (part_done + w_vertical / weight_total * fraction),
+                    );
+                },
+            )?;
+            part_done += w_vertical / weight_total;
+            progress.report(part_base + part_span * part_done);
+            log(
+                tx,
+                format!("Фрагмент {part_number}/{count}: вертикальный формат готов"),
+            );
 
             let mut current = vertical;
-            if !config.header.is_empty() || !config.footer.is_empty() {
+            if has_header || has_footer {
+                let footer_bottom = if has_footer {
+                    footer_bottom_y(banner_dimensions)
+                } else {
+                    1922.0
+                };
+                log(
+                    tx,
+                    match (has_header, has_footer) {
+                        (true, true) => format!(
+                            "Фрагмент {part_number}/{count}: накладываю заголовок и подвал…"
+                        ),
+                        (true, false) => {
+                            format!("Фрагмент {part_number}/{count}: накладываю заголовок…")
+                        }
+                        (false, true) => {
+                            format!("Фрагмент {part_number}/{count}: накладываю подвал…")
+                        }
+                        (false, false) => String::new(),
+                    },
+                );
                 let with_text = workspace.join(format!("text_{index}.mp4"));
                 add_text(
                     &current,
                     &with_text,
-                    &config.header,
-                    &config.footer,
+                    &settings.header,
+                    &settings.footer,
                     &font_path,
                     footer_bottom,
                     TextStyle {
-                        color: config.text_color,
-                        outline_color: config.text_outline_color,
-                        outline: config.text_outline,
+                        color: settings.text_color,
+                        outline_color: settings.text_outline_color,
+                        outline: settings.text_outline,
+                    },
+                    part_duration,
+                    &mut |fraction: f32| {
+                        progress.report(
+                            part_base
+                                + part_span
+                                    * (part_done
+                                        + (w_header + w_footer) / weight_total * fraction),
+                        );
                     },
                 )?;
                 current = with_text;
+                if has_header {
+                    part_done += w_header / weight_total;
+                    progress.report(part_base + part_span * part_done);
+                    log(
+                        tx,
+                        format!("Фрагмент {part_number}/{count}: заголовок добавлен"),
+                    );
+                }
+                if has_footer {
+                    part_done += w_footer / weight_total;
+                    progress.report(part_base + part_span * part_done);
+                    log(
+                        tx,
+                        format!("Фрагмент {part_number}/{count}: подвал добавлен"),
+                    );
+                }
             }
 
-            if let Some(subtitle) = generated_subtitles.as_ref() {
-                let extension = subtitle
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .unwrap_or("srt")
-                    .to_ascii_lowercase();
-                let shifted = workspace.join(format!("subtitles_{index}.{extension}"));
-                shift_subtitle_file(subtitle, &shifted, start, part_duration)?;
-                let with_subs = workspace.join(format!("subtitles_{index}.mp4"));
-                add_subtitles(
-                    &current,
-                    &shifted,
-                    &with_subs,
-                    &config,
-                    &font_path,
-                    subtitle_top,
-                )?;
-                current = with_subs;
+            if has_subtitles {
+                if let Some(subtitle) = generated_subtitles.as_ref() {
+                    log(
+                        tx,
+                        format!("Фрагмент {part_number}/{count}: накладываю субтитры…"),
+                    );
+                    let extension = subtitle
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .unwrap_or("srt")
+                        .to_ascii_lowercase();
+                    let shifted = workspace.join(format!("subtitles_{index}.{extension}"));
+                    shift_subtitle_file(subtitle, &shifted, start, part_duration)?;
+                    let with_subs = workspace.join(format!("subtitles_{index}.mp4"));
+                    add_subtitles(
+                        &current,
+                        &shifted,
+                        &with_subs,
+                        TextStyle {
+                            color: settings.subtitle_color,
+                            outline_color: settings.subtitle_outline_color,
+                            outline: settings.subtitle_outline,
+                        },
+                        &font_path,
+                        SUBTITLE_TOP_Y,
+                        part_duration,
+                        &mut |fraction: f32| {
+                            progress.report(
+                                part_base
+                                    + part_span
+                                        * (part_done
+                                            + w_subtitles / weight_total * fraction),
+                            );
+                        },
+                    )?;
+                    current = with_subs;
+                    part_done += w_subtitles / weight_total;
+                    progress.report(part_base + part_span * part_done);
+                    log(
+                        tx,
+                        format!("Фрагмент {part_number}/{count}: субтитры добавлены"),
+                    );
+                }
             }
 
-            if (config.speed - 1.0).abs() > 0.01 {
+            if has_speed {
+                log(
+                    tx,
+                    format!(
+                        "Фрагмент {part_number}/{count}: ускоряю до {:.0}×…",
+                        settings.speed
+                    ),
+                );
                 let sped = workspace.join(format!("speed_{index}.mp4"));
-                speed_up(&current, &sped, config.speed, has_audio(&current)?)?;
+                speed_up(
+                    &current,
+                    &sped,
+                    settings.speed,
+                    has_audio(&current)?,
+                    part_duration / settings.speed as f64,
+                    &mut |fraction: f32| {
+                        progress.report(
+                            part_base
+                                + part_span * (part_done + w_speed / weight_total * fraction),
+                        );
+                    },
+                )?;
                 current = sped;
+                part_done += w_speed / weight_total;
+                progress.report(part_base + part_span * part_done);
+                log(
+                    tx,
+                    format!(
+                        "Фрагмент {part_number}/{count}: скорость {:.0}× применена",
+                        settings.speed
+                    ),
+                );
             }
 
             let file_name = if split {
@@ -1794,11 +2099,36 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
             let final_path = export_dir.join(file_name);
             if let Some(banner) = &config.banner {
                 if banner.is_file() {
-                    add_banner(&current, banner, &final_path)?;
+                    log(
+                        tx,
+                        format!("Фрагмент {part_number}/{count}: накладываю баннер…"),
+                    );
+                    add_banner(
+                        &current,
+                        banner,
+                        &final_path,
+                        part_duration,
+                        &mut |fraction: f32| {
+                            progress.report(
+                                part_base
+                                    + part_span
+                                        * (part_done + w_banner / weight_total * fraction),
+                            );
+                        },
+                    )?;
+                    part_done += w_banner / weight_total;
+                    progress.report(part_base + part_span * part_done);
+                    log(
+                        tx,
+                        format!("Фрагмент {part_number}/{count}: баннер добавлен"),
+                    );
                 } else {
                     log(
                         tx,
-                        format!("Баннер не найден, пропускаю: {}", banner.display()),
+                        format!(
+                            "Фрагмент {part_number}/{count}: баннер не найден, пропускаю: {}",
+                            banner.display()
+                        ),
                     );
                     fs::copy(&current, &final_path)
                         .map_err(|e| format!("Не удалось записать результат: {e}"))?;
@@ -1807,8 +2137,8 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                 fs::copy(&current, &final_path)
                     .map_err(|e| format!("Не удалось записать результат: {e}"))?;
             }
-            tx.send(WorkerMessage::Progress((index + 1) as f32 / count as f32))
-                .ok();
+            part_done += w_save / weight_total;
+            progress.report(part_base + part_span * part_done);
             log(tx, format!("Сохранено: {}", final_path.display()));
         }
         Ok(export_dir.clone())
@@ -1861,7 +2191,14 @@ fn has_audio(input: &Path) -> Result<bool, String> {
     Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
 }
 
-fn convert_vertical(input: &Path, output: &Path, background: BackgroundMode) -> Result<(), String> {
+fn convert_vertical(
+    input: &Path,
+    output: &Path,
+    background: BackgroundMode,
+    segment: Option<(f64, f64)>,
+    expected_duration: f64,
+    on_progress: &mut dyn FnMut(f32),
+) -> Result<(), String> {
     let (source_width, source_height) = probe_video_dimensions(input)?;
     let filter = if source_width < source_height {
         "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[v]"
@@ -1892,17 +2229,29 @@ fn convert_vertical(input: &Path, output: &Path, background: BackgroundMode) -> 
             ),
         }
     };
-    run_command(
-        Command::new("ffmpeg")
-            .args(["-y", "-i"])
+    let mut command = Command::new("ffmpeg");
+    command.arg("-y");
+    if let Some((start, length)) = segment {
+        command
+            .args(["-ss", &format!("{start:.3}")])
+            .arg("-i")
             .arg(input)
-            .args(["-filter_complex", &filter, "-map", "[v]", "-map", "0:a?"])
-            .args([
-                "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p",
-            ])
-            .args(["-c:a", "aac", "-movflags", "+faststart"])
-            .arg(output),
+            .args(["-t", &format!("{length:.3}")]);
+    } else {
+        command.args(["-i"]).arg(input);
+    }
+    command
+        .args(["-filter_complex", &filter, "-map", "[v]", "-map", "0:a?"])
+        .args([
+            "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p",
+        ])
+        .args(["-c:a", "aac", "-movflags", "+faststart"])
+        .arg(output);
+    run_command_with_progress(
+        &mut command,
         "Конвертация в 9:16",
+        expected_duration,
+        on_progress,
     )
 }
 
@@ -1914,6 +2263,8 @@ fn add_text(
     font_path: &Path,
     footer_bottom: f64,
     style: TextStyle,
+    expected_duration: f64,
+    on_progress: &mut dyn FnMut(f32),
 ) -> Result<(), String> {
     let font_path = escape_filter_path(font_path);
     let color = color_to_ffmpeg(style.color);
@@ -1946,37 +2297,42 @@ fn add_text(
             ));
         }
     }
-    run_command(
-        Command::new("ffmpeg")
-            .args(["-y", "-i"])
-            .arg(input)
-            .args(["-vf", &filters.join(",")])
-            .args([
-                "-c:v",
-                "libx264",
-                "-preset",
-                "fast",
-                "-crf",
-                "23",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-movflags",
-                "+faststart",
-            ])
-            .arg(output),
-        "Добавление текста",
-    )
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-y", "-i"])
+        .arg(input)
+        .args(["-vf", &filters.join(",")])
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(output);
+    run_command_with_progress(&mut command, "Добавление текста", expected_duration, on_progress)
+}
+
+fn subtitle_line_baseline(subtitle_top: f64, line_index: usize) -> f64 {
+    subtitle_top + SUBTITLE_BASELINE_OFFSET + line_index as f64 * SUBTITLE_LINE_HEIGHT
 }
 
 fn add_subtitles(
     input: &Path,
     subtitle: &Path,
     output: &Path,
-    config: &JobConfig,
+    style: TextStyle,
     font_path: &Path,
     subtitle_top: f64,
+    expected_duration: f64,
+    on_progress: &mut dyn FnMut(f32),
 ) -> Result<(), String> {
     let cues = read_subtitle_cues(subtitle)?;
     if cues.is_empty() {
@@ -1987,9 +2343,9 @@ fn add_subtitles(
     }
 
     let font_path = escape_filter_path(font_path);
-    let color = color_to_ffmpeg(config.subtitle_color);
-    let outline_color = color_to_ffmpeg(config.subtitle_outline_color);
-    let outline_width = if config.subtitle_outline { "3" } else { "0" };
+    let color = color_to_ffmpeg(style.color);
+    let outline_color = color_to_ffmpeg(style.outline_color);
+    let outline_width = if style.outline { "3" } else { "0" };
     let mut filters = Vec::new();
     for (cue_index, cue) in cues.iter().enumerate() {
         let lines = wrap_subtitle_text(&cue.text);
@@ -1999,35 +2355,39 @@ fn add_subtitles(
                 .map_err(|error| format!("Не удалось подготовить текст субтитров: {error}"))?;
             let text_path = escape_filter_path(&text_path);
             filters.push(format!(
-                "drawtext=fontfile='{font_path}':textfile='{text_path}':expansion=none:fontcolor={color}:fontsize=40:x=(w-text_w)/2:y={:.1}:borderw={outline_width}:bordercolor={outline_color}:enable='between(t,{:.3},{:.3})'",
-                subtitle_top + line_index as f64 * SUBTITLE_LINE_HEIGHT,
+                "drawtext=fontfile='{font_path}':textfile='{text_path}':expansion=none:fontcolor={color}:fontsize=40:x=(w-text_w)/2:y={:.1}:y_align=baseline:borderw={outline_width}:bordercolor={outline_color}:enable='between(t,{:.3},{:.3})'",
+                subtitle_line_baseline(subtitle_top, line_index),
                 cue.start,
                 cue.end,
             ));
         }
     }
-    run_command(
-        Command::new("ffmpeg")
-            .args(["-y", "-i"])
-            .arg(input)
-            .args([
-                "-vf",
-                &filters.join(","),
-                "-c:v",
-                "libx264",
-                "-preset",
-                "fast",
-                "-crf",
-                "23",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-movflags",
-                "+faststart",
-            ])
-            .arg(output),
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-y", "-i"])
+        .arg(input)
+        .args([
+            "-vf",
+            &filters.join(","),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(output);
+    run_command_with_progress(
+        &mut command,
         "Добавление субтитров",
+        expected_duration,
+        on_progress,
     )
 }
 
@@ -2155,7 +2515,14 @@ fn color_to_ffmpeg(color: Color32) -> String {
     )
 }
 
-fn speed_up(input: &Path, output: &Path, speed: f32, audio: bool) -> Result<(), String> {
+fn speed_up(
+    input: &Path,
+    output: &Path,
+    speed: f32,
+    audio: bool,
+    expected_duration: f64,
+    on_progress: &mut dyn FnMut(f32),
+) -> Result<(), String> {
     let mut command = Command::new("ffmpeg");
     command.args(["-y", "-i"]).arg(input);
     if audio {
@@ -2171,40 +2538,45 @@ fn speed_up(input: &Path, output: &Path, speed: f32, audio: bool) -> Result<(), 
         ])
         .args(["-c:a", "aac", "-movflags", "+faststart"])
         .arg(output);
-    run_command(&mut command, "Изменение скорости")
+    run_command_with_progress(&mut command, "Изменение скорости", expected_duration, on_progress)
 }
 
-fn add_banner(input: &Path, banner: &Path, output: &Path) -> Result<(), String> {
-    run_command(
-        Command::new("ffmpeg")
-            .args(["-y", "-i"])
-            .arg(input)
-            .args(["-stream_loop", "-1", "-i"])
-            .arg(banner)
-            .args([
-                "-filter_complex",
-                "[1:v]scale=w='min(iw,1080)':h='min(ih,1920)':force_original_aspect_ratio=decrease:force_divisible_by=2[banner];[0:v][banner]overlay=(main_w-overlay_w)/2:main_h-overlay_h:shortest=1[v]",
-                "-map",
-                "[v]",
-                "-map",
-                "0:a?",
-                "-shortest",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "fast",
-                "-crf",
-                "23",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-movflags",
-                "+faststart",
-            ])
-            .arg(output),
-        "Добавление баннера",
-    )
+fn add_banner(
+    input: &Path,
+    banner: &Path,
+    output: &Path,
+    expected_duration: f64,
+    on_progress: &mut dyn FnMut(f32),
+) -> Result<(), String> {
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-y", "-i"])
+        .arg(input)
+        .args(["-stream_loop", "-1", "-i"])
+        .arg(banner)
+        .args([
+            "-filter_complex",
+            "[1:v]scale=w='min(iw,1080)':h='min(ih,1920)':force_original_aspect_ratio=decrease:force_divisible_by=2[banner];[0:v][banner]overlay=(main_w-overlay_w)/2:main_h-overlay_h:shortest=1[v]",
+            "-map",
+            "[v]",
+            "-map",
+            "0:a?",
+            "-shortest",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(output);
+    run_command_with_progress(&mut command, "Добавление баннера", expected_duration, on_progress)
 }
 
 fn transcribe(input: &Path, output: &Path) -> Result<PathBuf, String> {
@@ -2380,6 +2752,13 @@ fn format_ass_time(value: f64) -> String {
     format!("{hours}:{minutes:02}:{seconds:02}.{remainder:02}")
 }
 
+fn background_label(background: BackgroundMode) -> &'static str {
+    match background {
+        BackgroundMode::Blur => "размытие",
+        BackgroundMode::Black => "чёрный",
+    }
+}
+
 fn footer_bottom_y(banner_dimensions: Option<(usize, usize)>) -> f64 {
     let banner_height = banner_dimensions
         .map(|(width, height)| {
@@ -2413,6 +2792,61 @@ fn run_command(command: &mut Command, label: &str) -> Result<(), String> {
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(format!("{label}: {}", tail(&stderr, 1800)))
+    }
+}
+
+fn run_command_with_progress(
+    command: &mut Command,
+    label: &str,
+    expected_duration: f64,
+    on_progress: &mut dyn FnMut(f32),
+) -> Result<(), String> {
+    if expected_duration <= 0.0 {
+        return run_command(command, label);
+    }
+
+    command
+        .args(["-progress", "pipe:1", "-nostats"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("{label}: не удалось запустить команду: {e}"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{label}: не удалось читать прогресс FFmpeg"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("{label}: не удалось читать ошибки FFmpeg"))?;
+    let stderr_thread = thread::spawn(move || {
+        let mut buffer = String::new();
+        let mut reader = BufReader::new(stderr);
+        let _ = reader.read_to_string(&mut buffer);
+        buffer
+    });
+
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        let Some(value) = line.strip_prefix("out_time_us=") else {
+            continue;
+        };
+        let Ok(micros) = value.trim().parse::<i64>() else {
+            continue;
+        };
+        let fraction = (micros as f64 / 1_000_000.0 / expected_duration) as f32;
+        on_progress(fraction.clamp(0.0, 1.0));
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("{label}: не удалось дождаться FFmpeg: {e}"))?;
+    let stderr = stderr_thread.join().unwrap_or_default();
+    if status.success() {
+        Ok(())
+    } else {
         Err(format!("{label}: {}", tail(&stderr, 1800)))
     }
 }
@@ -2475,7 +2909,9 @@ mod tests {
     use super::{
         color_to_ffmpeg, compact_log_message, fitted_banner_preview_rect, footer_bottom_y,
         lowercase_first_character, parse_ass_cues, parse_srt_cues, retain_recent_log_lines,
-        shift_ass, shift_srt, wrap_preview_text, wrap_subtitle_text, SubtitleCue, SUBTITLE_TOP_Y,
+        shift_ass, shift_srt, subtitle_line_baseline, wrap_preview_text, wrap_subtitle_text,
+        JobConfig, PartSettings, SubtitleCue, WorkerMessage,
+        SUBTITLE_BASELINE_OFFSET, SUBTITLE_LINE_HEIGHT, SUBTITLE_TOP_Y,
     };
     use eframe::egui::{pos2, Color32, Rect, Vec2};
 
@@ -2513,6 +2949,82 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "требует установленный FFmpeg"]
+    fn reports_monotonic_progress_with_step_logs() {
+        use std::process::Command as Cmd;
+
+        let dir = std::env::temp_dir().join(format!("vs-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("progress.mp4");
+        let status = Cmd::new("ffmpeg")
+            .args([
+                "-v", "error", "-y", "-f", "lavfi", "-i",
+                "testsrc2=size=320x240:rate=30:duration=6", "-f", "lavfi", "-i",
+                "sine=frequency=440:duration=6", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-shortest",
+            ])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let settings = PartSettings {
+            header: "ЗАГОЛОВОК".into(),
+            footer: "ПОДВАЛ".into(),
+            speed: 2.0,
+            ..PartSettings::default()
+        };
+        let config = JobConfig {
+            input: source,
+            banner: None,
+            output: dir.clone(),
+            parts: 2,
+            part_settings: vec![settings.clone(), settings],
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let export = super::process_video(config, &tx).unwrap();
+        drop(tx);
+        assert!(export.join("progress_part_1.mp4").is_file());
+
+        let mut last = 0.0f32;
+        let mut values = Vec::new();
+        let mut logs = Vec::new();
+        for message in rx.iter() {
+            match message {
+                WorkerMessage::Progress(value) => {
+                    assert!(
+                        value >= last,
+                        "прогресс пошёл назад: {last} -> {value}"
+                    );
+                    last = value;
+                    values.push(value);
+                }
+                WorkerMessage::Log(line) => logs.push(line),
+                _ => {}
+            }
+        }
+        assert!((last - 1.0).abs() < 1e-6, "финальный прогресс {last}");
+        assert!(values.len() > 8, "слишком мало обновлений: {}", values.len());
+        for expected in [
+            "вертикальный формат, фон",
+            "вертикальный формат готов",
+            "накладываю заголовок и подвал",
+            "заголовок добавлен",
+            "подвал добавлен",
+            "ускоряю до 2×",
+            "скорость 2× применена",
+            "Сохранено:",
+        ] {
+            assert!(
+                logs.iter().any(|line| line.contains(expected)),
+                "нет записи «{expected}» в логах: {logs:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn places_footer_above_the_fitted_banner_or_bottom_margin() {
         assert_eq!(footer_bottom_y(None), 1922.0);
         assert!((footer_bottom_y(Some((1600, 900))) - 1314.5).abs() < 0.01);
@@ -2520,8 +3032,24 @@ mod tests {
     }
 
     #[test]
-    fn fixes_subtitles_at_fourteen_hundred_pixels_from_the_top() {
-        assert_eq!(SUBTITLE_TOP_Y, 1400.0);
+    fn fixes_subtitles_at_thirteen_hundred_sixty_pixels_from_the_top() {
+        assert_eq!(SUBTITLE_TOP_Y, 1360.0);
+    }
+
+    #[test]
+    fn spaces_subtitle_lines_by_a_constant_baseline_distance() {
+        assert_eq!(
+            subtitle_line_baseline(SUBTITLE_TOP_Y, 0),
+            SUBTITLE_TOP_Y + SUBTITLE_BASELINE_OFFSET
+        );
+        assert_eq!(
+            subtitle_line_baseline(SUBTITLE_TOP_Y, 1),
+            SUBTITLE_TOP_Y + SUBTITLE_BASELINE_OFFSET + SUBTITLE_LINE_HEIGHT
+        );
+        assert_eq!(
+            subtitle_line_baseline(SUBTITLE_TOP_Y, 2),
+            SUBTITLE_TOP_Y + SUBTITLE_BASELINE_OFFSET + 2.0 * SUBTITLE_LINE_HEIGHT
+        );
     }
 
     #[test]
