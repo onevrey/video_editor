@@ -1,9 +1,11 @@
 import argparse
+import os
 import sys
 from pathlib import Path
 
 
-MODEL_NAME = "large"
+MODEL_NAME = os.environ.get("WHISPER_MODEL", "large")
+LANGUAGE = os.environ.get("WHISPER_LANGUAGE", "ru")
 
 
 def format_timestamp(seconds: float) -> str:
@@ -40,8 +42,7 @@ def main() -> int:
     model = whisper.load_model(MODEL_NAME)
     result = model.transcribe(
         str(args.input),
-        word_timestamps=True,
-        language="ru",
+        language=LANGUAGE or None,
         task="transcribe",
         temperature=0,
         beam_size=5,
