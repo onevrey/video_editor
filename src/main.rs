@@ -1,5 +1,9 @@
 #![windows_subsystem = "windows"]
+mod process;
+mod zalipalki;
+
 use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke, Vec2};
+use process::hidden_command;
 use std::{
     fs,
     fs::OpenOptions,
@@ -13,6 +17,11 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use zalipalki::render::Renderer as ZalipalkaRenderer;
+use zalipalki::sim::{
+    background_tint, Kind as ZalipalkaKind, Params as ZalipalkaParams, Rng as ZalipalkaRng,
+    Sim as ZalipalkaSim, SQUARE_VIEW_TOP,
+};
 
 const BG: Color32 = Color32::from_rgb(15, 18, 24);
 const PANEL: Color32 = Color32::from_rgb(23, 27, 35);
@@ -22,7 +31,6 @@ const TEXT: Color32 = Color32::from_rgb(235, 239, 247);
 const MUTED: Color32 = Color32::from_rgb(145, 155, 173);
 const INPUT_TEXT: Color32 = Color32::from_rgb(24, 27, 33);
 const INPUT_HINT: Color32 = Color32::from_rgb(95, 101, 112);
-const ERROR: Color32 = Color32::from_rgb(216, 64, 64);
 const PREVIEW_FRAME_WIDTH: usize = 270;
 const PREVIEW_FRAME_HEIGHT: usize = 480;
 const PREVIEW_TEXT_LINE_LIMIT: usize = 15;
@@ -38,6 +46,15 @@ const LOG_KEEP_LINES: usize = 9_000;
 const MAX_PARTS: usize = 100;
 const TRANSCRIBE_PROGRESS_SHARE: f32 = 0.10;
 const PREVIEW_TIMEOUT_SECS: u64 = 20;
+const ZALIPALKA_SIM_SIZE: usize = 337;
+const ZALIPALKA_GIF_SIZE: u32 = 96;
+const ZALIPALKA_OUTPUT_SIZE: u32 = 540;
+const ZALIPALKA_OUTPUT_BOTTOM_MARGIN: f64 = 36.0;
+const ZALIPALKA_WIDTH_SHARE: f32 = 0.50;
+const ZALIPALKA_BOTTOM_MARGIN_SHARE: f32 = 36.0 / 1920.0;
+const ZALIPALKA_FPS: u32 = 30;
+const COLOR_PICKER_GAP: f32 = 17.0;
+const COLOR_PICKER_HEIGHT: f32 = 160.0;
 
 struct AppLogger {
     path: PathBuf,
@@ -62,6 +79,26 @@ struct JobConfig {
 }
 
 #[derive(Clone)]
+struct ZalipalkiSettings {
+    enabled: bool,
+    kind: ZalipalkaKind,
+    params: ZalipalkaParams,
+    palette: usize,
+}
+
+impl Default for ZalipalkiSettings {
+    fn default() -> Self {
+        let kind = ZalipalkaKind::Dome;
+        Self {
+            enabled: false,
+            kind,
+            params: ZalipalkaParams::defaults(kind),
+            palette: zalipalki::preset(kind).palette,
+        }
+    }
+}
+
+#[derive(Clone)]
 struct PartSettings {
     background: BackgroundMode,
     speed: f32,
@@ -74,6 +111,7 @@ struct PartSettings {
     subtitle_color: Color32,
     subtitle_outline_color: Color32,
     subtitle_outline: bool,
+    zalipalki: ZalipalkiSettings,
 }
 
 impl Default for PartSettings {
@@ -90,6 +128,7 @@ impl Default for PartSettings {
             subtitle_color: Color32::WHITE,
             subtitle_outline_color: Color32::BLACK,
             subtitle_outline: true,
+            zalipalki: ZalipalkiSettings::default(),
         }
     }
 }
@@ -99,6 +138,14 @@ struct SubtitleCue {
     start: f64,
     end: f64,
     text: String,
+}
+
+#[derive(Default)]
+struct ZalipalkaGif {
+    frames: Option<Vec<zalipalki::GifFrame>>,
+    texture: Option<egui::TextureHandle>,
+    hover_started: Option<Instant>,
+    uploaded_frame: usize,
 }
 
 struct App {
@@ -122,9 +169,19 @@ struct App {
     preview_deadline: Option<Instant>,
     failed: bool,
     color_picker_position: Option<egui::Pos2>,
+    last_viewport_offset: Vec2,
+    last_viewport_origin: egui::Pos2,
     log_message: String,
     receiver: Option<Receiver<WorkerMessage>>,
     sender: Sender<WorkerMessage>,
+    zalipalka_sim: ZalipalkaSim,
+    zalipalka_renderer: ZalipalkaRenderer,
+    zalipalka_rgba: Vec<u8>,
+    zalipalka_texture: Option<egui::TextureHandle>,
+    zalipalka_preset_textures: Vec<egui::TextureHandle>,
+    zalipalka_gif_receiver: Receiver<(usize, Vec<zalipalki::GifFrame>)>,
+    zalipalka_gifs: Vec<ZalipalkaGif>,
+    zalipalka_built: Option<(usize, ZalipalkaKind, usize, ZalipalkaParams)>,
 }
 
 enum WorkerMessage {
@@ -189,6 +246,48 @@ impl App {
         } else {
             "Установите FFmpeg и добавьте ffmpeg/ffprobe в PATH."
         };
+        let zalipalka_preset_textures = zalipalki::PRESETS
+            .iter()
+            .enumerate()
+            .map(|(index, preset)| {
+                let decoded = image::load_from_memory(zalipalki::still_image(preset.kind))
+                    .expect("Встроенная картинка пресета залипалки должна читаться");
+                let rgba = image::imageops::resize(
+                    &decoded.to_rgba8(),
+                    ZALIPALKA_SIM_SIZE as u32,
+                    ZALIPALKA_SIM_SIZE as u32,
+                    image::imageops::FilterType::Triangle,
+                );
+                let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                    [ZALIPALKA_SIM_SIZE, ZALIPALKA_SIM_SIZE],
+                    rgba.as_raw(),
+                );
+                cc.egui_ctx.load_texture(
+                    format!("zalipalka-preset-{index}"),
+                    color_image,
+                    egui::TextureOptions::LINEAR,
+                )
+            })
+            .collect();
+        let (zalipalka_gif_sender, zalipalka_gif_receiver) = mpsc::channel();
+        for (index, preset) in zalipalki::PRESETS.iter().enumerate() {
+            let sender = zalipalka_gif_sender.clone();
+            let kind = preset.kind;
+            thread::spawn(move || {
+                let frames = zalipalki::decode_gif(kind, ZALIPALKA_GIF_SIZE).unwrap_or_default();
+                let _ = sender.send((index, frames));
+            });
+        }
+        let default_kind = ZalipalkaKind::Dome;
+        let default_params = ZalipalkaParams::defaults(default_kind);
+        let default_palette = zalipalki::preset(default_kind).palette;
+        let zalipalka_sim = ZalipalkaSim::new(default_kind, default_params, default_palette, None);
+        let zalipalka_renderer = ZalipalkaRenderer::new_cropped(
+            ZALIPALKA_SIM_SIZE,
+            ZALIPALKA_SIM_SIZE,
+            background_tint(default_kind, default_palette),
+            SQUARE_VIEW_TOP,
+        );
         let mut app = Self {
             video_path: String::new(),
             banner_path: String::new(),
@@ -211,8 +310,20 @@ impl App {
             preview_deadline: None,
             failed: false,
             color_picker_position: None,
+            last_viewport_offset: Vec2::ZERO,
+            last_viewport_origin: egui::Pos2::ZERO,
             receiver: Some(receiver),
             sender,
+            zalipalka_sim,
+            zalipalka_renderer,
+            zalipalka_rgba: vec![0; ZALIPALKA_SIM_SIZE * ZALIPALKA_SIM_SIZE * 4],
+            zalipalka_texture: None,
+            zalipalka_preset_textures,
+            zalipalka_gif_receiver,
+            zalipalka_gifs: (0..zalipalki::PRESET_COUNT)
+                .map(|_| ZalipalkaGif::default())
+                .collect(),
+            zalipalka_built: None,
         };
         app.set_log_message(initial_message);
         app
@@ -249,6 +360,98 @@ impl App {
         self.sync_part_settings();
         for settings in self.part_settings.iter_mut().take(self.parts) {
             *settings = template.clone();
+        }
+    }
+
+    fn rebuild_zalipalka(&mut self) {
+        let settings = self.current_part().zalipalki.clone();
+        self.zalipalka_sim =
+            ZalipalkaSim::new(settings.kind, settings.params, settings.palette, None);
+        self.zalipalka_renderer = ZalipalkaRenderer::new_cropped(
+            ZALIPALKA_SIM_SIZE,
+            ZALIPALKA_SIM_SIZE,
+            background_tint(settings.kind, settings.palette),
+            SQUARE_VIEW_TOP,
+        );
+        self.zalipalka_texture = None;
+        self.zalipalka_built = Some((
+            self.selected_part,
+            settings.kind,
+            settings.palette,
+            settings.params,
+        ));
+    }
+
+    fn sync_zalipalka(&mut self) {
+        let settings = self.current_part().zalipalki.clone();
+        let Some((part, kind, palette, built_params)) = self.zalipalka_built else {
+            self.rebuild_zalipalka();
+            return;
+        };
+        let structural_change = built_params.count != settings.params.count
+            || built_params.size != settings.params.size
+            || built_params.gap != settings.params.gap
+            || built_params.restart_secs != settings.params.restart_secs;
+        if part != self.selected_part
+            || kind != settings.kind
+            || palette != settings.palette
+            || structural_change
+        {
+            self.rebuild_zalipalka();
+        } else if built_params != settings.params {
+            self.zalipalka_sim.p = settings.params;
+            self.zalipalka_built = Some((part, kind, palette, settings.params));
+        }
+    }
+
+    fn update_zalipalka(&mut self, ctx: &egui::Context) {
+        if !self.current_part().zalipalki.enabled {
+            self.zalipalka_texture = None;
+            return;
+        }
+        self.sync_zalipalka();
+        let dt = ctx.input(|input| input.stable_dt).clamp(0.001, 0.05);
+        self.zalipalka_sim.step(dt);
+        self.zalipalka_renderer.begin(self.zalipalka_sim.p.trail);
+        self.zalipalka_sim.draw(&mut self.zalipalka_renderer);
+        self.zalipalka_renderer.to_rgba(&mut self.zalipalka_rgba);
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [ZALIPALKA_SIM_SIZE, ZALIPALKA_SIM_SIZE],
+            &self.zalipalka_rgba,
+        );
+        match &mut self.zalipalka_texture {
+            Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+            None => {
+                self.zalipalka_texture = Some(ctx.load_texture(
+                    "zalipalka-simulation",
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+    }
+
+    fn poll_zalipalka_gifs(&mut self, ctx: &egui::Context) {
+        while let Ok((index, frames)) = self.zalipalka_gif_receiver.try_recv() {
+            let Some(gif) = self.zalipalka_gifs.get_mut(index) else {
+                continue;
+            };
+            if !frames.is_empty() {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [ZALIPALKA_GIF_SIZE as usize, ZALIPALKA_GIF_SIZE as usize],
+                    &frames[0].rgba,
+                );
+                gif.texture = Some(ctx.load_texture(
+                    format!("zalipalka-gif-{index}"),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+                if gif.hover_started.is_some() {
+                    gif.hover_started = Some(Instant::now());
+                    gif.uploaded_frame = usize::MAX;
+                }
+            }
+            gif.frames = Some(frames);
         }
     }
 
@@ -478,7 +681,23 @@ impl App {
         }
     }
 
-    fn draw_main(&mut self, ui: &mut egui::Ui, viewport_size: Vec2) {
+    fn draw_main(
+        &mut self,
+        ui: &mut egui::Ui,
+        viewport_size: Vec2,
+        viewport_offset: Vec2,
+        viewport_origin: egui::Pos2,
+    ) {
+        let viewport_delta = viewport_origin
+            - self.last_viewport_origin
+            - (viewport_offset - self.last_viewport_offset);
+        if let Some(position) = &mut self.color_picker_position {
+            position.x += viewport_delta.x;
+            position.y += viewport_delta.y;
+        }
+        self.last_viewport_offset = viewport_offset;
+        self.last_viewport_origin = viewport_origin;
+
         ui.horizontal(|ui| {
             ui.add(egui::Image::new((self.logo.id(), Vec2::splat(44.0))));
             ui.add_space(12.0);
@@ -504,8 +723,9 @@ impl App {
         let content_width = left_width + right_width + 12.0;
         let horizontal_offset = ((available - content_width) * 0.5).max(0.0);
         let mut settings_bottom = 0.0;
-        let mut subtitle_top = 0.0;
+        let mut zalipalki_card_height = 0.0;
         let mut color_picker_position = None;
+        let zalipalka_sim_visible = self.current_part().zalipalki.enabled;
         ui.horizontal_top(|ui| {
             ui.add_space(horizontal_offset);
             ui.allocate_ui_with_layout(
@@ -514,10 +734,11 @@ impl App {
                 |ui| {
                     card(ui, |ui| self.draw_media_card(ui));
                     ui.add_space(10.0);
-                    let settings = card(ui, |ui| self.draw_settings_card(ui));
-                    settings_bottom = settings.bottom();
+                    settings_bottom = card(ui, |ui| self.draw_settings_card(ui)).bottom();
                     ui.add_space(10.0);
-                    subtitle_top = card(ui, |ui| self.draw_subtitle_card(ui)).top();
+                    zalipalki_card_height = card(ui, |ui| self.draw_zalipalki_card(ui)).height();
+                    ui.add_space(10.0);
+                    card(ui, |ui| self.draw_subtitle_card(ui));
                 },
             );
             ui.add_space(12.0);
@@ -525,6 +746,7 @@ impl App {
                 Vec2::new(right_width, viewport_size.y),
                 Layout::top_down(Align::Min),
                 |ui| {
+                    let color_picker_open = ui.ctx().memory(|memory| memory.any_popup_open());
                     card(ui, |ui| self.draw_preview_card(ui));
                     ui.add_space(10.0);
                     card(ui, |ui| self.draw_queue_card(ui));
@@ -538,7 +760,21 @@ impl App {
                     };
                     let log_rect =
                         card_with_min_height(ui, log_height, |ui| self.draw_log_card(ui));
-                    color_picker_position = Some(egui::pos2(log_rect.left(), subtitle_top));
+                    let mut sim_bottom = None;
+                    if zalipalka_sim_visible {
+                        ui.add_space(10.0);
+                        sim_bottom = Some(
+                            card_with_min_height(ui, zalipalki_card_height, |ui| {
+                                self.draw_zalipalka_sim_card(ui)
+                            })
+                            .bottom(),
+                        );
+                    }
+                    let picker_y = sim_bottom.unwrap_or(log_rect.bottom()) + COLOR_PICKER_GAP;
+                    color_picker_position = Some(egui::pos2(log_rect.left(), picker_y));
+                    if color_picker_open {
+                        ui.add_space(COLOR_PICKER_GAP + COLOR_PICKER_HEIGHT);
+                    }
                 },
             );
         });
@@ -634,11 +870,7 @@ impl App {
         let color_picker_position = self.color_picker_position;
         let part = self.current_part_mut();
         ui.add_space(8.0);
-        ui.label(
-            RichText::new("Цвет фона")
-                .size(11.0)
-                .color(MUTED),
-        );
+        ui.label(RichText::new("Цвет фона").size(11.0).color(MUTED));
         ui.horizontal(|ui| {
             selectable_chip(ui, &mut part.background, BackgroundMode::Blur, "Размытие");
             selectable_chip(ui, &mut part.background, BackgroundMode::Black, "Чёрный");
@@ -706,6 +938,349 @@ impl App {
             ui.label(RichText::new("Цвет обводки").size(11.0).color(MUTED));
             color_field(ui, &mut part.text_outline_color, color_picker_position);
         });
+    }
+
+    fn draw_zalipalki_card(&mut self, ui: &mut egui::Ui) {
+        let selected_part = self.selected_part;
+        let has_several_parts = self.parts > 1;
+        let mut enabled = self.current_part().zalipalki.enabled;
+        ui.horizontal(|ui| {
+            section_title(
+                ui,
+                "",
+                "Залипалки",
+                if has_several_parts {
+                    "Анимация для выбранной части"
+                } else {
+                    "Анимация поверх видео"
+                },
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .checkbox(&mut enabled, RichText::new("Добавить").color(TEXT))
+                    .changed()
+                {
+                    if let Some(settings) = self.part_settings.get_mut(selected_part) {
+                        settings.zalipalki.enabled = enabled;
+                    }
+                    self.zalipalka_built = None;
+                }
+            });
+        });
+        if !enabled {
+            for gif in &mut self.zalipalka_gifs {
+                gif.hover_started = None;
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Включите залипалку, выберите пресет и настройте анимацию для этой нарезки.",
+                )
+                .size(10.0)
+                .color(MUTED),
+            );
+            if has_several_parts {
+                ui.label(
+                    RichText::new(format!(
+                        "Часть {} из {}: настройки залипалки хранятся отдельно для каждой части.",
+                        selected_part + 1,
+                        self.parts
+                    ))
+                    .size(10.0)
+                    .color(MUTED),
+                );
+            }
+            return;
+        }
+
+        ui.add_space(6.0);
+        let current_kind = self.current_part().zalipalki.kind;
+        let mut chosen = None;
+        let card_width = ((ui.available_width() - 8.0) / zalipalki::PRESET_COUNT as f32).floor();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for (index, preset) in zalipalki::PRESETS.iter().enumerate() {
+                let selected = current_kind == preset.kind;
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::new(card_width, 64.0), egui::Sense::click());
+                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                let hovering = response.hovered();
+                let gif = &mut self.zalipalka_gifs[index];
+                if hovering {
+                    if gif.hover_started.is_none() {
+                        gif.hover_started = Some(Instant::now());
+                        gif.uploaded_frame = usize::MAX;
+                    }
+                    if let Some(frames) = gif.frames.as_ref().filter(|frames| !frames.is_empty()) {
+                        let started = gif.hover_started.unwrap_or_else(Instant::now);
+                        let elapsed = Instant::now().saturating_duration_since(started);
+                        let frame_index = gif_frame_at(frames, elapsed);
+                        if frame_index != gif.uploaded_frame {
+                            let image = egui::ColorImage::from_rgba_unmultiplied(
+                                [ZALIPALKA_GIF_SIZE as usize, ZALIPALKA_GIF_SIZE as usize],
+                                &frames[frame_index].rgba,
+                            );
+                            match &mut gif.texture {
+                                Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                                None => {
+                                    gif.texture = Some(ui.ctx().load_texture(
+                                        format!("zalipalka-gif-{index}"),
+                                        image,
+                                        egui::TextureOptions::LINEAR,
+                                    ))
+                                }
+                            }
+                            gif.uploaded_frame = frame_index;
+                        }
+                    }
+                } else if gif.hover_started.take().is_some() {
+                    gif.uploaded_frame = usize::MAX;
+                }
+                let gif_texture = if hovering {
+                    gif.texture.as_ref().map(|texture| texture.id())
+                } else {
+                    None
+                };
+                let painter = ui.painter();
+                painter.rect_filled(
+                    rect,
+                    9.0,
+                    if selected {
+                        Color32::from_rgb(38, 33, 62)
+                    } else {
+                        PANEL_LIGHT
+                    },
+                );
+                painter.rect_stroke(
+                    rect,
+                    9.0,
+                    Stroke::new(
+                        if selected { 1.6_f32 } else { 1.0_f32 },
+                        if selected {
+                            ACCENT
+                        } else {
+                            Color32::from_rgb(48, 55, 68)
+                        },
+                    ),
+                );
+                let image_rect =
+                    egui::Rect::from_min_size(rect.min + Vec2::splat(6.0), Vec2::splat(52.0));
+                if let Some(texture_id) = gif_texture {
+                    painter.image(
+                        texture_id,
+                        image_rect,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else if let Some(texture) = self.zalipalka_preset_textures.get(index) {
+                    painter.image(
+                        texture.id(),
+                        image_rect,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                painter.text(
+                    egui::pos2(image_rect.right() + 8.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    preset.title,
+                    egui::FontId::proportional(11.0),
+                    if selected { TEXT } else { MUTED },
+                );
+                if response.clicked() {
+                    chosen = Some(preset.kind);
+                }
+            }
+        });
+
+        if let Some(kind) = chosen {
+            if kind != current_kind {
+                let palette = zalipalki::preset(kind).palette;
+                if let Some(settings) = self.part_settings.get_mut(selected_part) {
+                    settings.zalipalki.kind = kind;
+                    settings.zalipalki.palette = palette;
+                    settings.zalipalki.params = ZalipalkaParams::defaults(kind);
+                }
+                self.zalipalka_built = None;
+            }
+        }
+
+        let kind = self.current_part().zalipalki.kind;
+        let mut params = self.current_part().zalipalki.params;
+        let before = params;
+        let mut changed = false;
+
+        let (count_min, count_max) = kind.count_range();
+        let mut count = params.count as f32;
+        let count_label = match kind {
+            ZalipalkaKind::Dome => "Количество шариков",
+            ZalipalkaKind::Coil => "Количество колец",
+        };
+        if zalipalka_slider(
+            ui,
+            count_label,
+            &mut count,
+            count_min as f32,
+            count_max as f32,
+            0,
+        ) {
+            params.count = count.round() as u32;
+            changed = true;
+        }
+        if kind == ZalipalkaKind::Coil
+            && zalipalka_slider(ui, "Размер дырок", &mut params.gap, 0.5, 1.0, 2)
+        {
+            changed = true;
+        }
+        if kind == ZalipalkaKind::Dome
+            && zalipalka_slider(ui, "Размер шариков", &mut params.size, 2.0, 34.0, 1)
+        {
+            changed = true;
+        }
+        if zalipalka_slider(ui, "Гравитация", &mut params.gravity, 0.0, 3500.0, 0) {
+            changed = true;
+        }
+        if zalipalka_slider(ui, "Скорость", &mut params.speed, 0.2, 2.0, 2) {
+            changed = true;
+        }
+        if zalipalka_slider(ui, "След", &mut params.trail, 0.0, 0.95, 2) {
+            changed = true;
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Перезапуск").size(11.0).color(MUTED));
+            for value in [30_u32, 60, 90, 120] {
+                let selected = params.restart_secs == value;
+                let mut button = egui::Button::new(
+                    RichText::new(format!("{value} с"))
+                        .size(11.0)
+                        .color(INPUT_TEXT),
+                )
+                .fill(Color32::WHITE)
+                .rounding(7.0);
+                if selected {
+                    button = button.stroke(Stroke::new(1.5_f32, ACCENT));
+                }
+                if ui.add(button).clicked() {
+                    params.restart_secs = value;
+                    changed = true;
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        let button_padding = ui.spacing().button_padding.x;
+        let minimum_button_width = ui.spacing().interact_size.x;
+        let random_button_width = ui
+            .fonts(|fonts| {
+                fonts
+                    .layout_no_wrap(
+                        "Рандом".to_owned(),
+                        egui::FontId::proportional(11.0),
+                        INPUT_TEXT,
+                    )
+                    .size()
+                    .x
+                    + 2.0 * button_padding
+            })
+            .max(minimum_button_width);
+        let default_button_width = ui
+            .fonts(|fonts| {
+                fonts
+                    .layout_no_wrap(
+                        "По умолчанию".to_owned(),
+                        egui::FontId::proportional(11.0),
+                        INPUT_TEXT,
+                    )
+                    .size()
+                    .x
+                    + 2.0 * button_padding
+            })
+            .max(minimum_button_width);
+        let buttons_width =
+            random_button_width + ui.spacing().item_spacing.x + default_button_width;
+        ui.horizontal(|ui| {
+            ui.add_space(((ui.available_width() - buttons_width) * 0.5).max(0.0));
+            let random_button =
+                egui::Button::new(RichText::new("Рандом").size(11.0).color(INPUT_TEXT))
+                    .fill(Color32::WHITE)
+                    .rounding(7.0);
+            if ui.add(random_button).clicked() {
+                let seed = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|duration| duration.as_nanos() as u64)
+                    .unwrap_or(42);
+                let mut rng = ZalipalkaRng::new(seed);
+                zalipalki::randomize_params(&mut params, kind, &mut rng);
+                changed = true;
+            }
+            let default_button =
+                egui::Button::new(RichText::new("По умолчанию").size(11.0).color(INPUT_TEXT))
+                    .fill(Color32::WHITE)
+                    .rounding(7.0);
+            if ui.add(default_button).clicked() {
+                params = ZalipalkaParams::defaults(kind);
+                changed = true;
+            }
+        });
+
+        if changed {
+            let structural = before.count != params.count
+                || before.size != params.size
+                || before.gap != params.gap
+                || before.restart_secs != params.restart_secs;
+            if let Some(settings) = self.part_settings.get_mut(selected_part) {
+                settings.zalipalki.params = params;
+            }
+            if structural {
+                self.zalipalka_built = None;
+            }
+        }
+
+        if has_several_parts {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Настройки залипалки части {} из {}",
+                    selected_part + 1,
+                    self.parts
+                ))
+                .size(10.0)
+                .color(MUTED),
+            );
+        }
+    }
+
+    fn draw_zalipalka_sim_card(&mut self, ui: &mut egui::Ui) {
+        section_title(
+            ui,
+            "",
+            "Симуляция залипалки",
+            "Живой предпросмотр выбранного пресета",
+        );
+        ui.add_space(8.0);
+        let width = ui.available_width();
+        let side = (width.min(ZALIPALKA_SIM_SIZE as f32).max(120.0) - 3.0).max(120.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, side), egui::Sense::hover());
+        let square = egui::Rect::from_center_size(rect.center(), Vec2::splat(side));
+        ui.painter()
+            .rect_filled(square, 10.0, Color32::from_rgb(10, 12, 16));
+        if let Some(texture) = &self.zalipalka_texture {
+            paint_clipped_texture(
+                ui,
+                texture,
+                square,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                square,
+                10.0,
+            );
+        }
+        ui.painter().rect_stroke(
+            square,
+            10.0,
+            Stroke::new(1.0_f32, Color32::from_rgb(48, 55, 68)),
+        );
     }
 
     fn draw_part_selector(&mut self, ui: &mut egui::Ui) {
@@ -899,6 +1474,20 @@ impl App {
                 icon_color,
             );
         }
+        if part.zalipalki.enabled {
+            let preset_index = zalipalki::preset_index(part.zalipalki.kind);
+            if let Some(texture) = self.zalipalka_preset_textures.get(preset_index) {
+                let zalipalka_rect = zalipalka_preview_rect(screen);
+                paint_clipped_texture(
+                    ui,
+                    texture,
+                    zalipalka_rect,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                    screen,
+                    0.0,
+                );
+            }
+        }
         let banner_rect = self
             .banner_source_size
             .map(|source_size| fitted_banner_preview_rect(screen, source_size));
@@ -942,9 +1531,7 @@ impl App {
                 "Субтитры",
                 egui::FontId::proportional(font_size),
                 part.subtitle_color,
-                part
-                    .subtitle_outline
-                    .then_some(part.subtitle_outline_color),
+                part.subtitle_outline.then_some(part.subtitle_outline_color),
                 preview_scale,
             );
         }
@@ -982,12 +1569,10 @@ impl App {
     fn draw_queue_card(&mut self, ui: &mut egui::Ui) {
         section_title(ui, "", "Экспорт", "Обработка выполняется в фоне");
         ui.add_space(8.0);
-        let fill = if self.failed { ERROR } else { ACCENT };
         let progress = ui.add(
             egui::ProgressBar::new(self.progress)
                 .desired_height(28.0)
-                .fill(fill)
-                .animate(self.running),
+                .fill(ACCENT),
         );
         let progress_label = if self.failed {
             "Ошибка".to_owned()
@@ -1024,12 +1609,14 @@ impl App {
         section_title(ui, "", "Журнал", "");
         ui.add_space(8.0);
         let status = lowercase_first_character(&self.log_message);
-        ui.add(egui::Label::new(
-            RichText::new(format!("Статус текущей сессии: {status}"))
-                .size(10.0)
-                .color(MUTED),
-        )
-        .truncate());
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("Статус текущей сессии: {status}"))
+                    .size(10.0)
+                    .color(MUTED),
+            )
+            .truncate(),
+        );
     }
 
     fn set_log_message(&mut self, message: impl Into<String>) {
@@ -1045,6 +1632,8 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker(ctx);
         self.check_preview_timeout();
+        self.poll_zalipalka_gifs(ctx);
+        self.update_zalipalka(ctx);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -1055,10 +1644,28 @@ impl eframe::App for App {
                 egui::ScrollArea::both()
                     .auto_shrink([false, false])
                     .show_viewport(ui, |ui, viewport| {
-                        self.draw_main(ui, viewport.size());
+                        self.draw_main(
+                            ui,
+                            viewport.size(),
+                            viewport.min.to_vec2(),
+                            ui.clip_rect().min,
+                        );
                     });
             });
         if self.running || self.preview_loading {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if self.current_part().zalipalki.enabled {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        if self
+            .zalipalka_gifs
+            .iter()
+            .any(|gif| gif.hover_started.is_some())
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        if self.zalipalka_gifs.iter().any(|gif| gif.frames.is_none()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
@@ -1308,6 +1915,7 @@ fn color_field(ui: &mut egui::Ui, color: &mut Color32, popup_position: Option<eg
         let popup_response = egui::Area::new(popup_id)
             .kind(egui::UiKind::Picker)
             .order(egui::Order::Foreground)
+            .constrain(false)
             .fixed_pos(popup_position.unwrap_or(response.rect.max))
             .show(ui.ctx(), |ui| {
                 ui.spacing_mut().slider_width = 180.0;
@@ -1409,6 +2017,83 @@ fn paint_hue_picker(ui: &egui::Ui, rect: egui::Rect, hue: f32, selected_color: C
         rect.height() * 0.5,
         selected_color,
     );
+}
+
+fn gif_frame_at(frames: &[zalipalki::GifFrame], elapsed: Duration) -> usize {
+    let total: Duration = frames.iter().map(|frame| frame.delay).sum();
+    let total_nanos = total.as_nanos();
+    if total_nanos == 0 {
+        return 0;
+    }
+    let mut remaining = Duration::from_nanos((elapsed.as_nanos() % total_nanos) as u64);
+    for (index, frame) in frames.iter().enumerate() {
+        if remaining < frame.delay {
+            return index;
+        }
+        remaining -= frame.delay;
+    }
+    0
+}
+
+fn zalipalka_slider(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    decimals: usize,
+) -> bool {
+    let width = ui.available_width();
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(width, 32.0), egui::Sense::click_and_drag());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let track = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), rect.bottom() - 6.0),
+        egui::pos2(rect.right(), rect.bottom() - 2.0),
+    );
+    let mut changed = false;
+    if response.dragged() || response.clicked() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            let t = ((pointer.x - track.left()) / track.width()).clamp(0.0, 1.0);
+            let mut next = min + t * (max - min);
+            if decimals == 0 {
+                next = next.round();
+            }
+            *value = next.clamp(min, max);
+            changed = true;
+        }
+    }
+    let t = ((*value - min) / (max - min)).clamp(0.0, 1.0);
+    let painter = ui.painter();
+    painter.text(
+        egui::pos2(rect.left(), rect.top()),
+        egui::Align2::LEFT_TOP,
+        label,
+        egui::FontId::proportional(10.5),
+        MUTED,
+    );
+    painter.text(
+        egui::pos2(rect.right(), rect.top()),
+        egui::Align2::RIGHT_TOP,
+        format!("{:.*}", decimals, *value),
+        egui::FontId::monospace(10.5),
+        TEXT,
+    );
+    painter.rect_filled(track, 2.0, PANEL_LIGHT);
+    painter.rect_filled(
+        egui::Rect::from_min_max(
+            track.min,
+            egui::pos2(track.left() + track.width() * t, track.bottom()),
+        ),
+        2.0,
+        ACCENT,
+    );
+    painter.circle_filled(
+        egui::pos2(track.left() + track.width() * t, track.center().y),
+        5.0,
+        ACCENT,
+    );
+    changed
 }
 
 fn selectable_chip(
@@ -1700,7 +2385,10 @@ fn paint_spaced_text(
     font: egui::FontId,
     color: Color32,
 ) {
-    let glyphs: Vec<String> = text.chars().map(|character| character.to_string()).collect();
+    let glyphs: Vec<String> = text
+        .chars()
+        .map(|character| character.to_string())
+        .collect();
     let glyph_widths: Vec<f32> = glyphs
         .iter()
         .map(|glyph| {
@@ -1711,8 +2399,8 @@ fn paint_spaced_text(
         })
         .collect();
     let letter_spacing = 2.5;
-    let total_width = glyph_widths.iter().sum::<f32>()
-        + letter_spacing * glyphs.len().saturating_sub(1) as f32;
+    let total_width =
+        glyph_widths.iter().sum::<f32>() + letter_spacing * glyphs.len().saturating_sub(1) as f32;
     let mut x = center.x - total_width * 0.5;
 
     for (glyph, width) in glyphs.iter().zip(glyph_widths) {
@@ -1729,7 +2417,7 @@ fn paint_spaced_text(
 }
 
 fn probe_video_dimensions(input: &Path) -> Result<(usize, usize), String> {
-    let output = Command::new("ffprobe")
+    let output = hidden_command("ffprobe")
         .args([
             "-v",
             "error",
@@ -1792,7 +2480,7 @@ fn decode_preview_rgba(
         .checked_mul(height)
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or_else(|| "слишком большой размер кадра превью".to_owned())?;
-    let mut command = Command::new("ffmpeg");
+    let mut command = hidden_command("ffmpeg");
     command
         .args(["-v", "error", "-ss", timestamp, "-i"])
         .arg(input);
@@ -1833,7 +2521,7 @@ fn decode_preview_rgba(
 }
 
 fn tool_exists(name: &str) -> bool {
-    Command::new(name)
+    hidden_command(name)
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1930,7 +2618,12 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
             Vec::new()
         };
 
-        let parts_share = 1.0 - if needs_subtitles { TRANSCRIBE_PROGRESS_SHARE } else { 0.0 };
+        let parts_share = 1.0
+            - if needs_subtitles {
+                TRANSCRIBE_PROGRESS_SHARE
+            } else {
+                0.0
+            };
         let part_span = parts_share / count as f32;
         for index in 0..count {
             let settings = &part_settings[index];
@@ -1987,9 +2680,7 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                 if clipped_cues.is_empty() {
                     log(
                         tx,
-                        format!(
-                            "Фрагмент {part_number}/{count}: реплик нет — субтитры пропускаю"
-                        ),
+                        format!("Фрагмент {part_number}/{count}: реплик нет — субтитры пропускаю"),
                     );
                 } else {
                     log(
@@ -2031,12 +2722,46 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
             } else {
                 1922.0
             };
+            let zalipalka_overlay = if settings.zalipalki.enabled {
+                log(
+                    tx,
+                    format!(
+                        "Фрагмент {part_number}/{count}: рисую залипалку «{}» на всю нарезку…",
+                        zalipalki::preset(settings.zalipalki.kind).title
+                    ),
+                );
+                let path = part_workspace.join("zalipalka.mp4");
+                zalipalki::export::render_clip(
+                    &path,
+                    settings.zalipalki.kind,
+                    settings.zalipalki.params,
+                    settings.zalipalki.palette,
+                    ZALIPALKA_OUTPUT_SIZE,
+                    ZALIPALKA_FPS,
+                    part_duration,
+                    &mut |fraction: f32| {
+                        progress.report(part_base + part_span * 0.35 * fraction.clamp(0.0, 1.0));
+                    },
+                )?;
+                Some(path)
+            } else {
+                None
+            };
+            let overlay_share = if zalipalka_overlay.is_some() {
+                0.35
+            } else {
+                0.0
+            };
 
             let job = PartRenderJob {
                 input: &config.input,
                 output: &final_path,
                 workspace: &part_workspace,
-                segment: if split { Some((start, part_duration)) } else { None },
+                segment: if split {
+                    Some((start, part_duration))
+                } else {
+                    None
+                },
                 part_duration,
                 source_size,
                 audio,
@@ -2045,13 +2770,15 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                 font_path: &font_path,
                 footer_bottom,
                 banner,
+                zalipalka: zalipalka_overlay.as_deref(),
             };
-            let render_result = render_part(
-                &job,
-                &mut |fraction: f32| {
-                    progress.report(part_base + part_span * fraction.clamp(0.0, 1.0));
-                },
-            );
+            let render_result = render_part(&job, &mut |fraction: f32| {
+                progress.report(
+                    part_base
+                        + part_span
+                            * (overlay_share + (1.0 - overlay_share) * fraction.clamp(0.0, 1.0)),
+                );
+            });
             let _ = fs::remove_dir_all(&part_workspace);
             render_result?;
             progress.report(part_base + part_span);
@@ -2078,6 +2805,7 @@ struct PartRenderJob<'a> {
     font_path: &'a Path,
     footer_bottom: f64,
     banner: Option<&'a Path>,
+    zalipalka: Option<&'a Path>,
 }
 
 fn render_part(job: &PartRenderJob<'_>, on_progress: &mut dyn FnMut(f32)) -> Result<(), String> {
@@ -2098,6 +2826,14 @@ fn render_part(job: &PartRenderJob<'_>, on_progress: &mut dyn FnMut(f32)) -> Res
     let subtitle_outline_width = if settings.subtitle_outline { "3" } else { "0" };
 
     let (source_width, source_height) = job.source_size;
+    let zalipalka_input = job.zalipalka.map(|_| 1_usize);
+    let banner_input = job.banner.map(|_| {
+        if job.zalipalka.is_some() {
+            2_usize
+        } else {
+            1_usize
+        }
+    });
     let mut graph = String::new();
     if source_width < source_height {
         graph.push_str(
@@ -2128,6 +2864,19 @@ fn render_part(job: &PartRenderJob<'_>, on_progress: &mut dyn FnMut(f32)) -> Res
                  [bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,setsar=1[v0];"
             )),
         }
+    }
+
+    let mut current = "v0";
+    if let Some(index) = zalipalka_input {
+        let x = (1080 - ZALIPALKA_OUTPUT_SIZE) / 2;
+        let y = (1920.0 - ZALIPALKA_OUTPUT_SIZE as f64 - ZALIPALKA_OUTPUT_BOTTOM_MARGIN)
+            .round()
+            .max(0.0) as u32;
+        graph.push_str(&format!(
+            "[{index}:v]scale={ZALIPALKA_OUTPUT_SIZE}:{ZALIPALKA_OUTPUT_SIZE},setsar=1[zalip];\
+             [{current}][zalip]overlay={x}:{y}:eof_action=pass[vz];"
+        ));
+        current = "vz";
     }
 
     let mut text_filters = Vec::new();
@@ -2166,14 +2915,13 @@ fn render_part(job: &PartRenderJob<'_>, on_progress: &mut dyn FnMut(f32)) -> Res
         )?;
     }
 
-    let mut current = "v0";
     if !text_filters.is_empty() {
         graph.push_str(&format!("[{current}]{}[v1];", text_filters.join(",")));
         current = "v1";
     }
-    if job.banner.is_some() {
+    if let Some(index) = banner_input {
         graph.push_str(&format!(
-            "[1:v]scale=w='min(iw,1080)':h='min(ih,1920)':force_original_aspect_ratio=decrease:force_divisible_by=2[banner];\
+            "[{index}:v]scale=w='min(iw,1080)':h='min(ih,1920)':force_original_aspect_ratio=decrease:force_divisible_by=2[banner];\
              [{current}][banner]overlay=(main_w-overlay_w)/2:main_h-overlay_h:shortest=1[v2];"
         ));
         current = "v2";
@@ -2193,12 +2941,15 @@ fn render_part(job: &PartRenderJob<'_>, on_progress: &mut dyn FnMut(f32)) -> Res
         }
     }
 
-    let mut command = Command::new("ffmpeg");
+    let mut command = hidden_command("ffmpeg");
     command.arg("-y");
     if let Some((start, _)) = job.segment {
         command.args(["-ss", &format!("{start:.3}")]);
     }
     command.arg("-i").arg(job.input);
+    if let Some(zalipalka) = job.zalipalka {
+        command.arg("-i").arg(zalipalka);
+    }
     if let Some(banner) = job.banner {
         command.args(["-stream_loop", "-1", "-i"]).arg(banner);
     }
@@ -2311,7 +3062,7 @@ fn clip_cues(cues: &[SubtitleCue], offset: f64, duration: f64) -> Vec<SubtitleCu
         .collect()
 }
 fn probe_duration(input: &Path) -> Result<f64, String> {
-    let output = Command::new("ffprobe")
+    let output = hidden_command("ffprobe")
         .args([
             "-v",
             "error",
@@ -2333,7 +3084,7 @@ fn probe_duration(input: &Path) -> Result<f64, String> {
 }
 
 fn has_audio(input: &Path) -> Result<bool, String> {
-    let output = Command::new("ffprobe")
+    let output = hidden_command("ffprobe")
         .args([
             "-v",
             "error",
@@ -2358,8 +3109,12 @@ fn subtitle_line_baseline(subtitle_top: f64, line_index: usize) -> f64 {
 }
 
 fn read_subtitle_cues(subtitle: &Path) -> Result<Vec<SubtitleCue>, String> {
-    let content = fs::read_to_string(subtitle)
-        .map_err(|error| format!("Не удалось прочитать субтитры {}: {error}", subtitle.display()))?;
+    let content = fs::read_to_string(subtitle).map_err(|error| {
+        format!(
+            "Не удалось прочитать субтитры {}: {error}",
+            subtitle.display()
+        )
+    })?;
     let extension = subtitle
         .extension()
         .and_then(|value| value.to_str())
@@ -2481,13 +3236,9 @@ fn color_to_ffmpeg(color: Color32) -> String {
     )
 }
 
-fn transcribe(
-    input: &Path,
-    output: &Path,
-    tx: &Sender<WorkerMessage>,
-) -> Result<PathBuf, String> {
+fn transcribe(input: &Path, output: &Path, tx: &Sender<WorkerMessage>) -> Result<PathBuf, String> {
     let script = transcription_script_path()?;
-    let mut command = Command::new("python");
+    let mut command = hidden_command("python");
     command
         .arg(script)
         .arg(input)
@@ -2524,9 +3275,7 @@ fn transcribe(
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!(
-                    "Распознавание речи Whisper через Python: {error}"
-                ));
+                return Err(format!("Распознавание речи Whisper через Python: {error}"));
             }
         }
     };
@@ -2605,6 +3354,17 @@ fn footer_bottom_y(banner_dimensions: Option<(usize, usize)>) -> f64 {
         })
         .unwrap_or(0.0);
     (1920.0 - banner_height + 2.0).max(40.0)
+}
+
+fn zalipalka_preview_rect(screen: egui::Rect) -> egui::Rect {
+    let size = screen.width() * ZALIPALKA_WIDTH_SHARE;
+    egui::Rect::from_min_size(
+        egui::pos2(
+            screen.center().x - size * 0.5,
+            screen.bottom() - size - screen.height() * ZALIPALKA_BOTTOM_MARGIN_SHARE,
+        ),
+        Vec2::splat(size),
+    )
 }
 
 fn fitted_banner_preview_rect(screen: egui::Rect, source_size: Vec2) -> egui::Rect {
@@ -2748,8 +3508,9 @@ mod tests {
         clip_cues, color_to_ffmpeg, compact_log_message, fitted_banner_preview_rect,
         footer_bottom_y, lowercase_first_character, parse_ass_cues, parse_srt_cues,
         retain_recent_log_lines, subtitle_line_baseline, wrap_preview_text, wrap_subtitle_text,
-        JobConfig, PartSettings, SubtitleCue, WorkerMessage,
-        SUBTITLE_BASELINE_OFFSET, SUBTITLE_LINE_HEIGHT, SUBTITLE_TOP_Y,
+        zalipalka_preview_rect, JobConfig, PartSettings, SubtitleCue, WorkerMessage,
+        ZalipalkiSettings, SUBTITLE_BASELINE_OFFSET, SUBTITLE_LINE_HEIGHT, SUBTITLE_TOP_Y,
+        ZALIPALKA_BOTTOM_MARGIN_SHARE,
     };
     use eframe::egui::{pos2, Color32, Rect, Vec2};
 
@@ -2797,10 +3558,24 @@ mod tests {
         let source = dir.join("progress.mp4");
         let status = Cmd::new("ffmpeg")
             .args([
-                "-v", "error", "-y", "-f", "lavfi", "-i",
-                "testsrc2=size=320x240:rate=30:duration=6", "-f", "lavfi", "-i",
-                "sine=frequency=440:duration=6", "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-shortest",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x240:rate=30:duration=6",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=6",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
             ])
             .arg(&source)
             .status()
@@ -2831,10 +3606,7 @@ mod tests {
         for message in rx.iter() {
             match message {
                 WorkerMessage::Progress(value) => {
-                    assert!(
-                        value >= last,
-                        "прогресс пошёл назад: {last} -> {value}"
-                    );
+                    assert!(value >= last, "прогресс пошёл назад: {last} -> {value}");
                     last = value;
                     values.push(value);
                 }
@@ -2843,7 +3615,11 @@ mod tests {
             }
         }
         assert!((last - 1.0).abs() < 1e-6, "финальный прогресс {last}");
-        assert!(values.len() >= 3, "слишком мало обновлений: {}", values.len());
+        assert!(
+            values.len() >= 3,
+            "слишком мало обновлений: {}",
+            values.len()
+        );
         for expected in [
             "вертикальный формат, фон",
             "накладываю заголовок и подвал",
@@ -2955,7 +3731,8 @@ mod tests {
 
     #[test]
     fn parses_ass_cues_and_strips_ass_style_markup() {
-        let input = "[Events]\nDialogue: 0,0:00:01.20,0:00:03.40,Default,,0,0,0,,{\\i1}Привет\\Nмир{\\i0}";
+        let input =
+            "[Events]\nDialogue: 0,0:00:01.20,0:00:03.40,Default,,0,0,0,,{\\i1}Привет\\Nмир{\\i0}";
         assert_eq!(
             parse_ass_cues(input),
             [SubtitleCue {
@@ -3009,5 +3786,117 @@ mod tests {
             ]
         );
         assert!(clip_cues(&cues, 30.0, 5.0).is_empty());
+    }
+
+    #[test]
+    fn decodes_zalipalka_preset_gifs() {
+        use super::zalipalki;
+
+        for preset in zalipalki::PRESETS {
+            let frames = zalipalki::decode_gif(preset.kind, 32).expect("GIF пресета должен читаться");
+            assert!(frames.len() > 1, "в GIF пресета нет анимации");
+            assert!(
+                frames.iter().all(|frame| frame.rgba.len() == 32 * 32 * 4),
+                "кадры GIF должны быть приведены к размеру миниатюры"
+            );
+        }
+    }
+
+    #[test]
+    fn places_zalipalka_overlay_half_width_centered_above_bottom_margin() {
+        let screen = Rect::from_min_max(pos2(10.0, 20.0), pos2(118.0, 212.0));
+        let overlay = zalipalka_preview_rect(screen);
+
+        assert!((overlay.width() - 54.0).abs() < 0.01);
+        assert!((overlay.height() - 54.0).abs() < 0.01);
+        assert!((overlay.center().x - screen.center().x).abs() < 0.01);
+        let margin = screen.height() * ZALIPALKA_BOTTOM_MARGIN_SHARE;
+        assert!((screen.bottom() - overlay.bottom() - margin).abs() < 0.01);
+    }
+
+    #[test]
+    #[ignore = "требует установленный FFmpeg"]
+    fn renders_zalipalka_over_a_whole_part() {
+        use std::process::Command as Cmd;
+
+        let dir = std::env::temp_dir().join(format!("vs-zalipalka-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.mp4");
+        let status = Cmd::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:size=320x240:rate=30:duration=2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let settings = PartSettings {
+            zalipalki: ZalipalkiSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let config = JobConfig {
+            input: source,
+            banner: None,
+            output: dir.clone(),
+            parts: 1,
+            part_settings: vec![settings],
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let export = super::process_video(config, &tx).unwrap();
+        drop(tx);
+        for _ in rx.iter() {}
+
+        let output = export.join("source_edited.mp4");
+        assert!(output.is_file(), "нет результата: {}", output.display());
+        let duration = super::probe_duration(&output).unwrap();
+        assert!(
+            (duration - 2.0).abs() < 0.35,
+            "ожидалось около 2 секунд, получено {duration}"
+        );
+
+        let sample = |crop: &str| -> [u8; 3] {
+            let frame = Cmd::new("ffmpeg")
+                .args(["-v", "error", "-ss", "1", "-i"])
+                .arg(&output)
+                .args([
+                    "-vf",
+                    &format!("crop={crop},scale=1:1,format=rgb24"),
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(frame.stdout.len(), 3, "FFmpeg не вернул пиксель");
+            [frame.stdout[0], frame.stdout[1], frame.stdout[2]]
+        };
+        let top = sample("540:540:270:100");
+        let bottom = sample("540:540:270:1342");
+        assert!(
+            top[1] > 100 && top[0] < 40 && top[2] < 40,
+            "верх кадра должен остаться зелёным: {top:?}"
+        );
+        assert!(
+            bottom[1] < 100 || bottom[0] > 40 || bottom[2] > 40,
+            "в нижней части должна быть наложена залипалка: {bottom:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
