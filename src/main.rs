@@ -53,8 +53,13 @@ const ZALIPALKA_OUTPUT_BOTTOM_MARGIN: f64 = 36.0;
 const ZALIPALKA_WIDTH_SHARE: f32 = 0.50;
 const ZALIPALKA_BOTTOM_MARGIN_SHARE: f32 = 36.0 / 1920.0;
 const ZALIPALKA_FPS: u32 = 30;
+/// Верхний предел вкладок-повторов, чтобы очень длинное видео не плодило
+/// тысячи настроек. Остаток ролика доигрывается последним повтором.
+const MAX_ZALIPALKA_RUNS: usize = 60;
 const COLOR_PICKER_GAP: f32 = 17.0;
 const COLOR_PICKER_HEIGHT: f32 = 160.0;
+const BANNER_IMAGE_DISPLAY_SECS: f64 = 3.0;
+const BANNER_PAUSE_MAX_SECS: f64 = 30.0;
 
 struct AppLogger {
     path: PathBuf,
@@ -69,6 +74,14 @@ enum BackgroundMode {
     Black,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum BannerMode {
+    /// Баннер зациклен и висит внизу кадра всю нарезку.
+    LoopBottom,
+    /// Баннер показывается один раз по центру, видео в этот момент на паузе.
+    CenterPause,
+}
+
 #[derive(Clone)]
 struct JobConfig {
     input: PathBuf,
@@ -78,22 +91,46 @@ struct JobConfig {
     part_settings: Vec<PartSettings>,
 }
 
-#[derive(Clone)]
-struct ZalipalkiSettings {
-    enabled: bool,
+#[derive(Clone, PartialEq)]
+struct ZalipalkaRun {
     kind: ZalipalkaKind,
     params: ZalipalkaParams,
     palette: usize,
+    seed: u64,
+}
+
+impl ZalipalkaRun {
+    fn new(kind: ZalipalkaKind, part: usize, run: usize) -> Self {
+        Self {
+            kind,
+            params: ZalipalkaParams::defaults(kind),
+            palette: zalipalki::preset(kind).palette,
+            seed: zalipalki::run_seed(kind, part, run),
+        }
+    }
+}
+
+impl Default for ZalipalkaRun {
+    fn default() -> Self {
+        Self::new(ZalipalkaKind::Dome, 0, 0)
+    }
+}
+
+#[derive(Clone)]
+struct ZalipalkiSettings {
+    enabled: bool,
+    /// Одно проигрывание на вкладку. Количество вкладок зависит от
+    /// длительности нарезки и интервала перезапуска.
+    runs: Vec<ZalipalkaRun>,
+    selected_run: usize,
 }
 
 impl Default for ZalipalkiSettings {
     fn default() -> Self {
-        let kind = ZalipalkaKind::Dome;
         Self {
             enabled: false,
-            kind,
-            params: ZalipalkaParams::defaults(kind),
-            palette: zalipalki::preset(kind).palette,
+            runs: vec![ZalipalkaRun::default()],
+            selected_run: 0,
         }
     }
 }
@@ -101,6 +138,7 @@ impl Default for ZalipalkiSettings {
 #[derive(Clone)]
 struct PartSettings {
     background: BackgroundMode,
+    banner_mode: BannerMode,
     speed: f32,
     header: String,
     footer: String,
@@ -118,6 +156,7 @@ impl Default for PartSettings {
     fn default() -> Self {
         Self {
             background: BackgroundMode::Blur,
+            banner_mode: BannerMode::LoopBottom,
             speed: 1.0,
             header: String::new(),
             footer: String::new(),
@@ -155,7 +194,6 @@ struct App {
     parts: usize,
     part_settings: Vec<PartSettings>,
     selected_part: usize,
-    log_card_height: Option<f32>,
     running: bool,
     progress: f32,
     logo: egui::TextureHandle,
@@ -181,7 +219,10 @@ struct App {
     zalipalka_preset_textures: Vec<egui::TextureHandle>,
     zalipalka_gif_receiver: Receiver<(usize, Vec<zalipalki::GifFrame>)>,
     zalipalka_gifs: Vec<ZalipalkaGif>,
-    zalipalka_built: Option<(usize, ZalipalkaKind, usize, ZalipalkaParams)>,
+    zalipalka_built: Option<(usize, usize, ZalipalkaRun)>,
+    /// Длительность выбранного видео, сек. Нужна, чтобы понять, сколько раз
+    /// залипалка успеет проиграться в каждой нарезке.
+    video_duration_secs: Option<f64>,
 }
 
 enum WorkerMessage {
@@ -216,6 +257,7 @@ struct PreviewFrame {
     height: usize,
     rgba: Vec<u8>,
     blurred_screen: Option<Vec<u8>>,
+    duration_secs: f64,
 }
 
 struct BannerPreviewFrame {
@@ -295,7 +337,6 @@ impl App {
             parts: 1,
             part_settings: vec![PartSettings::default()],
             selected_part: 0,
-            log_card_height: None,
             running: false,
             progress: 0.0,
             log_message: String::new(),
@@ -324,6 +365,7 @@ impl App {
                 .map(|_| ZalipalkaGif::default())
                 .collect(),
             zalipalka_built: None,
+            video_duration_secs: None,
         };
         app.set_log_message(initial_message);
         app
@@ -350,7 +392,13 @@ impl App {
         }
         let template = self.part_settings[self.part_settings.len() - 1].clone();
         while self.part_settings.len() < self.parts {
-            self.part_settings.push(template.clone());
+            let part_index = self.part_settings.len();
+            let mut settings = template.clone();
+            settings.zalipalki.selected_run = 0;
+            for (run_index, run) in settings.zalipalki.runs.iter_mut().enumerate() {
+                run.seed = zalipalki::run_seed(run.kind, part_index, run_index);
+            }
+            self.part_settings.push(settings);
         }
         self.selected_part = self.selected_part.min(self.parts - 1);
     }
@@ -358,49 +406,111 @@ impl App {
     fn apply_current_part_to_all(&mut self) {
         let template = self.current_part().clone();
         self.sync_part_settings();
-        for settings in self.part_settings.iter_mut().take(self.parts) {
+        for (part_index, settings) in self.part_settings.iter_mut().take(self.parts).enumerate() {
             *settings = template.clone();
+            for (run_index, run) in settings.zalipalki.runs.iter_mut().enumerate() {
+                run.seed = zalipalki::run_seed(run.kind, part_index, run_index);
+            }
         }
     }
 
+    /// Длительность выбранной нарезки в секундах (последняя забирает остаток).
+    fn part_duration_secs(&self, index: usize) -> Option<f64> {
+        let total = self.video_duration_secs?;
+        let count = self.parts.max(1);
+        let segment = total / count as f64;
+        if index + 1 >= count {
+            Some((total - segment * (count - 1) as f64).max(0.0))
+        } else {
+            Some(segment)
+        }
+    }
+
+    fn current_run_index(&self) -> usize {
+        let settings = &self.current_part().zalipalki;
+        settings
+            .selected_run
+            .min(settings.runs.len().saturating_sub(1))
+    }
+
+    fn current_run(&self) -> ZalipalkaRun {
+        self.current_part()
+            .zalipalki
+            .runs
+            .get(self.current_run_index())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Сколько повторов залипалки помещается в нарезку и как долго
+    /// длится каждый повтор.
+    fn run_plan(&self, part_index: usize, runs: &[ZalipalkaRun]) -> Vec<(f64, f64)> {
+        let duration = self.part_duration_secs(part_index).unwrap_or(60.0);
+        plan_zalipalka_runs(duration, runs)
+    }
+
+    fn needed_runs(&self, part_index: usize) -> usize {
+        let runs = &self.part_settings[part_index].zalipalki.runs;
+        self.run_plan(part_index, runs).len().max(1)
+    }
+
+    /// Доращивает список вкладок-повторов под длительность нарезки.
+    /// Лишние вкладки не удаляем: если пользователь вернёт длину видео,
+    /// его настройки останутся на месте.
+    fn ensure_run_tabs(&mut self, part_index: usize) {
+        let needed = self.needed_runs(part_index);
+        let settings = &mut self.part_settings[part_index].zalipalki;
+        while settings.runs.len() < needed {
+            let index = settings.runs.len();
+            let mut run = settings
+                .runs
+                .last()
+                .cloned()
+                .unwrap_or_else(|| ZalipalkaRun::new(ZalipalkaKind::Dome, part_index, index));
+            run.seed = zalipalki::run_seed(run.kind, part_index, index);
+            settings.runs.push(run);
+        }
+        settings.selected_run = settings.selected_run.min(needed.saturating_sub(1));
+    }
+
     fn rebuild_zalipalka(&mut self) {
-        let settings = self.current_part().zalipalki.clone();
+        let run = self.current_run();
+        let run_index = self.current_run_index();
         self.zalipalka_sim =
-            ZalipalkaSim::new(settings.kind, settings.params, settings.palette, None);
+            ZalipalkaSim::with_seed(run.kind, run.params, run.palette, None, run.seed);
         self.zalipalka_renderer = ZalipalkaRenderer::new_cropped(
             ZALIPALKA_SIM_SIZE,
             ZALIPALKA_SIM_SIZE,
-            background_tint(settings.kind, settings.palette),
+            background_tint(run.kind, run.palette),
             SQUARE_VIEW_TOP,
         );
         self.zalipalka_texture = None;
-        self.zalipalka_built = Some((
-            self.selected_part,
-            settings.kind,
-            settings.palette,
-            settings.params,
-        ));
+        self.zalipalka_built = Some((self.selected_part, run_index, run));
     }
 
     fn sync_zalipalka(&mut self) {
-        let settings = self.current_part().zalipalki.clone();
-        let Some((part, kind, palette, built_params)) = self.zalipalka_built else {
+        self.ensure_run_tabs(self.selected_part);
+        let run = self.current_run();
+        let run_index = self.current_run_index();
+        let Some((part, built_run_index, built)) = self.zalipalka_built.clone() else {
             self.rebuild_zalipalka();
             return;
         };
-        let structural_change = built_params.count != settings.params.count
-            || built_params.size != settings.params.size
-            || built_params.gap != settings.params.gap
-            || built_params.restart_secs != settings.params.restart_secs;
+        let structural_change = built.params.count != run.params.count
+            || built.params.size != run.params.size
+            || built.params.gap != run.params.gap
+            || built.params.restart_secs != run.params.restart_secs;
         if part != self.selected_part
-            || kind != settings.kind
-            || palette != settings.palette
+            || built_run_index != run_index
+            || built.kind != run.kind
+            || built.palette != run.palette
+            || built.seed != run.seed
             || structural_change
         {
             self.rebuild_zalipalka();
-        } else if built_params != settings.params {
-            self.zalipalka_sim.p = settings.params;
-            self.zalipalka_built = Some((part, kind, palette, settings.params));
+        } else if built.params != run.params {
+            self.zalipalka_sim.p = run.params;
+            self.zalipalka_built = Some((part, run_index, run));
         }
     }
 
@@ -470,6 +580,10 @@ impl App {
             match kind {
                 "video" => {
                     self.video_path = path.to_string_lossy().into_owned();
+                    self.video_duration_secs = None;
+                    for settings in &mut self.part_settings {
+                        settings.zalipalki.selected_run = 0;
+                    }
                     self.preview_generation = self.preview_generation.wrapping_add(1);
                     self.preview_texture = None;
                     self.preview_blur_texture = None;
@@ -502,6 +616,10 @@ impl App {
         self.preview_blur_texture = None;
         self.preview_loading = false;
         self.preview_deadline = None;
+        self.video_duration_secs = None;
+        for settings in &mut self.part_settings {
+            settings.zalipalki.selected_run = 0;
+        }
     }
 
     fn begin_preview_loading(&mut self) {
@@ -624,6 +742,7 @@ impl App {
                     self.preview_deadline = None;
                     match result {
                         Ok(frame) => {
+                            self.video_duration_secs = Some(frame.duration_secs);
                             let image = egui::ColorImage::from_rgba_unmultiplied(
                                 [frame.width, frame.height],
                                 &frame.rgba,
@@ -722,7 +841,6 @@ impl App {
         let right_width = (available - left_width - 12.0).clamp(280.0, 460.0);
         let content_width = left_width + right_width + 12.0;
         let horizontal_offset = ((available - content_width) * 0.5).max(0.0);
-        let mut settings_bottom = 0.0;
         let mut zalipalki_card_height = 0.0;
         let mut color_picker_position = None;
         let zalipalka_sim_visible = self.current_part().zalipalki.enabled;
@@ -734,7 +852,7 @@ impl App {
                 |ui| {
                     card(ui, |ui| self.draw_media_card(ui));
                     ui.add_space(10.0);
-                    settings_bottom = card(ui, |ui| self.draw_settings_card(ui)).bottom();
+                    card(ui, |ui| self.draw_settings_card(ui));
                     ui.add_space(10.0);
                     zalipalki_card_height = card(ui, |ui| self.draw_zalipalki_card(ui)).height();
                     ui.add_space(10.0);
@@ -751,15 +869,7 @@ impl App {
                     ui.add_space(10.0);
                     card(ui, |ui| self.draw_queue_card(ui));
                     ui.add_space(10.0);
-                    let available_log_height = (settings_bottom - ui.cursor().min.y).max(0.0);
-                    let log_height = if self.parts == 1 {
-                        self.log_card_height = Some(available_log_height);
-                        available_log_height
-                    } else {
-                        self.log_card_height.unwrap_or(available_log_height)
-                    };
-                    let log_rect =
-                        card_with_min_height(ui, log_height, |ui| self.draw_log_card(ui));
+                    let log_rect = card(ui, |ui| self.draw_log_card(ui));
                     let mut sim_bottom = None;
                     if zalipalka_sim_visible {
                         ui.add_space(10.0);
@@ -867,6 +977,7 @@ impl App {
             self.draw_part_selector(ui);
         }
 
+        let has_banner = Path::new(self.banner_path.trim()).is_file();
         let color_picker_position = self.color_picker_position;
         let part = self.current_part_mut();
         ui.add_space(8.0);
@@ -875,6 +986,24 @@ impl App {
             selectable_chip(ui, &mut part.background, BackgroundMode::Blur, "Размытие");
             selectable_chip(ui, &mut part.background, BackgroundMode::Black, "Чёрный");
         });
+        if has_banner {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Баннер").size(11.0).color(MUTED));
+            ui.horizontal(|ui| {
+                selectable_chip(
+                    ui,
+                    &mut part.banner_mode,
+                    BannerMode::LoopBottom,
+                    "Внизу, в цикле",
+                );
+                selectable_chip(
+                    ui,
+                    &mut part.banner_mode,
+                    BannerMode::CenterPause,
+                    "Один раз по центру",
+                );
+            });
+        }
         ui.add_space(8.0);
         let speed_value_width = 32.0;
         let speed_label_width = ui.fonts(|fonts| {
@@ -971,15 +1100,8 @@ impl App {
             for gif in &mut self.zalipalka_gifs {
                 gif.hover_started = None;
             }
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "Включите залипалку, выберите пресет и настройте анимацию для этой нарезки.",
-                )
-                .size(10.0)
-                .color(MUTED),
-            );
             if has_several_parts {
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!(
                         "Часть {} из {}: настройки залипалки хранятся отдельно для каждой части.",
@@ -994,7 +1116,44 @@ impl App {
         }
 
         ui.add_space(6.0);
-        let current_kind = self.current_part().zalipalki.kind;
+        self.ensure_run_tabs(selected_part);
+        let run_count = self.needed_runs(selected_part);
+        let run_schedule = self.run_plan(
+            selected_part,
+            &self.part_settings[selected_part].zalipalki.runs,
+        );
+        ui.label(
+            RichText::new("Настройте каждый запуск отдельно")
+                .size(11.0)
+                .color(MUTED),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for index in 0..run_count {
+                let seconds = run_schedule
+                    .get(index)
+                    .map(|(_, seconds)| seconds.round() as u32)
+                    .unwrap_or_default();
+                let selected = self.current_run_index() == index;
+                let mut button = egui::Button::new(
+                    RichText::new(format!("Повтор {} · {} с", index + 1, seconds))
+                        .size(11.0)
+                        .color(INPUT_TEXT),
+                )
+                .fill(Color32::WHITE)
+                .rounding(7.0);
+                if selected {
+                    button = button.stroke(Stroke::new(1.5_f32, ACCENT));
+                }
+                if ui.add(button).clicked() {
+                    self.part_settings[selected_part].zalipalki.selected_run = index;
+                    self.zalipalka_built = None;
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        let run_index = self.current_run_index();
+        let current_kind = self.current_run().kind;
         let mut chosen = None;
         let card_width = ((ui.available_width() - 8.0) / zalipalki::PRESET_COUNT as f32).floor();
         ui.horizontal(|ui| {
@@ -1097,16 +1256,18 @@ impl App {
             if kind != current_kind {
                 let palette = zalipalki::preset(kind).palette;
                 if let Some(settings) = self.part_settings.get_mut(selected_part) {
-                    settings.zalipalki.kind = kind;
-                    settings.zalipalki.palette = palette;
-                    settings.zalipalki.params = ZalipalkaParams::defaults(kind);
+                    let run = &mut settings.zalipalki.runs[run_index];
+                    run.kind = kind;
+                    run.palette = palette;
+                    run.params = ZalipalkaParams::defaults(kind);
+                    run.seed = zalipalki::run_seed(kind, selected_part, run_index);
                 }
                 self.zalipalka_built = None;
             }
         }
 
-        let kind = self.current_part().zalipalki.kind;
-        let mut params = self.current_part().zalipalki.params;
+        let kind = self.current_run().kind;
+        let mut params = self.current_run().params;
         let before = params;
         let mut changed = false;
 
@@ -1231,7 +1392,7 @@ impl App {
                 || before.gap != params.gap
                 || before.restart_secs != params.restart_secs;
             if let Some(settings) = self.part_settings.get_mut(selected_part) {
-                settings.zalipalki.params = params;
+                settings.zalipalki.runs[run_index].params = params;
             }
             if structural {
                 self.zalipalka_built = None;
@@ -1257,7 +1418,7 @@ impl App {
             ui,
             "",
             "Симуляция залипалки",
-            "Живой предпросмотр выбранного пресета",
+            "Предпросмотр выбранного повтора",
         );
         ui.add_space(8.0);
         let width = ui.available_width();
@@ -1475,7 +1636,7 @@ impl App {
             );
         }
         if part.zalipalki.enabled {
-            let preset_index = zalipalki::preset_index(part.zalipalki.kind);
+            let preset_index = zalipalki::preset_index(self.current_run().kind);
             if let Some(texture) = self.zalipalka_preset_textures.get(preset_index) {
                 let zalipalka_rect = zalipalka_preview_rect(screen);
                 paint_clipped_texture(
@@ -1488,9 +1649,14 @@ impl App {
                 );
             }
         }
-        let banner_rect = self
-            .banner_source_size
-            .map(|source_size| fitted_banner_preview_rect(screen, source_size));
+        let banner_centered = part.banner_mode == BannerMode::CenterPause;
+        let banner_rect = self.banner_source_size.map(|source_size| {
+            if banner_centered {
+                centered_banner_preview_rect(screen, source_size)
+            } else {
+                fitted_banner_preview_rect(screen, source_size)
+            }
+        });
         if let (Some(texture), Some(banner_rect)) =
             (self.banner_preview_texture.as_ref(), banner_rect)
         {
@@ -1500,7 +1666,7 @@ impl App {
                 banner_rect,
                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                 screen,
-                screen_rounding,
+                0.0,
             );
         }
         let font_size = 9.0;
@@ -1537,10 +1703,14 @@ impl App {
         }
         let footer_lines =
             wrap_preview_text(&part.footer, PREVIEW_TEXT_LINE_LIMIT, FOOTER_TEXT_LIMIT);
-        let footer_bottom = banner_rect
-            .map(|rect| rect.top())
-            .unwrap_or(screen.bottom())
-            - 2.0 * preview_scale;
+        let footer_bottom = if banner_centered {
+            screen.bottom() - 2.0 * preview_scale
+        } else {
+            banner_rect
+                .map(|rect| rect.top())
+                .unwrap_or(screen.bottom())
+                - 2.0 * preview_scale
+        };
         for (index, line) in footer_lines.iter().enumerate() {
             let lines_below = footer_lines.len() - index - 1;
             paint_preview_text(
@@ -1626,6 +1796,28 @@ impl App {
             self.log_message = compact_log_message(&format!("Ошибка записи app.log: {error}"));
         }
     }
+}
+
+fn plan_zalipalka_runs(duration: f64, runs: &[ZalipalkaRun]) -> Vec<(f64, f64)> {
+    let duration = duration.max(0.01);
+    let mut plan = Vec::new();
+    let mut consumed = 0.0;
+    while consumed < duration - 1e-6 {
+        let index = plan.len();
+        let remaining = duration - consumed;
+        let length = if index + 1 == MAX_ZALIPALKA_RUNS {
+            remaining
+        } else {
+            runs.get(index)
+                .or_else(|| runs.last())
+                .map(|run| run.params.restart_secs.max(30) as f64)
+                .unwrap_or(60.0)
+                .min(remaining)
+        };
+        plan.push((consumed, length));
+        consumed += length;
+    }
+    plan
 }
 
 impl eframe::App for App {
@@ -2096,12 +2288,7 @@ fn zalipalka_slider(
     changed
 }
 
-fn selectable_chip(
-    ui: &mut egui::Ui,
-    selected: &mut BackgroundMode,
-    value: BackgroundMode,
-    text: &str,
-) {
+fn selectable_chip<T: PartialEq + Copy>(ui: &mut egui::Ui, selected: &mut T, value: T, text: &str) {
     let is_selected = *selected == value;
     let button = egui::Button::new(RichText::new(text).size(11.0).color(INPUT_TEXT).strong())
         .fill(if is_selected {
@@ -2174,6 +2361,7 @@ fn extract_preview_frame(input: &Path) -> Result<PreviewFrame, String> {
         height,
         rgba,
         blurred_screen,
+        duration_secs: duration,
     })
 }
 
@@ -2563,6 +2751,16 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
         .filter(|banner| banner.is_file())
         .map(|banner| banner.as_path());
     let banner_dimensions = banner.map(probe_video_dimensions).transpose()?;
+    let banner_duration = banner.map(|banner| {
+        if is_still_image(banner) {
+            BANNER_IMAGE_DISPLAY_SECS
+        } else {
+            probe_duration(banner)
+                .map(|duration| duration.clamp(0.2, BANNER_PAUSE_MAX_SECS))
+                .unwrap_or(BANNER_IMAGE_DISPLAY_SECS)
+        }
+    });
+    let banner_audio = banner.map(has_audio).transpose()?.unwrap_or(false);
     let workspace = std::env::temp_dir().join(format!(
         "frame-studio-{}-{}",
         std::process::id(),
@@ -2702,10 +2900,15 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                 );
             }
             if banner.is_some() {
-                log(
-                    tx,
-                    format!("Фрагмент {part_number}/{count}: накладываю баннер…"),
-                );
+                let message = match settings.banner_mode {
+                    BannerMode::LoopBottom => {
+                        format!("Фрагмент {part_number}/{count}: накладываю баннер…")
+                    }
+                    BannerMode::CenterPause => format!(
+                        "Фрагмент {part_number}/{count}: показываю баннер по центру с паузой видео…"
+                    ),
+                };
+                log(tx, message);
             }
 
             let file_name = if split {
@@ -2718,27 +2921,50 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
             fs::create_dir_all(&part_workspace)
                 .map_err(|e| format!("Не удалось создать временную папку части: {e}"))?;
             let footer_bottom = if has_footer {
-                footer_bottom_y(banner_dimensions)
+                if settings.banner_mode == BannerMode::CenterPause {
+                    1922.0
+                } else {
+                    footer_bottom_y(banner_dimensions)
+                }
             } else {
                 1922.0
             };
             let zalipalka_overlay = if settings.zalipalki.enabled {
+                let run_plan = plan_zalipalka_runs(part_duration, &settings.zalipalki.runs);
+                let run_specs: Vec<_> = run_plan
+                    .iter()
+                    .enumerate()
+                    .map(|(run_index, (_, seconds))| {
+                        let mut run = settings
+                            .zalipalki
+                            .runs
+                            .get(run_index)
+                            .or_else(|| settings.zalipalki.runs.last())
+                            .cloned()
+                            .unwrap_or_default();
+                        run.seed = zalipalki::run_seed(run.kind, index, run_index);
+                        zalipalki::export::RunSpec {
+                            kind: run.kind,
+                            params: run.params,
+                            palette: run.palette,
+                            seed: run.seed,
+                            seconds: *seconds,
+                        }
+                    })
+                    .collect();
                 log(
                     tx,
                     format!(
-                        "Фрагмент {part_number}/{count}: рисую залипалку «{}» на всю нарезку…",
-                        zalipalki::preset(settings.zalipalki.kind).title
+                        "Фрагмент {part_number}/{count}: рисую залипалку, запусков: {}…",
+                        run_specs.len()
                     ),
                 );
                 let path = part_workspace.join("zalipalka.mp4");
-                zalipalki::export::render_clip(
+                zalipalki::export::render_clip_runs(
                     &path,
-                    settings.zalipalki.kind,
-                    settings.zalipalki.params,
-                    settings.zalipalki.palette,
+                    &run_specs,
                     ZALIPALKA_OUTPUT_SIZE,
                     ZALIPALKA_FPS,
-                    part_duration,
                     &mut |fraction: f32| {
                         progress.report(part_base + part_span * 0.35 * fraction.clamp(0.0, 1.0));
                     },
@@ -2770,6 +2996,9 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                 font_path: &font_path,
                 footer_bottom,
                 banner,
+                banner_duration,
+                banner_size: banner_dimensions,
+                banner_audio,
                 zalipalka: zalipalka_overlay.as_deref(),
             };
             let render_result = render_part(&job, &mut |fraction: f32| {
@@ -2805,6 +3034,9 @@ struct PartRenderJob<'a> {
     font_path: &'a Path,
     footer_bottom: f64,
     banner: Option<&'a Path>,
+    banner_duration: Option<f64>,
+    banner_size: Option<(usize, usize)>,
+    banner_audio: bool,
     zalipalka: Option<&'a Path>,
 }
 
@@ -2834,6 +3066,19 @@ fn render_part(job: &PartRenderJob<'_>, on_progress: &mut dyn FnMut(f32)) -> Res
             1_usize
         }
     });
+    let banner_audio_input = if job.banner_audio { banner_input } else { None };
+    // Момент появления баннера «один раз по центру» и его длительность.
+    let banner_pause = banner_input
+        .filter(|_| settings.banner_mode == BannerMode::CenterPause)
+        .map(|_| {
+            let shown = job
+                .banner_duration
+                .unwrap_or(BANNER_IMAGE_DISPLAY_SECS)
+                .clamp(0.2, BANNER_PAUSE_MAX_SECS);
+            let start = (expected_duration * 0.5).clamp(0.05, (expected_duration - 0.05).max(0.05));
+            (start, shown)
+        });
+    let expected_output = expected_duration + banner_pause.map(|(_, shown)| shown).unwrap_or(0.0);
     let mut graph = String::new();
     if source_width < source_height {
         graph.push_str(
@@ -2919,26 +3164,104 @@ fn render_part(job: &PartRenderJob<'_>, on_progress: &mut dyn FnMut(f32)) -> Res
         graph.push_str(&format!("[{current}]{}[v1];", text_filters.join(",")));
         current = "v1";
     }
+    let mut speed_applied = false;
     if let Some(index) = banner_input {
-        graph.push_str(&format!(
-            "[{index}:v]scale=w='min(iw,1080)':h='min(ih,1920)':force_original_aspect_ratio=decrease:force_divisible_by=2[banner];\
-             [{current}][banner]overlay=(main_w-overlay_w)/2:main_h-overlay_h:shortest=1[v2];"
-        ));
+        if let Some((start, shown)) = banner_pause {
+            // Пауза: замораживаем кадр в середине, показываем баннер по центру,
+            // затем продолжаем видео. Скорость применяется до вставки паузы.
+            if has_speed {
+                graph.push_str(&format!("[{current}]setpts=PTS/{speed}[vsp];"));
+                current = "vsp";
+                speed_applied = true;
+            }
+            let end = start + shown;
+            let (banner_width, banner_height) =
+                fitted_banner_output_size(job.banner_size.unwrap_or((1080, 1920)));
+            graph.push_str(&format!(
+                "[{current}]split=2[pause_a][pause_b];\
+                 [pause_a]trim=start=0:end={start:.3},setpts=PTS-STARTPTS,\
+                 tpad=stop_mode=clone:stop_duration={shown:.3}[pause_hold];\
+                 [pause_b]trim=start={start:.3},setpts=PTS-STARTPTS[pause_rest];\
+                 [pause_hold][pause_rest]concat=n=2:v=1:a=0[pause_joined];\
+                 [pause_joined]boxblur=5:10:enable='between(t,{start:.3},{end:.3})'[pause_blurred];\
+                 [{index}:v]scale={banner_width}:{banner_height},setsar=1,\
+                 setpts=PTS-STARTPTS+{start:.3}/TB[pause_banner];\
+                 [pause_blurred][pause_banner]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2:\
+                 eof_action=pass:enable='between(t,{start:.3},{end:.3})'[v2];"
+            ));
+        } else {
+            graph.push_str(&format!(
+                "[{index}:v]scale=w='min(iw,1080)':h='min(ih,1920)':force_original_aspect_ratio=decrease:force_divisible_by=2[banner];\
+                 [{current}][banner]overlay=(main_w-overlay_w)/2:main_h-overlay_h:shortest=1[v2];"
+            ));
+        }
         current = "v2";
     }
-    if has_speed {
+    if has_speed && !speed_applied {
         graph.push_str(&format!("[{current}]setpts=PTS/{speed}[v];"));
         current = "v";
     }
     if current != "v" {
         graph.push_str(&format!("[{current}]null[v];"));
     }
+    let main_audio_label = if banner_audio_input.is_some() {
+        "a_main"
+    } else {
+        "a"
+    };
     if job.audio {
-        if has_speed {
-            graph.push_str(&format!("[0:a]atempo={speed}[a];"));
+        if let Some((start, shown)) = banner_pause {
+            if has_speed {
+                graph.push_str(&format!("[0:a]atempo={speed}[abase];"));
+            } else {
+                graph.push_str("[0:a]anull[abase];");
+            }
+            graph.push_str(&format!(
+                "[abase]asplit=2[audio_a][audio_b];\
+                 [audio_a]atrim=start=0:end={start:.3},asetpts=PTS-STARTPTS,\
+                 apad=pad_dur={shown:.3}[audio_hold];\
+                 [audio_b]atrim=start={start:.3},asetpts=PTS-STARTPTS[audio_rest];\
+                 [audio_hold][audio_rest]concat=n=2:v=0:a=1[{main_audio_label}];"
+            ));
+        } else if has_speed {
+            graph.push_str(&format!("[0:a]atempo={speed}[{main_audio_label}];"));
         } else {
-            graph.push_str("[0:a]anull[a];");
+            graph.push_str(&format!("[0:a]anull[{main_audio_label}];"));
         }
+    } else if banner_audio_input.is_some() {
+        graph.push_str(&format!(
+            "anullsrc=r=48000:cl=stereo,atrim=duration={expected_output:.3},\
+             asetpts=PTS-STARTPTS[{main_audio_label}];"
+        ));
+    }
+
+    if let Some(index) = banner_audio_input {
+        // Звук баннера звучит в обоих режимах: внизу — в цикле вместе с видео,
+        // по центру — один раз во время паузы.
+        if let Some((start, shown)) = banner_pause {
+            // Сдвигаем звук баннера к моменту появления через adelay, чтобы он
+            // не начинал играть с начала ролика.
+            let delay_ms = (start * 1000.0).round().max(0.0) as u64;
+            graph.push_str(&format!(
+                "[{index}:a]atrim=start=0:end={shown:.3},asetpts=PTS-STARTPTS,\
+                 aresample=48000,aformat=channel_layouts=stereo,\
+                 adelay={delay_ms}:all=1[banner_a];"
+            ));
+        } else {
+            let tempo = if has_speed {
+                format!("atempo={speed},")
+            } else {
+                String::new()
+            };
+            graph.push_str(&format!(
+                "[{index}:a]{tempo}asetpts=PTS-STARTPTS,\
+                 aresample=48000,aformat=channel_layouts=stereo[banner_a];"
+            ));
+        }
+        graph.push_str(&format!(
+            "[{main_audio_label}]aresample=48000,aformat=channel_layouts=stereo[main_a];\
+             [main_a][banner_a]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a];"
+        ));
     }
 
     let mut command = hidden_command("ffmpeg");
@@ -2953,11 +3276,11 @@ fn render_part(job: &PartRenderJob<'_>, on_progress: &mut dyn FnMut(f32)) -> Res
     if let Some(banner) = job.banner {
         command.args(["-stream_loop", "-1", "-i"]).arg(banner);
     }
-    if let Some((_, length)) = job.segment {
-        command.args(["-t", &format!("{length:.3}")]);
+    if job.segment.is_some() {
+        command.args(["-t", &format!("{expected_output:.3}")]);
     }
     command.args(["-filter_complex", &graph, "-map", "[v]"]);
-    if job.audio {
+    if job.audio || job.banner_audio {
         command.args(["-map", "[a]", "-c:a", "aac"]);
     } else {
         command.arg("-an");
@@ -2968,7 +3291,7 @@ fn render_part(job: &PartRenderJob<'_>, on_progress: &mut dyn FnMut(f32)) -> Res
         ])
         .args(["-movflags", "+faststart"])
         .arg(job.output);
-    run_command_with_progress(&mut command, "Рендер части", expected_duration, on_progress)
+    run_command_with_progress(&mut command, "Рендер части", expected_output, on_progress)
 }
 
 fn push_header_filters(
@@ -3346,6 +3669,18 @@ fn background_label(background: BackgroundMode) -> &'static str {
     }
 }
 
+fn is_still_image(path: &Path) -> bool {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        extension.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff"
+    )
+}
+
 fn footer_bottom_y(banner_dimensions: Option<(usize, usize)>) -> f64 {
     let banner_height = banner_dimensions
         .map(|(width, height)| {
@@ -3367,12 +3702,25 @@ fn zalipalka_preview_rect(screen: egui::Rect) -> egui::Rect {
     )
 }
 
-fn fitted_banner_preview_rect(screen: egui::Rect, source_size: Vec2) -> egui::Rect {
+fn banner_preview_size(screen: egui::Rect, source_size: Vec2) -> Vec2 {
     let output_scale = (1080.0 / source_size.x)
         .min(1920.0 / source_size.y)
         .min(1.0);
     let preview_scale = (screen.width() / 1080.0).min(screen.height() / 1920.0);
-    let banner_size = source_size * (output_scale * preview_scale);
+    source_size * (output_scale * preview_scale)
+}
+
+fn fitted_banner_output_size(source: (usize, usize)) -> (u32, u32) {
+    let (width, height) = source;
+    let scale = (1080.0 / width as f64).min(1920.0 / height as f64).min(1.0);
+    (
+        (((width as f64 * scale).round() as u32).max(2)) / 2 * 2,
+        (((height as f64 * scale).round() as u32).max(2)) / 2 * 2,
+    )
+}
+
+fn fitted_banner_preview_rect(screen: egui::Rect, source_size: Vec2) -> egui::Rect {
+    let banner_size = banner_preview_size(screen, source_size);
     egui::Rect::from_min_size(
         egui::pos2(
             screen.center().x - banner_size.x * 0.5,
@@ -3380,6 +3728,11 @@ fn fitted_banner_preview_rect(screen: egui::Rect, source_size: Vec2) -> egui::Re
         ),
         banner_size,
     )
+}
+
+fn centered_banner_preview_rect(screen: egui::Rect, source_size: Vec2) -> egui::Rect {
+    let banner_size = banner_preview_size(screen, source_size);
+    egui::Rect::from_center_size(screen.center(), banner_size)
 }
 
 fn run_command(command: &mut Command, label: &str) -> Result<(), String> {
@@ -3505,14 +3858,32 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        clip_cues, color_to_ffmpeg, compact_log_message, fitted_banner_preview_rect,
-        footer_bottom_y, lowercase_first_character, parse_ass_cues, parse_srt_cues,
+        centered_banner_preview_rect, clip_cues, color_to_ffmpeg, compact_log_message,
+        fitted_banner_output_size, fitted_banner_preview_rect, footer_bottom_y, is_still_image,
+        lowercase_first_character, parse_ass_cues, parse_srt_cues, plan_zalipalka_runs,
         retain_recent_log_lines, subtitle_line_baseline, wrap_preview_text, wrap_subtitle_text,
-        zalipalka_preview_rect, JobConfig, PartSettings, SubtitleCue, WorkerMessage,
-        ZalipalkiSettings, SUBTITLE_BASELINE_OFFSET, SUBTITLE_LINE_HEIGHT, SUBTITLE_TOP_Y,
-        ZALIPALKA_BOTTOM_MARGIN_SHARE,
+        zalipalka_preview_rect, JobConfig, PartSettings, SubtitleCue, WorkerMessage, ZalipalkaRun,
+        ZalipalkiSettings, MAX_ZALIPALKA_RUNS, SUBTITLE_BASELINE_OFFSET, SUBTITLE_LINE_HEIGHT,
+        SUBTITLE_TOP_Y, ZALIPALKA_BOTTOM_MARGIN_SHARE,
     };
     use eframe::egui::{pos2, Color32, Rect, Vec2};
+
+    #[test]
+    fn plans_independent_runs_and_assigns_the_tail_to_the_last_tab() {
+        let mut first = ZalipalkaRun::default();
+        first.params.restart_secs = 30;
+        let mut second = first.clone();
+        second.params.restart_secs = 60;
+
+        assert_eq!(
+            plan_zalipalka_runs(100.0, &[first.clone(), second]),
+            [(0.0, 30.0), (30.0, 60.0), (90.0, 10.0)]
+        );
+
+        let capped = plan_zalipalka_runs(10_000.0, &[first]);
+        assert_eq!(capped.len(), MAX_ZALIPALKA_RUNS);
+        assert_eq!(capped.last(), Some(&(1_770.0, 8_230.0)));
+    }
 
     #[test]
     fn compacts_log_messages_to_one_bounded_line() {
@@ -3676,6 +4047,35 @@ mod tests {
     }
 
     #[test]
+    fn centered_preview_banner_is_placed_in_the_screen_center() {
+        let screen = Rect::from_min_max(pos2(10.0, 20.0), pos2(118.0, 212.0));
+
+        let large_banner = centered_banner_preview_rect(screen, Vec2::new(1600.0, 900.0));
+        assert!((large_banner.width() - 108.0).abs() < 0.01);
+        assert!((large_banner.center().x - screen.center().x).abs() < 0.01);
+        assert!((large_banner.center().y - screen.center().y).abs() < 0.01);
+
+        let small_banner = centered_banner_preview_rect(screen, Vec2::new(300.0, 200.0));
+        assert!((small_banner.width() - 30.0).abs() < 0.01);
+        assert!((small_banner.center() - screen.center()).length() < 0.01);
+    }
+
+    #[test]
+    fn banner_output_size_fits_without_upscaling() {
+        assert_eq!(fitted_banner_output_size((1920, 1080)), (1080, 608));
+        assert_eq!(fitted_banner_output_size((640, 360)), (640, 360));
+        assert_eq!(fitted_banner_output_size((300, 200)), (300, 200));
+    }
+
+    #[test]
+    fn detects_still_image_banners() {
+        assert!(is_still_image(std::path::Path::new("banner.PNG")));
+        assert!(is_still_image(std::path::Path::new("banner.jpeg")));
+        assert!(!is_still_image(std::path::Path::new("banner.mov")));
+        assert!(!is_still_image(std::path::Path::new("banner.gif")));
+    }
+
+    #[test]
     fn lowercases_only_the_first_status_character() {
         assert_eq!(
             lowercase_first_character("Студия готова к работе."),
@@ -3793,13 +4193,55 @@ mod tests {
         use super::zalipalki;
 
         for preset in zalipalki::PRESETS {
-            let frames = zalipalki::decode_gif(preset.kind, 32).expect("GIF пресета должен читаться");
+            let frames =
+                zalipalki::decode_gif(preset.kind, 32).expect("GIF пресета должен читаться");
             assert!(frames.len() > 1, "в GIF пресета нет анимации");
             assert!(
                 frames.iter().all(|frame| frame.rgba.len() == 32 * 32 * 4),
                 "кадры GIF должны быть приведены к размеру миниатюры"
             );
         }
+    }
+
+    #[test]
+    #[ignore = "требует установленный FFmpeg"]
+    fn renders_zalipalka_as_separate_configured_runs() {
+        use super::zalipalki::{self, export::RunSpec};
+
+        let dir = std::env::temp_dir().join(format!("vs-zalipalka-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("runs.mp4");
+        let runs = [
+            RunSpec {
+                kind: super::ZalipalkaKind::Dome,
+                params: super::ZalipalkaParams::defaults(super::ZalipalkaKind::Dome),
+                palette: zalipalki::preset(super::ZalipalkaKind::Dome).palette,
+                seed: 11,
+                seconds: 0.7,
+            },
+            RunSpec {
+                kind: super::ZalipalkaKind::Coil,
+                params: super::ZalipalkaParams::defaults(super::ZalipalkaKind::Coil),
+                palette: zalipalki::preset(super::ZalipalkaKind::Coil).palette,
+                seed: 22,
+                seconds: 0.7,
+            },
+        ];
+        let mut last_progress = 0.0;
+        zalipalki::export::render_clip_runs(&output, &runs, 64, 15, &mut |progress| {
+            last_progress = progress
+        })
+        .unwrap();
+
+        assert!(output.is_file(), "нет результата: {}", output.display());
+        assert_eq!(last_progress, 1.0);
+        let duration = super::probe_duration(&output).unwrap();
+        assert!(
+            (duration - 1.4).abs() < 0.2,
+            "ожидалось около 1.4 секунды, получено {duration}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3896,6 +4338,381 @@ mod tests {
         assert!(
             bottom[1] < 100 || bottom[0] > 40 || bottom[2] > 40,
             "в нижней части должна быть наложена залипалка: {bottom:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "требует установленный FFmpeg"]
+    fn renders_center_pause_banner_once_and_freezes_the_video() {
+        use std::process::Command as Cmd;
+
+        let dir = std::env::temp_dir().join(format!("vs-pause-banner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.mp4");
+        let banner = dir.join("banner.mp4");
+        let status = Cmd::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=white:size=640x360:rate=30:duration=4,drawbox=x=0:y=0:w=60:h=360:color=black:t=fill",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=4",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = Cmd::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:size=640x360:rate=30:duration=1.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:duration=1.5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&banner)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let settings = PartSettings {
+            banner_mode: super::BannerMode::CenterPause,
+            ..Default::default()
+        };
+        let config = JobConfig {
+            input: source,
+            banner: Some(banner),
+            output: dir.clone(),
+            parts: 1,
+            part_settings: vec![settings],
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let export = super::process_video(config, &tx).unwrap();
+        drop(tx);
+        for _ in rx.iter() {}
+
+        let output = export.join("source_edited.mp4");
+        assert!(output.is_file(), "нет результата: {}", output.display());
+        let duration = super::probe_duration(&output).unwrap();
+        assert!(
+            (duration - 5.5).abs() < 0.4,
+            "ожидалось около 5.5 секунд (4 с видео + 1.5 с паузы), получено {duration}"
+        );
+        assert!(
+            super::has_audio(&output).unwrap(),
+            "звук баннера должен попасть в результат"
+        );
+
+        let sample = |crop: &str, time: &str| -> [u8; 3] {
+            let frame = Cmd::new("ffmpeg")
+                .args(["-v", "error", "-ss", time, "-i"])
+                .arg(&output)
+                .args([
+                    "-vf",
+                    &format!("crop={crop},scale=1:1,format=rgb24"),
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(frame.stdout.len(), 3, "FFmpeg не вернул пиксель");
+            [frame.stdout[0], frame.stdout[1], frame.stdout[2]]
+        };
+        let before = sample("60:60:510:930", "1.0");
+        assert!(
+            before[0] > 200 && before[1] > 200 && before[2] > 200,
+            "до появления баннера кадр должен быть исходным: {before:?}"
+        );
+        let during = sample("60:60:510:930", "2.6");
+        assert!(
+            during[0] > 100 && during[1] < 60 && during[2] < 60,
+            "во время паузы в центре должен быть баннер: {during:?}"
+        );
+        let edge_before = sample("2:2:94:900", "1.0");
+        assert!(
+            edge_before[0] < 50 && edge_before[1] < 50 && edge_before[2] < 50,
+            "до появления баннера видео не должно быть размыто: {edge_before:?}"
+        );
+        let edge = sample("2:2:94:900", "2.6");
+        assert!(
+            edge[0] > 50 && edge[1] > 50 && edge[2] > 50,
+            "во время баннера видео за его пределами должно быть размыто: {edge:?}"
+        );
+        let after = sample("60:60:510:930", "4.6");
+        assert!(
+            after[0] > 200 && after[1] > 200 && after[2] > 200,
+            "после баннера видео должно продолжиться: {after:?}"
+        );
+        let edge_after = sample("2:2:94:900", "4.6");
+        assert!(
+            edge_after[0] < 50 && edge_after[1] < 50 && edge_after[2] < 50,
+            "после баннера видео больше не должно быть размыто: {edge_after:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "требует установленный FFmpeg"]
+    fn renders_center_pause_banner_after_speed_up() {
+        use std::process::Command as Cmd;
+
+        let dir =
+            std::env::temp_dir().join(format!("vs-pause-banner-speed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.mp4");
+        let banner = dir.join("banner.mp4");
+        let status = Cmd::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:size=640x360:rate=30:duration=4",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = Cmd::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:size=640x360:rate=30:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=660:duration=1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&banner)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let settings = PartSettings {
+            banner_mode: super::BannerMode::CenterPause,
+            speed: 2.0,
+            ..Default::default()
+        };
+        let config = JobConfig {
+            input: source,
+            banner: Some(banner),
+            output: dir.clone(),
+            parts: 1,
+            part_settings: vec![settings],
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let export = super::process_video(config, &tx).unwrap();
+        drop(tx);
+        for _ in rx.iter() {}
+
+        let output = export.join("source_edited.mp4");
+        assert!(output.is_file(), "нет результата: {}", output.display());
+        let duration = super::probe_duration(&output).unwrap();
+        assert!(
+            (duration - 3.0).abs() < 0.35,
+            "ожидалось около 3 секунд (4 с / 2 + 1 с паузы), получено {duration}"
+        );
+        assert!(
+            super::has_audio(&output).unwrap(),
+            "звук баннера должен попасть в результат даже без звука в исходнике"
+        );
+        let mean_volume = |start: &str, len: &str| -> f64 {
+            let out = Cmd::new("ffmpeg")
+                .args(["-hide_banner", "-ss", start, "-t", len, "-i"])
+                .arg(&output)
+                .args(["-vn", "-af", "volumedetect", "-f", "null", "-"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            stderr
+                .lines()
+                .find_map(|line| {
+                    let rest = line.split("mean_volume:").nth(1)?;
+                    let value = rest.trim().trim_end_matches("dB").trim();
+                    if value.starts_with("-inf") {
+                        Some(f64::NEG_INFINITY)
+                    } else {
+                        value.parse::<f64>().ok()
+                    }
+                })
+                .expect("volumedetect не вернул mean_volume")
+        };
+        let before = mean_volume("0.05", "0.7");
+        assert!(
+            before < -60.0,
+            "до появления баннера звука быть не должно: {before} dB"
+        );
+        let during = mean_volume("1.15", "0.7");
+        assert!(
+            during > -40.0,
+            "звук баннера должен звучать во время его показа: {during} dB"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "требует установленный FFmpeg"]
+    fn renders_bottom_looped_banner_with_audio() {
+        use std::process::Command as Cmd;
+
+        let dir = std::env::temp_dir().join(format!("vs-bottom-banner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.mp4");
+        let banner = dir.join("banner.mp4");
+        let status = Cmd::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:size=640x360:rate=30:duration=4",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = Cmd::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:size=640x360:rate=30:duration=0.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=550:duration=0.5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&banner)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "banner ffmpeg: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+
+        let settings = PartSettings {
+            banner_mode: super::BannerMode::LoopBottom,
+            speed: 2.0,
+            ..Default::default()
+        };
+        let config = JobConfig {
+            input: source,
+            banner: Some(banner),
+            output: dir.clone(),
+            parts: 1,
+            part_settings: vec![settings],
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let export = super::process_video(config, &tx).unwrap();
+        drop(tx);
+        for _ in rx.iter() {}
+
+        let output = export.join("source_edited.mp4");
+        assert!(output.is_file(), "нет результата: {}", output.display());
+        let duration = super::probe_duration(&output).unwrap();
+        assert!(
+            (duration - 2.0).abs() < 0.35,
+            "внизу баннер не должен удлинять ролик: {duration}"
+        );
+        assert!(
+            super::has_audio(&output).unwrap(),
+            "звук зацикленного баннера должен попасть в результат"
+        );
+
+        let sample = |crop: &str| -> [u8; 3] {
+            let frame = Cmd::new("ffmpeg")
+                .args(["-v", "error", "-ss", "1", "-i"])
+                .arg(&output)
+                .args([
+                    "-vf",
+                    &format!("crop={crop},scale=1:1,format=rgb24"),
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(frame.stdout.len(), 3, "FFmpeg не вернул пиксель");
+            [frame.stdout[0], frame.stdout[1], frame.stdout[2]]
+        };
+        let bottom = sample("60:60:510:1600");
+        assert!(
+            bottom[0] > 100 && bottom[1] < 60 && bottom[2] < 60,
+            "внизу должен быть баннер: {bottom:?}"
+        );
+        let center = sample("60:60:510:930");
+        assert!(
+            center[1] > 100 && center[0] < 40 && center[2] < 40,
+            "центр не должен перекрываться баннером: {center:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

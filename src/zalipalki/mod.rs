@@ -102,6 +102,19 @@ pub fn default_params(kind: Kind) -> Params {
     Params::defaults(kind)
 }
 
+/// Детерминированное, но разное зерно для каждого проигрывания залипалки.
+/// Благодаря ему одинаковые настройки в разных повторах всё равно
+/// выглядят немного по-разному.
+pub fn run_seed(kind: Kind, part: usize, run: usize) -> u64 {
+    let mut value = 0x9E37_79B9_7F4A_7C15u64;
+    value ^= (kind as u64).wrapping_mul(0xD1B5_4A32_D192_ED03);
+    value ^= (part as u64 + 1).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    value ^= (run as u64 + 1).wrapping_mul(0x1656_67B1_9E37_79F9);
+    value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (value ^ (value >> 31)).max(1)
+}
+
 pub fn randomize_params(params: &mut Params, kind: Kind, rng: &mut Rng) {
     let (count_min, count_max) = kind.count_range();
     params.count =

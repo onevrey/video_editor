@@ -297,6 +297,12 @@ pub struct Sim {
 impl Sim {
     pub fn new(kind: Kind, p: Params, palette: usize, cap: Option<usize>) -> Self {
         let seed = 0x9E37_79B9_7F4A_7C15u64 ^ (kind as u64).wrapping_mul(0xD1B5_4A32_D192_ED03);
+        Self::with_seed(kind, p, palette, cap, seed)
+    }
+
+    /// Сцена с явным зерном: одно и то же зерно даёт одинаковую анимацию,
+    /// разные зёрна — разные проигрывания одного пресета.
+    pub fn with_seed(kind: Kind, p: Params, palette: usize, cap: Option<usize>, seed: u64) -> Self {
         let mut sim = Sim {
             kind,
             p,
@@ -339,6 +345,19 @@ impl Sim {
         if let Some(h) = &mut self.core {
             h.vx = self.hero_vel.0.clamp(-2600.0, 2600.0);
             h.vy = self.hero_vel.1.clamp(-2600.0, 2600.0);
+        }
+    }
+
+    /// Плавное появление сцены из чёрного (после склейки повторов).
+    pub fn begin_fade_in(&mut self) {
+        self.fade = 0.0;
+        self.fade_dir = 1;
+    }
+
+    /// Плавное затухание сцены в чёрный перед склейкой со следующим повтором.
+    pub fn begin_fade_out(&mut self) {
+        if self.fade > 0.0 {
+            self.fade_dir = -1;
         }
     }
 
