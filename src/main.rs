@@ -44,6 +44,8 @@ const SUBTITLE_BASELINE_OFFSET: f64 = 28.0;
 const MAX_LOG_LINES: usize = 10_500;
 const LOG_KEEP_LINES: usize = 9_000;
 const MAX_PARTS: usize = 100;
+/// Максимум роликов в очереди.
+const MAX_QUEUE_ITEMS: usize = 10;
 const TRANSCRIBE_PROGRESS_SHARE: f32 = 0.10;
 const PREVIEW_TIMEOUT_SECS: u64 = 20;
 const ZALIPALKA_SIM_SIZE: usize = 337;
@@ -172,6 +174,55 @@ impl Default for PartSettings {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum QueueStatus {
+    /// Ролик ещё не обрабатывался или его путь изменили.
+    Idle,
+    Running,
+    Done,
+    Failed,
+}
+
+/// Настройки одного ролика очереди. У каждого ролика они свои: баннер,
+/// количество частей и оформление каждой части.
+#[derive(Clone)]
+struct VideoSettings {
+    banner_path: String,
+    output_folder: String,
+    parts: usize,
+    part_settings: Vec<PartSettings>,
+    selected_part: usize,
+}
+
+impl Default for VideoSettings {
+    fn default() -> Self {
+        Self {
+            banner_path: String::new(),
+            output_folder: String::new(),
+            parts: 1,
+            part_settings: vec![PartSettings::default()],
+            selected_part: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct QueueItem {
+    path: String,
+    status: QueueStatus,
+    settings: VideoSettings,
+}
+
+impl Default for QueueItem {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            status: QueueStatus::Idle,
+            settings: VideoSettings::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct SubtitleCue {
     start: f64,
@@ -188,13 +239,17 @@ struct ZalipalkaGif {
 }
 
 struct App {
-    video_path: String,
+    /// Очередь роликов: каждый элемент обрабатывается по порядку.
+    queue: Vec<QueueItem>,
+    selected_video: usize,
     banner_path: String,
     output_folder: String,
     parts: usize,
     part_settings: Vec<PartSettings>,
     selected_part: usize,
     running: bool,
+    /// Индекс ролика очереди, который обрабатывается прямо сейчас.
+    running_item: Option<usize>,
     progress: f32,
     logo: egui::TextureHandle,
     preview_texture: Option<egui::TextureHandle>,
@@ -216,6 +271,9 @@ struct App {
     zalipalka_renderer: ZalipalkaRenderer,
     zalipalka_rgba: Vec<u8>,
     zalipalka_texture: Option<egui::TextureHandle>,
+    /// Симуляция залипалки на паузе. Включается на паузу при активации
+    /// залипалок, запускается кнопкой.
+    zalipalka_paused: bool,
     zalipalka_preset_textures: Vec<egui::TextureHandle>,
     zalipalka_gif_receiver: Receiver<(usize, Vec<zalipalki::GifFrame>)>,
     zalipalka_gifs: Vec<ZalipalkaGif>,
@@ -228,7 +286,14 @@ struct App {
 enum WorkerMessage {
     Log(String),
     Progress(f32),
-    Finished(Result<PathBuf, String>),
+    /// Началась обработка ролика с указанным индексом в очереди.
+    ItemStarted(usize),
+    ItemFinished(usize, Result<PathBuf, String>),
+    /// Очередь обработана полностью.
+    QueueFinished {
+        total: usize,
+        failed: usize,
+    },
     PreviewReady(u64, Result<PreviewFrame, String>),
     BannerPreviewReady(u64, Result<BannerPreviewFrame, String>),
 }
@@ -331,13 +396,15 @@ impl App {
             SQUARE_VIEW_TOP,
         );
         let mut app = Self {
-            video_path: String::new(),
+            queue: vec![QueueItem::default()],
+            selected_video: 0,
             banner_path: String::new(),
             output_folder: String::new(),
             parts: 1,
             part_settings: vec![PartSettings::default()],
             selected_part: 0,
             running: false,
+            running_item: None,
             progress: 0.0,
             log_message: String::new(),
             logo,
@@ -359,6 +426,7 @@ impl App {
             zalipalka_renderer,
             zalipalka_rgba: vec![0; ZALIPALKA_SIM_SIZE * ZALIPALKA_SIM_SIZE * 4],
             zalipalka_texture: None,
+            zalipalka_paused: true,
             zalipalka_preset_textures,
             zalipalka_gif_receiver,
             zalipalka_gifs: (0..zalipalki::PRESET_COUNT)
@@ -383,6 +451,74 @@ impl App {
             .selected_part
             .min(self.part_settings.len().saturating_sub(1));
         &mut self.part_settings[index]
+    }
+
+    fn selected_video_index(&self) -> usize {
+        self.selected_video.min(self.queue.len().saturating_sub(1))
+    }
+
+    fn current_video_path_mut(&mut self) -> &mut String {
+        let index = self.selected_video_index();
+        &mut self.queue[index].path
+    }
+
+    /// Сохраняет текущие настройки интерфейса в выбранный ролик очереди.
+    fn sync_current_video_settings(&mut self) {
+        let index = self.selected_video_index();
+        let settings = &mut self.queue[index].settings;
+        settings.banner_path = self.banner_path.clone();
+        settings.output_folder = self.output_folder.clone();
+        settings.parts = self.parts;
+        settings.selected_part = self.selected_part;
+        settings.part_settings = self.part_settings.clone();
+    }
+
+    /// Загружает настройки ролика очереди в интерфейс.
+    fn load_video_settings(&mut self, index: usize) {
+        let settings = self.queue[index].settings.clone();
+        self.banner_path = settings.banner_path;
+        self.output_folder = settings.output_folder;
+        self.parts = settings.parts.clamp(1, MAX_PARTS);
+        self.part_settings = settings.part_settings;
+        self.sync_part_settings();
+        self.selected_part = settings
+            .selected_part
+            .min(self.part_settings.len().saturating_sub(1));
+        self.zalipalka_built = None;
+    }
+
+    /// Переключает выбранный ролик очереди и подгружает его настройки
+    /// и предпросмотры.
+    fn select_video(&mut self, index: usize) {
+        if index >= self.queue.len() || index == self.selected_video {
+            return;
+        }
+        self.sync_current_video_settings();
+        self.selected_video = index;
+        self.load_video_settings(index);
+        self.reload_selected_video_preview();
+        self.reload_selected_banner_preview();
+    }
+
+    fn reload_selected_video_preview(&mut self) {
+        let path = self.queue[self.selected_video_index()]
+            .path
+            .trim()
+            .to_owned();
+        if path.is_empty() || !Path::new(&path).is_file() {
+            self.clear_video_preview();
+        } else {
+            self.load_video_preview(PathBuf::from(path));
+        }
+    }
+
+    fn reload_selected_banner_preview(&mut self) {
+        let path = self.banner_path.trim().to_owned();
+        if path.is_empty() || !Path::new(&path).is_file() {
+            self.clear_banner_preview();
+        } else {
+            self.load_banner_preview(PathBuf::from(path));
+        }
     }
 
     fn sync_part_settings(&mut self) {
@@ -520,8 +656,10 @@ impl App {
             return;
         }
         self.sync_zalipalka();
-        let dt = ctx.input(|input| input.stable_dt).clamp(0.001, 0.05);
-        self.zalipalka_sim.step(dt);
+        if !self.zalipalka_paused {
+            let dt = ctx.input(|input| input.stable_dt).clamp(0.001, 0.05);
+            self.zalipalka_sim.step(dt);
+        }
         self.zalipalka_renderer.begin(self.zalipalka_sim.p.trail);
         self.zalipalka_sim.draw(&mut self.zalipalka_renderer);
         self.zalipalka_renderer.to_rgba(&mut self.zalipalka_rgba);
@@ -579,21 +717,10 @@ impl App {
         if let Some(path) = selected {
             match kind {
                 "video" => {
-                    self.video_path = path.to_string_lossy().into_owned();
-                    self.video_duration_secs = None;
-                    for settings in &mut self.part_settings {
-                        settings.zalipalki.selected_run = 0;
-                    }
-                    self.preview_generation = self.preview_generation.wrapping_add(1);
-                    self.preview_texture = None;
-                    self.preview_blur_texture = None;
-                    self.begin_preview_loading();
-                    let generation = self.preview_generation;
-                    let tx = self.sender.clone();
-                    thread::spawn(move || {
-                        let result = extract_preview_frame(&path);
-                        let _ = tx.send(WorkerMessage::PreviewReady(generation, result));
-                    });
+                    let index = self.selected_video_index();
+                    self.queue[index].path = path.to_string_lossy().into_owned();
+                    self.queue[index].status = QueueStatus::Idle;
+                    self.load_video_preview(path);
                 }
                 "banner" => {
                     self.banner_path = path.to_string_lossy().into_owned();
@@ -602,6 +729,23 @@ impl App {
                 _ => {}
             }
         }
+    }
+
+    fn load_video_preview(&mut self, path: PathBuf) {
+        self.video_duration_secs = None;
+        for settings in &mut self.part_settings {
+            settings.zalipalki.selected_run = 0;
+        }
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        self.preview_texture = None;
+        self.preview_blur_texture = None;
+        self.begin_preview_loading();
+        let generation = self.preview_generation;
+        let tx = self.sender.clone();
+        thread::spawn(move || {
+            let result = extract_preview_frame(&path);
+            let _ = tx.send(WorkerMessage::PreviewReady(generation, result));
+        });
     }
 
     fn choose_folder(&mut self) {
@@ -663,48 +807,74 @@ impl App {
     }
 
     fn start(&mut self) {
-        let input = PathBuf::from(self.video_path.trim());
-        let output_dir = PathBuf::from(self.output_folder.trim());
-        if !input.is_file() {
-            self.set_log_message("Выберите существующий видеофайл");
+        if self.running {
             return;
         }
+        self.sync_current_video_settings();
         if !tool_exists("ffmpeg") || !tool_exists("ffprobe") {
             self.set_log_message("Не найдены FFmpeg/FFprobe в PATH");
             return;
         }
-        if !output_dir.is_dir() {
+
+        // Собираем очередь: пустые ячейки пропускаем, отсутствующие файлы
+        // помечаем ошибкой, остальные обрабатываем по порядку.
+        let (queued_indexes, missing_indexes) = plan_queue(&self.queue, Path::is_file);
+        for index in missing_indexes {
+            self.queue[index].status = QueueStatus::Failed;
+        }
+        let mut ready_indexes = Vec::new();
+        for index in queued_indexes {
+            let folder = self.queue[index].settings.output_folder.trim();
+            if Path::new(folder).is_dir() {
+                ready_indexes.push(index);
+            } else {
+                self.queue[index].status = QueueStatus::Failed;
+            }
+        }
+        if ready_indexes.is_empty() {
             self.set_log_message("Выберите существующую папку сохранения");
             return;
         }
-        let config = JobConfig {
-            input,
-            banner: if self.banner_path.trim().is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(self.banner_path.trim()))
-            },
-            output: output_dir,
-            parts: self.parts.clamp(1, MAX_PARTS),
-            part_settings: self
-                .part_settings
-                .iter()
-                .take(self.parts.clamp(1, MAX_PARTS))
-                .map(|settings| PartSettings {
-                    header: settings.header.trim().to_owned(),
-                    footer: settings.footer.trim().to_owned(),
-                    ..settings.clone()
-                })
-                .collect(),
-        };
+
+        let jobs: Vec<(usize, JobConfig)> = ready_indexes
+            .iter()
+            .map(|&index| (index, queue_job(&self.queue[index])))
+            .collect();
+        for &index in &ready_indexes {
+            self.queue[index].status = QueueStatus::Idle;
+        }
+
         self.running = true;
+        self.running_item = None;
         self.failed = false;
         self.progress = 0.0;
-        self.set_log_message("Начинаю обработку видео.");
+        self.set_log_message(if jobs.len() == 1 {
+            "Начинаю обработку ролика.".to_owned()
+        } else {
+            format!("Начинаю обработку очереди: {} роликов.", jobs.len())
+        });
         let tx = self.sender.clone();
         thread::spawn(move || {
-            let result = process_video(config, &tx);
-            let _ = tx.send(WorkerMessage::Finished(result));
+            let total = jobs.len();
+            let mut failed = 0;
+            for (position, (index, config)) in jobs.into_iter().enumerate() {
+                let _ = tx.send(WorkerMessage::ItemStarted(index));
+                log(
+                    &tx,
+                    format!(
+                        "Очередь {}/{}: {}",
+                        position + 1,
+                        total,
+                        config.input.display()
+                    ),
+                );
+                let result = process_video(config, &tx);
+                if result.is_err() {
+                    failed += 1;
+                }
+                let _ = tx.send(WorkerMessage::ItemFinished(index, result));
+            }
+            let _ = tx.send(WorkerMessage::QueueFinished { total, failed });
         });
     }
 
@@ -721,18 +891,49 @@ impl App {
                     self.set_log_message(line);
                 }
                 WorkerMessage::Progress(value) => self.progress = value.clamp(0.0, 1.0),
-                WorkerMessage::Finished(result) => {
-                    self.running = false;
+                WorkerMessage::ItemStarted(index) => {
+                    self.running_item = Some(index);
+                    self.progress = 0.0;
+                    if let Some(item) = self.queue.get_mut(index) {
+                        item.status = QueueStatus::Running;
+                    }
+                }
+                WorkerMessage::ItemFinished(index, result) => {
+                    let status = if result.is_ok() {
+                        QueueStatus::Done
+                    } else {
+                        QueueStatus::Failed
+                    };
+                    if let Some(item) = self.queue.get_mut(index) {
+                        item.status = status;
+                    }
                     match result {
-                        Ok(path) => {
-                            self.failed = false;
-                            self.progress = 1.0;
-                            self.set_log_message(format!("Результат сохранён: {}", path.display()));
-                        }
+                        Ok(path) => self.set_log_message(format!(
+                            "Ролик {} готов: {}",
+                            index + 1,
+                            path.display()
+                        )),
                         Err(error) => {
-                            self.failed = true;
-                            self.set_log_message(format!("Ошибка: {error}"));
+                            self.set_log_message(format!("Ролик {}: ошибка: {error}", index + 1))
                         }
+                    }
+                }
+                WorkerMessage::QueueFinished { total, failed } => {
+                    self.running = false;
+                    self.running_item = None;
+                    self.failed = failed > 0;
+                    if failed == 0 {
+                        self.progress = 1.0;
+                        if total > 1 {
+                            self.set_log_message(format!(
+                                "Очередь завершена: обработано роликов — {total}."
+                            ));
+                        }
+                    } else if total > 1 {
+                        self.set_log_message(format!(
+                            "Очередь завершена: успешно {} из {total}.",
+                            total - failed
+                        ));
                     }
                 }
                 WorkerMessage::PreviewReady(generation, result)
@@ -897,12 +1098,16 @@ impl App {
         let (choose_video, video_path_changed) = path_input(
             ui,
             "Исходное видео",
-            &mut self.video_path,
+            self.current_video_path_mut(),
             "Выбрать видео…",
             "Обзор",
         );
-        if video_path_changed && self.video_path.trim().is_empty() {
-            self.clear_video_preview();
+        if video_path_changed {
+            let index = self.selected_video_index();
+            self.queue[index].status = QueueStatus::Idle;
+            if self.queue[index].path.trim().is_empty() {
+                self.clear_video_preview();
+            }
         }
         if choose_video {
             self.choose_file("video");
@@ -1092,6 +1297,7 @@ impl App {
                     if let Some(settings) = self.part_settings.get_mut(selected_part) {
                         settings.zalipalki.enabled = enabled;
                     }
+                    self.zalipalka_paused = true;
                     self.zalipalka_built = None;
                 }
             });
@@ -1442,6 +1648,15 @@ impl App {
             10.0,
             Stroke::new(1.0_f32, Color32::from_rgb(48, 55, 68)),
         );
+        // Кнопка пуска/паузы — внизу карточки, в её свободном отступе.
+        let remaining = ui.available_height();
+        ui.add_space((remaining - 44.0).max(8.0));
+        ui.vertical_centered(|ui| {
+            let toggle = self.zalipalka_paused;
+            if draw_play_pause_button(ui, toggle) {
+                self.zalipalka_paused = !self.zalipalka_paused;
+            }
+        });
     }
 
     fn draw_part_selector(&mut self, ui: &mut egui::Ui) {
@@ -1737,7 +1952,7 @@ impl App {
     }
 
     fn draw_queue_card(&mut self, ui: &mut egui::Ui) {
-        section_title(ui, "", "Экспорт", "Обработка выполняется в фоне");
+        section_title(ui, "", "Экспорт", "Очередь обрабатывается в фоне");
         ui.add_space(8.0);
         let progress = ui.add(
             egui::ProgressBar::new(self.progress)
@@ -1757,18 +1972,23 @@ impl App {
             Color32::BLACK,
         );
         ui.add_space(8.0);
+        let queued_count = self
+            .queue
+            .iter()
+            .filter(|item| !item.path.trim().is_empty())
+            .count();
+        let start_label = if self.running {
+            "ОБРАБОТКА…".to_owned()
+        } else if queued_count > 1 {
+            format!("▶   ОБРАБОТАТЬ {queued_count} ВИДЕО")
+        } else {
+            "▶   СОЗДАТЬ ВИДЕО".to_owned()
+        };
         ui.vertical_centered(|ui| {
-            let button = egui::Button::new(
-                RichText::new(if self.running {
-                    "ОБРАБОТКА…"
-                } else {
-                    "▶   СОЗДАТЬ ВИДЕО"
-                })
-                .color(Color32::WHITE)
-                .strong(),
-            )
-            .fill(ACCENT)
-            .min_size(Vec2::new(172.0, 36.0));
+            let button =
+                egui::Button::new(RichText::new(start_label).color(Color32::WHITE).strong())
+                    .fill(ACCENT)
+                    .min_size(Vec2::new(172.0, 36.0));
             if ui.add_enabled(!self.running, button).clicked() {
                 self.start();
             }
@@ -1776,9 +1996,9 @@ impl App {
     }
 
     fn draw_log_card(&mut self, ui: &mut egui::Ui) {
-        section_title(ui, "", "Журнал", "");
-        ui.add_space(8.0);
+        // Статус сессии — подпись под заголовком, как в остальных карточках.
         let status = lowercase_first_character(&self.log_message);
+        ui.label(RichText::new("Журнал").size(14.0).strong().color(TEXT));
         ui.add(
             egui::Label::new(
                 RichText::new(format!("Статус текущей сессии: {status}"))
@@ -1787,6 +2007,111 @@ impl App {
             )
             .truncate(),
         );
+        ui.add_space(8.0);
+
+        let mut clicked_item = None;
+        let mut add_item = false;
+        let mut remove_item = false;
+        // Надпись показывает, какой ролик сейчас настраивается, и сколько
+        // всего роликов в очереди.
+        let (current_active, total_active) =
+            queue_progress(&self.queue, self.selected_video_index());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Настройка ролика {} из {}",
+                    current_active, total_active
+                ))
+                .size(11.0)
+                .color(MUTED),
+            );
+            for index in 0..self.queue.len() {
+                let running = self.running_item == Some(index);
+                let selected = self.selected_video_index() == index;
+                let is_empty = self.queue[index].path.trim().is_empty();
+                let text_color = if running { ACCENT } else { INPUT_TEXT };
+                let mut button = egui::Button::new(
+                    RichText::new((index + 1).to_string())
+                        .size(11.0)
+                        .color(text_color)
+                        .strong(),
+                )
+                .fill(Color32::WHITE)
+                .rounding(7.0);
+                if selected {
+                    button = button.stroke(Stroke::new(2.0_f32, ACCENT));
+                }
+                let hint = if is_empty {
+                    format!("Ролик {}: пусто", index + 1)
+                } else {
+                    format!("Ролик {}: {}", index + 1, self.queue[index].path)
+                };
+                if ui.add(button).on_hover_text(hint).clicked() {
+                    clicked_item = Some(index);
+                }
+            }
+            if ui
+                .add_enabled(
+                    !self.running && self.queue.len() < MAX_QUEUE_ITEMS,
+                    egui::Button::new(RichText::new("+").size(11.0).color(INPUT_TEXT).strong())
+                        .fill(Color32::WHITE)
+                        .rounding(7.0),
+                )
+                .on_hover_text("Добавить ролик в очередь")
+                .clicked()
+            {
+                add_item = true;
+            }
+        });
+        // Кнопку удаления показываем только когда есть что удалять; без неё
+        // не оставляем пустую строку, иначе карточка выглядит выше нужного.
+        if self.queue.len() > 1 {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.running,
+                        egui::Button::new(
+                            RichText::new("Удалить ролик").size(11.0).color(INPUT_TEXT),
+                        )
+                        .fill(Color32::WHITE)
+                        .rounding(7.0),
+                    )
+                    .on_hover_text("Удалить выбранный ролик из очереди")
+                    .clicked()
+                {
+                    remove_item = true;
+                }
+            });
+        }
+        if let Some(index) = clicked_item {
+            self.select_video(index);
+        }
+        if add_item && self.queue.len() < MAX_QUEUE_ITEMS {
+            self.sync_current_video_settings();
+            self.queue.push(QueueItem::default());
+            let index = self.queue.len() - 1;
+            self.selected_video = index;
+            self.load_video_settings(index);
+            self.clear_video_preview();
+            self.clear_banner_preview();
+            self.set_log_message(format!(
+                "Ролик {} добавлен в очередь. Выберите для него видео и папку экспорта.",
+                index + 1
+            ));
+        }
+        if remove_item {
+            self.sync_current_video_settings();
+            let index = self.selected_video_index();
+            self.queue.remove(index);
+            self.selected_video = index.min(self.queue.len().saturating_sub(1));
+            self.load_video_settings(self.selected_video);
+            self.reload_selected_video_preview();
+            self.reload_selected_banner_preview();
+            self.set_log_message(format!(
+                "Ролик удалён из очереди, осталось: {}.",
+                self.queue.len()
+            ));
+        }
     }
 
     fn set_log_message(&mut self, message: impl Into<String>) {
@@ -1820,6 +2145,62 @@ fn plan_zalipalka_runs(duration: f64, runs: &[ZalipalkaRun]) -> Vec<(f64, f64)> 
     plan
 }
 
+/// Делит очередь на готовые к обработке ролики и непустые ячейки с
+/// несуществующими файлами. Пустые ячейки просто пропускаются.
+fn plan_queue(queue: &[QueueItem], is_file: impl Fn(&Path) -> bool) -> (Vec<usize>, Vec<usize>) {
+    let mut queued = Vec::new();
+    let mut missing = Vec::new();
+    for (index, item) in queue.iter().enumerate() {
+        let path = item.path.trim();
+        if path.is_empty() {
+            continue;
+        }
+        if is_file(Path::new(path)) {
+            queued.push(index);
+        } else {
+            missing.push(index);
+        }
+    }
+    (queued, missing)
+}
+
+/// Номер настраиваемого ролика (нумерация с единицы) и общее число
+/// роликов в очереди.
+fn queue_progress(queue: &[QueueItem], selected: usize) -> (usize, usize) {
+    let total = queue.len().max(1);
+    let current = (selected + 1).clamp(1, total);
+    (current, total)
+}
+
+/// Собирает задание обработки из одного ролика очереди. Настройки берутся
+/// только из этого ролика, поэтому у каждого видео они свои.
+fn queue_job(item: &QueueItem) -> JobConfig {
+    let parts = item.settings.parts.clamp(1, MAX_PARTS);
+    let part_settings: Vec<PartSettings> = item
+        .settings
+        .part_settings
+        .iter()
+        .take(parts)
+        .map(|settings| PartSettings {
+            header: settings.header.trim().to_owned(),
+            footer: settings.footer.trim().to_owned(),
+            ..settings.clone()
+        })
+        .collect();
+    let banner = item.settings.banner_path.trim();
+    JobConfig {
+        input: PathBuf::from(item.path.trim()),
+        banner: if banner.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(banner))
+        },
+        output: PathBuf::from(item.settings.output_folder.trim()),
+        parts,
+        part_settings,
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker(ctx);
@@ -1847,7 +2228,7 @@ impl eframe::App for App {
         if self.running || self.preview_loading {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if self.current_part().zalipalki.enabled {
+        if self.current_part().zalipalki.enabled && !self.zalipalka_paused {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
         if self
@@ -2024,6 +2405,52 @@ fn card_with_min_height(
         })
         .response
         .rect
+}
+
+/// Кнопка «пуск/пауза» в стиле видеоплеера: скруглённый прямоугольник
+/// с белой иконкой. Возвращает true, если по ней кликнули.
+fn draw_play_pause_button(ui: &mut egui::Ui, paused: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(56.0, 36.0), egui::Sense::click());
+    let fill = if response.hovered() {
+        Color32::from_rgb(138, 118, 255)
+    } else {
+        ACCENT
+    };
+    ui.painter().rect_filled(rect, 9.0, fill);
+    let center = rect.center();
+    if paused {
+        let points = vec![
+            egui::pos2(center.x - 5.0, center.y - 8.5),
+            egui::pos2(center.x - 5.0, center.y + 8.5),
+            egui::pos2(center.x + 9.0, center.y),
+        ];
+        ui.painter().add(egui::Shape::convex_polygon(
+            points,
+            Color32::WHITE,
+            Stroke::NONE,
+        ));
+    } else {
+        let bar = Vec2::new(5.0, 17.0);
+        let gap = 4.0;
+        let left = center.x - bar.x - gap * 0.5;
+        let top = center.y - bar.y * 0.5;
+        for offset in [0.0, bar.x + gap] {
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(egui::pos2(left + offset, top), bar),
+                1.5,
+                Color32::WHITE,
+            );
+        }
+    }
+    let hint = if paused {
+        "Запустить симуляцию"
+    } else {
+        "Поставить симуляцию на паузу"
+    };
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hint)
+        .clicked()
 }
 
 fn section_title(ui: &mut egui::Ui, number: &str, title: &str, subtitle: &str) {
@@ -3860,13 +4287,98 @@ mod tests {
     use super::{
         centered_banner_preview_rect, clip_cues, color_to_ffmpeg, compact_log_message,
         fitted_banner_output_size, fitted_banner_preview_rect, footer_bottom_y, is_still_image,
-        lowercase_first_character, parse_ass_cues, parse_srt_cues, plan_zalipalka_runs,
-        retain_recent_log_lines, subtitle_line_baseline, wrap_preview_text, wrap_subtitle_text,
-        zalipalka_preview_rect, JobConfig, PartSettings, SubtitleCue, WorkerMessage, ZalipalkaRun,
-        ZalipalkiSettings, MAX_ZALIPALKA_RUNS, SUBTITLE_BASELINE_OFFSET, SUBTITLE_LINE_HEIGHT,
-        SUBTITLE_TOP_Y, ZALIPALKA_BOTTOM_MARGIN_SHARE,
+        lowercase_first_character, parse_ass_cues, parse_srt_cues, plan_queue, plan_zalipalka_runs,
+        queue_job, queue_progress, retain_recent_log_lines, subtitle_line_baseline,
+        wrap_preview_text, wrap_subtitle_text, zalipalka_preview_rect, JobConfig, PartSettings,
+        QueueItem, QueueStatus, SubtitleCue, WorkerMessage, ZalipalkaRun, ZalipalkiSettings,
+        MAX_ZALIPALKA_RUNS, SUBTITLE_BASELINE_OFFSET, SUBTITLE_LINE_HEIGHT, SUBTITLE_TOP_Y,
+        ZALIPALKA_BOTTOM_MARGIN_SHARE,
     };
     use eframe::egui::{pos2, Color32, Rect, Vec2};
+
+    #[test]
+    fn plans_queue_in_order_and_marks_empty_and_missing_items() {
+        let item = |path: &str, status: QueueStatus| QueueItem {
+            path: path.to_owned(),
+            status,
+            ..QueueItem::default()
+        };
+        let queue = vec![
+            item(" a.mp4 ", QueueStatus::Idle),
+            QueueItem::default(),
+            item("missing.mp4", QueueStatus::Idle),
+            item("b.mp4", QueueStatus::Done),
+        ];
+
+        let (queued, missing) = plan_queue(&queue, |path| {
+            matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("a.mp4" | "b.mp4")
+            )
+        });
+
+        assert_eq!(queued, vec![0, 3]);
+        assert_eq!(missing, vec![2]);
+    }
+
+    #[test]
+    fn plans_no_queue_entries_when_every_item_is_empty() {
+        let queue = vec![QueueItem::default(), QueueItem::default()];
+        let (queued, missing) = plan_queue(&queue, |_| true);
+        assert!(queued.is_empty());
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn counts_queue_progress_by_all_queue_items() {
+        let mut one = QueueItem::default();
+        one.path = "one.mp4".to_owned();
+        assert_eq!(queue_progress(&[one.clone()], 0), (1, 1));
+
+        let mut two = QueueItem::default();
+        two.path = "two.mp4".to_owned();
+        let queue = vec![one, two];
+        assert_eq!(queue_progress(&queue, 0), (1, 2));
+        assert_eq!(queue_progress(&queue, 1), (2, 2));
+
+        assert_eq!(queue_progress(&[], 0), (1, 1));
+    }
+
+    #[test]
+    fn builds_individual_jobs_from_each_queue_item_settings() {
+        let mut first = QueueItem::default();
+        first.path = "first.mp4".to_owned();
+        first.settings.output_folder = "C:/export-one".to_owned();
+        first.settings.parts = 2;
+        first.settings.part_settings = vec![
+            PartSettings {
+                header: "  Заголовок  ".to_owned(),
+                ..PartSettings::default()
+            },
+            PartSettings::default(),
+        ];
+        let mut second = QueueItem::default();
+        second.path = "second.mp4".to_owned();
+        second.settings.banner_path = "banner.mp4".to_owned();
+        second.settings.output_folder = "C:/export-two".to_owned();
+
+        let first_job = queue_job(&first);
+        let second_job = queue_job(&second);
+
+        assert_eq!(first_job.input, std::path::PathBuf::from("first.mp4"));
+        assert_eq!(first_job.output, std::path::PathBuf::from("C:/export-one"));
+        assert_eq!(first_job.parts, 2);
+        assert_eq!(first_job.part_settings.len(), 2);
+        assert_eq!(first_job.part_settings[0].header, "Заголовок");
+        assert!(first_job.banner.is_none());
+
+        assert_eq!(second_job.parts, 1);
+        assert_eq!(second_job.output, std::path::PathBuf::from("C:/export-two"));
+        assert_eq!(
+            second_job.banner,
+            Some(std::path::PathBuf::from("banner.mp4"))
+        );
+    }
 
     #[test]
     fn plans_independent_runs_and_assigns_the_tail_to_the_last_tab() {
