@@ -276,6 +276,7 @@ struct App {
     /// Симуляция залипалки на паузе. Включается на паузу при активации
     /// залипалок, запускается кнопкой.
     zalipalka_paused: bool,
+    processing_expanded: bool,
     zalipalka_preset_textures: Vec<egui::TextureHandle>,
     zalipalka_gif_receiver: Receiver<(usize, Vec<zalipalki::GifFrame>)>,
     zalipalka_gifs: Vec<ZalipalkaGif>,
@@ -429,6 +430,7 @@ impl App {
             zalipalka_rgba: vec![0; ZALIPALKA_SIM_SIZE * ZALIPALKA_SIM_SIZE * 4],
             zalipalka_texture: None,
             zalipalka_paused: true,
+            processing_expanded: false,
             zalipalka_preset_textures,
             zalipalka_gif_receiver,
             zalipalka_gifs: (0..zalipalki::PRESET_COUNT)
@@ -453,6 +455,32 @@ impl App {
             .selected_part
             .min(self.part_settings.len().saturating_sub(1));
         &mut self.part_settings[index]
+    }
+
+    fn source_video_selected(&self) -> bool {
+        let path = self
+            .queue
+            .get(self.selected_video_index())
+            .map(|item| item.path.trim())
+            .unwrap_or("");
+        !path.is_empty()
+            && Path::new(path).is_file()
+            && self.preview_loading == false
+            && self.preview_texture.is_some()
+            && self.video_duration_secs.is_some()
+    }
+
+    fn normalize_source_dependent_settings(&mut self) {
+        if self.source_video_selected() {
+            return;
+        }
+        self.processing_expanded = false;
+        for settings in &mut self.part_settings {
+            settings.use_subtitles = false;
+            settings.zalipalki.enabled = false;
+        }
+        self.zalipalka_paused = true;
+        self.zalipalka_built = None;
     }
 
     fn selected_video_index(&self) -> usize {
@@ -785,6 +813,10 @@ impl App {
         }
         self.preview_loading = false;
         self.preview_deadline = None;
+        self.preview_texture = None;
+        self.preview_blur_texture = None;
+        self.video_duration_secs = None;
+        self.normalize_source_dependent_settings();
         self.set_log_message(format!(
             "Не удалось подготовить превью за {PREVIEW_TIMEOUT_SECS} секунд — файл пропущен"
         ));
@@ -967,6 +999,10 @@ impl App {
                             });
                         }
                         Err(error) => {
+                            self.preview_texture = None;
+                            self.preview_blur_texture = None;
+                            self.video_duration_secs = None;
+                            self.normalize_source_dependent_settings();
                             self.set_log_message(format!("Не удалось создать превью: {error}"));
                         }
                     }
@@ -1010,6 +1046,7 @@ impl App {
         viewport_offset: Vec2,
         viewport_origin: egui::Pos2,
     ) {
+        self.normalize_source_dependent_settings();
         let viewport_delta = viewport_origin
             - self.last_viewport_origin
             - (viewport_offset - self.last_viewport_offset);
@@ -1103,16 +1140,36 @@ impl App {
             self.current_video_path_mut(),
             "Выбрать видео…",
             "Обзор",
+            true,
         );
         if video_path_changed {
             let index = self.selected_video_index();
             self.queue[index].status = QueueStatus::Idle;
             if self.queue[index].path.trim().is_empty() {
                 self.clear_video_preview();
+            } else if Path::new(self.queue[index].path.trim()).is_file() {
+                let path = PathBuf::from(self.queue[index].path.trim());
+                self.load_video_preview(path);
+            } else {
+                self.clear_video_preview();
             }
         }
         if choose_video {
             self.choose_file("video");
+        }
+        ui.add_space(12.0);
+        let source_available = self.source_video_selected();
+        if path_input(
+            ui,
+            "Папка экспорта",
+            &mut self.output_folder,
+            "Выбрать папку…",
+            "Обзор",
+            source_available,
+        )
+        .0
+        {
+            self.choose_folder();
         }
         ui.add_space(12.0);
         let (choose_banner, banner_path_changed) = path_input(
@@ -1121,6 +1178,7 @@ impl App {
             &mut self.banner_path,
             "Добавить баннер…",
             "Обзор",
+            source_available,
         );
         if choose_banner {
             self.choose_file("banner");
@@ -1134,22 +1192,26 @@ impl App {
                 self.clear_banner_preview();
             }
         }
-        ui.add_space(12.0);
-        if path_input(
-            ui,
-            "Папка экспорта",
-            &mut self.output_folder,
-            "Выбрать папку…",
-            "Обзор",
-        )
-        .0
-        {
-            self.choose_folder();
-        }
     }
 
     fn draw_settings_card(&mut self, ui: &mut egui::Ui) {
-        section_title(ui, "", "Обработка", "Формат, нарезка и оформление");
+        let source_available = self.source_video_selected();
+        ui.horizontal(|ui| {
+            section_title(ui, "", "Обработка", "Формат, нарезка и оформление");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_enabled(
+                    source_available,
+                    egui::Checkbox::new(
+                        &mut self.processing_expanded,
+                        RichText::new("Добавить").color(TEXT),
+                    ),
+                );
+            });
+        });
+        if !self.processing_expanded {
+            return;
+        }
+
         ui.add_space(8.0);
         let mut parts = self.parts;
         ui.horizontal(|ui| {
@@ -1279,6 +1341,7 @@ impl App {
     fn draw_zalipalki_card(&mut self, ui: &mut egui::Ui) {
         let selected_part = self.selected_part;
         let has_several_parts = self.parts > 1;
+        let source_available = self.source_video_selected();
         let mut enabled = self.current_part().zalipalki.enabled;
         ui.horizontal(|ui| {
             section_title(
@@ -1293,7 +1356,13 @@ impl App {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .checkbox(&mut enabled, RichText::new("Добавить").color(TEXT))
+                    .add_enabled(
+                        source_available,
+                        egui::Checkbox::new(
+                            &mut enabled,
+                            RichText::new("Добавить").color(TEXT),
+                        ),
+                    )
                     .changed()
                 {
                     if let Some(settings) = self.part_settings.get_mut(selected_part) {
@@ -1715,6 +1784,7 @@ impl App {
         let color_picker_position = self.color_picker_position;
         let has_several_parts = self.parts > 1;
         let selected_part = self.selected_part;
+        let source_available = self.source_video_selected();
         let use_subtitles = self.current_part().use_subtitles;
         ui.horizontal(|ui| {
             section_title(
@@ -1730,7 +1800,13 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let mut enabled = use_subtitles;
                 if ui
-                    .checkbox(&mut enabled, RichText::new("Добавить").color(TEXT))
+                    .add_enabled(
+                        source_available,
+                        egui::Checkbox::new(
+                            &mut enabled,
+                            RichText::new("Добавить").color(TEXT),
+                        ),
+                    )
                     .changed()
                 {
                     if let Some(settings) = self.part_settings.get_mut(selected_part) {
@@ -2033,7 +2109,6 @@ impl App {
             for index in 0..self.queue.len() {
                 let running = self.running_item == Some(index);
                 let selected = self.selected_video_index() == index;
-                let is_empty = self.queue[index].path.trim().is_empty();
                 let text_color = if running { ACCENT } else { INPUT_TEXT };
                 let mut button = egui::Button::new(
                     RichText::new((index + 1).to_string())
@@ -2046,12 +2121,7 @@ impl App {
                 if selected {
                     button = button.stroke(Stroke::new(2.0_f32, ACCENT));
                 }
-                let hint = if is_empty {
-                    format!("Ролик {}: пусто", index + 1)
-                } else {
-                    format!("Ролик {}: {}", index + 1, self.queue[index].path)
-                };
-                if ui.add(button).on_hover_text(hint).clicked() {
+                if ui.add(button).clicked() {
                     clicked_item = Some(index);
                 }
             }
@@ -2062,7 +2132,6 @@ impl App {
                         .fill(Color32::WHITE)
                         .rounding(7.0),
                 )
-                .on_hover_text("Добавить ролик в очередь")
                 .clicked()
             {
                 add_item = true;
@@ -2081,7 +2150,6 @@ impl App {
                         .fill(Color32::WHITE)
                         .rounding(7.0),
                     )
-                    .on_hover_text("Удалить выбранный ролик из очереди")
                     .clicked()
                 {
                     remove_item = true;
@@ -2447,14 +2515,8 @@ fn draw_play_pause_button(ui: &mut egui::Ui, paused: bool) -> bool {
             );
         }
     }
-    let hint = if paused {
-        "Запустить симуляцию"
-    } else {
-        "Поставить симуляцию на паузу"
-    };
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(hint)
         .clicked()
 }
 
@@ -2480,6 +2542,7 @@ fn path_input(
     value: &mut String,
     hint: &str,
     button_label: &str,
+    enabled: bool,
 ) -> (bool, bool) {
     let mut clicked = false;
     let mut changed = false;
@@ -2491,14 +2554,15 @@ fn path_input(
         let input_width =
             (ui.available_width() - button_width - ui.spacing().item_spacing.x).max(80.0);
         clicked = ui
-            .add_sized(
-                Vec2::new(button_width, ui.spacing().interact_size.y),
+            .add_enabled(
+                enabled,
                 egui::Button::new(RichText::new(button_label).size(11.0).color(INPUT_TEXT))
                     .fill(Color32::WHITE),
             )
             .clicked();
         changed = ui
-            .add(
+            .add_enabled(
+                enabled,
                 egui::TextEdit::singleline(value)
                     .hint_text(RichText::new(hint).color(INPUT_HINT))
                     .text_color(INPUT_TEXT)
