@@ -50,9 +50,11 @@ const TRANSCRIBE_PROGRESS_SHARE: f32 = 0.10;
 const PREVIEW_TIMEOUT_SECS: u64 = 20;
 const ZALIPALKA_SIM_SIZE: usize = 337;
 const ZALIPALKA_GIF_SIZE: u32 = 96;
-const ZALIPALKA_OUTPUT_SIZE: u32 = 540;
+const ZALIPALKA_OUTPUT_SIZE: u32 = 360;
+const ZALIPALKA_CORNER_RADIUS: f32 = 18.0;
 const ZALIPALKA_OUTPUT_BOTTOM_MARGIN: f64 = 36.0;
-const ZALIPALKA_WIDTH_SHARE: f32 = 0.50;
+/// Ширина залипалки в превью: в 1.5 раза меньше прежних 50% кадра.
+const ZALIPALKA_WIDTH_SHARE: f32 = 0.5 / 1.5;
 const ZALIPALKA_BOTTOM_MARGIN_SHARE: f32 = 36.0 / 1920.0;
 const ZALIPALKA_FPS: u32 = 30;
 /// Верхний предел вкладок-повторов, чтобы очень длинное видео не плодило
@@ -1854,13 +1856,16 @@ impl App {
             let preset_index = zalipalki::preset_index(self.current_run().kind);
             if let Some(texture) = self.zalipalka_preset_textures.get(preset_index) {
                 let zalipalka_rect = zalipalka_preview_rect(screen);
+                let rounding = (zalipalka_rect.width() * ZALIPALKA_CORNER_RADIUS
+                    / ZALIPALKA_OUTPUT_SIZE as f32)
+                    .clamp(3.0, 18.0);
                 paint_clipped_texture(
                     ui,
                     texture,
                     zalipalka_rect,
                     egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                     screen,
-                    0.0,
+                    rounding,
                 );
             }
         }
@@ -1964,9 +1969,9 @@ impl App {
         } else {
             format!("{:.0}%", self.progress * 100.0)
         };
-        paint_spaced_text(
-            ui.painter(),
+        ui.painter().text(
             progress.rect.center(),
+            egui::Align2::CENTER_CENTER,
             &progress_label,
             egui::FontId::proportional(11.0),
             Color32::BLACK,
@@ -2993,44 +2998,6 @@ fn paint_preview_text(
     painter.text(position, egui::Align2::CENTER_CENTER, text, font, color);
 }
 
-fn paint_spaced_text(
-    painter: &egui::Painter,
-    center: egui::Pos2,
-    text: &str,
-    font: egui::FontId,
-    color: Color32,
-) {
-    let glyphs: Vec<String> = text
-        .chars()
-        .map(|character| character.to_string())
-        .collect();
-    let glyph_widths: Vec<f32> = glyphs
-        .iter()
-        .map(|glyph| {
-            painter
-                .layout_no_wrap(glyph.clone(), font.clone(), color)
-                .size()
-                .x
-        })
-        .collect();
-    let letter_spacing = 2.5;
-    let total_width =
-        glyph_widths.iter().sum::<f32>() + letter_spacing * glyphs.len().saturating_sub(1) as f32;
-    let mut x = center.x - total_width * 0.5;
-
-    for (glyph, width) in glyphs.iter().zip(glyph_widths) {
-        let position = egui::pos2(x + width * 0.5, center.y);
-        painter.text(
-            position,
-            egui::Align2::CENTER_CENTER,
-            glyph,
-            font.clone(),
-            color,
-        );
-        x += width + letter_spacing;
-    }
-}
-
 fn probe_video_dimensions(input: &Path) -> Result<(usize, usize), String> {
     let output = hidden_command("ffprobe")
         .args([
@@ -3545,8 +3512,13 @@ fn render_part(job: &PartRenderJob<'_>, on_progress: &mut dyn FnMut(f32)) -> Res
             .round()
             .max(0.0) as u32;
         graph.push_str(&format!(
-            "[{index}:v]scale={ZALIPALKA_OUTPUT_SIZE}:{ZALIPALKA_OUTPUT_SIZE},setsar=1[zalip];\
+            "[{index}:v]scale={ZALIPALKA_OUTPUT_SIZE}:{ZALIPALKA_OUTPUT_SIZE},setsar=1,format=rgba,\
+             geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':\
+            a='255*if(gt(sqrt(pow(max(abs(X-(W-1)/2)-((W-1)/2-{radius})\\,0)\\,2)+\
+            pow(max(abs(Y-(H-1)/2)-((H-1)/2-{radius})\\,0)\\,2))\\,{radius})\\,0\\,1)'[zalip];\
              [{current}][zalip]overlay={x}:{y}:eof_action=pass[vz];"
+            ,
+            radius = ZALIPALKA_CORNER_RADIUS as u32,
         ));
         current = "vz";
     }
@@ -4757,12 +4729,12 @@ mod tests {
     }
 
     #[test]
-    fn places_zalipalka_overlay_half_width_centered_above_bottom_margin() {
+    fn places_zalipalka_overlay_third_width_centered_above_bottom_margin() {
         let screen = Rect::from_min_max(pos2(10.0, 20.0), pos2(118.0, 212.0));
         let overlay = zalipalka_preview_rect(screen);
 
-        assert!((overlay.width() - 54.0).abs() < 0.01);
-        assert!((overlay.height() - 54.0).abs() < 0.01);
+        assert!((overlay.width() - 36.0).abs() < 0.01);
+        assert!((overlay.height() - 36.0).abs() < 0.01);
         assert!((overlay.center().x - screen.center().x).abs() < 0.01);
         let margin = screen.height() * ZALIPALKA_BOTTOM_MARGIN_SHARE;
         assert!((screen.bottom() - overlay.bottom() - margin).abs() < 0.01);

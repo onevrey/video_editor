@@ -393,13 +393,23 @@ impl Renderer {
 
     pub fn to_rgba(&self, out: &mut [u8]) {
         let n = self.w * self.h;
+        let radius = (self.w.min(self.h) as f32 * 18.0 / 360.0).clamp(4.0, 18.0);
+        let cx = (self.w - 1) as f32 * 0.5;
+        let cy = (self.h - 1) as f32 * 0.5;
+        let half_x = cx - radius;
+        let half_y = cy - radius;
         for i in 0..n {
             let s = i * 3;
             let d = i * 4;
+            let x = i % self.w;
+            let y = i / self.w;
+            let dx = ((x as f32 - cx).abs() - half_x).max(0.0);
+            let dy = ((y as f32 - cy).abs() - half_y).max(0.0);
+            let outside = (dx * dx + dy * dy).sqrt();
             out[d] = (self.buf[s].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             out[d + 1] = (self.buf[s + 1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             out[d + 2] = (self.buf[s + 2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            out[d + 3] = 255;
+            out[d + 3] = if outside <= radius { 255 } else { 0 };
         }
     }
 }
