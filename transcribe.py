@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 
-MODEL_NAME = os.environ.get("WHISPER_MODEL", "large")
+MODEL_NAME = os.environ.get("WHISPER_MODEL", "large-v3")
 LANGUAGE = os.environ.get("WHISPER_LANGUAGE", "ru")
 
 
@@ -25,6 +25,11 @@ def main() -> int:
     )
     parser.add_argument("input", type=Path, help="input video or audio file")
     parser.add_argument("output", type=Path, help="output SRT file")
+    parser.add_argument(
+        "--model",
+        default=MODEL_NAME,
+        help="Whisper model name",
+    )
     args = parser.parse_args()
 
     if not args.input.is_file():
@@ -39,7 +44,7 @@ def main() -> int:
         )
         return 1
 
-    model = whisper.load_model(MODEL_NAME)
+    model = whisper.load_model(args.model)
     result = model.transcribe(
         str(args.input),
         language=LANGUAGE or None,

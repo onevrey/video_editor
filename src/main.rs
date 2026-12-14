@@ -5,12 +5,14 @@ mod zalipalki;
 use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke, Vec2};
 use process::hidden_command;
 use std::{
+    collections::HashMap,
     fs,
     fs::OpenOptions,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
         Mutex, OnceLock,
     },
@@ -64,6 +66,11 @@ const COLOR_PICKER_GAP: f32 = 17.0;
 const COLOR_PICKER_HEIGHT: f32 = 160.0;
 const BANNER_IMAGE_DISPLAY_SECS: f64 = 3.0;
 const BANNER_PAUSE_MAX_SECS: f64 = 30.0;
+const WHISPER_MODELS: [&str; 8] = [
+    "tiny", "base", "small", "medium", "large", "large-v2", "large-v3", "turbo",
+];
+const RECOMMENDED_WHISPER_MODEL: &str = "large-v3";
+static PUBLISH_JOB_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct AppLogger {
     path: PathBuf,
@@ -86,6 +93,81 @@ enum BannerMode {
     CenterPause,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PublishVisibility {
+    Public,
+    Private,
+}
+
+#[derive(Clone, PartialEq)]
+struct PublicationSettings {
+    enabled: bool,
+    tiktok: bool,
+    youtube: bool,
+    tiktok_cookies: String,
+    youtube_cookies: String,
+    visibility: PublishVisibility,
+    description: String,
+}
+
+impl Default for PublicationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            tiktok: true,
+            youtube: false,
+            tiktok_cookies: String::new(),
+            youtube_cookies: String::new(),
+            visibility: PublishVisibility::Private,
+            description: String::new(),
+        }
+    }
+}
+
+impl PublicationSettings {
+    fn platforms(&self) -> Vec<UploadPlatform> {
+        let mut platforms = Vec::new();
+        if self.tiktok {
+            platforms.push(UploadPlatform::TikTok);
+        }
+        if self.youtube {
+            platforms.push(UploadPlatform::YouTube);
+        }
+        platforms
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum UploadPlatform {
+    TikTok,
+    YouTube,
+}
+
+impl UploadPlatform {
+    fn label(self) -> &'static str {
+        match self {
+            Self::TikTok => "TikTok",
+            Self::YouTube => "YouTube Shorts",
+        }
+    }
+
+    fn folder(self) -> &'static str {
+        match self {
+            Self::TikTok => "TikTok Uploader",
+            Self::YouTube => "YouTube Shorts Uploader",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PublishPlan {
+    platforms: Vec<UploadPlatform>,
+    visibility: PublishVisibility,
+    description: String,
+    tiktok_cookies: Option<PathBuf>,
+    youtube_cookies: Option<PathBuf>,
+}
+
 #[derive(Clone)]
 struct JobConfig {
     input: PathBuf,
@@ -93,6 +175,9 @@ struct JobConfig {
     output: PathBuf,
     parts: usize,
     part_settings: Vec<PartSettings>,
+    publish: Option<PublishPlan>,
+    /// Результат собран во временной папке проекта и удаляется после публикации.
+    temp_output: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -153,6 +238,7 @@ struct PartSettings {
     subtitle_color: Color32,
     subtitle_outline_color: Color32,
     subtitle_outline: bool,
+    whisper_model: String,
     zalipalki: ZalipalkiSettings,
 }
 
@@ -171,6 +257,7 @@ impl Default for PartSettings {
             subtitle_color: Color32::WHITE,
             subtitle_outline_color: Color32::BLACK,
             subtitle_outline: true,
+            whisper_model: RECOMMENDED_WHISPER_MODEL.to_owned(),
             zalipalki: ZalipalkiSettings::default(),
         }
     }
@@ -192,8 +279,10 @@ struct VideoSettings {
     banner_path: String,
     output_folder: String,
     parts: usize,
+    processing_expanded: bool,
     part_settings: Vec<PartSettings>,
     selected_part: usize,
+    publication: PublicationSettings,
 }
 
 impl Default for VideoSettings {
@@ -202,8 +291,10 @@ impl Default for VideoSettings {
             banner_path: String::new(),
             output_folder: String::new(),
             parts: 1,
+            processing_expanded: false,
             part_settings: vec![PartSettings::default()],
             selected_part: 0,
+            publication: PublicationSettings::default(),
         }
     }
 }
@@ -249,6 +340,7 @@ struct App {
     parts: usize,
     part_settings: Vec<PartSettings>,
     selected_part: usize,
+    publication: PublicationSettings,
     running: bool,
     /// Индекс ролика очереди, который обрабатывается прямо сейчас.
     running_item: Option<usize>,
@@ -406,6 +498,7 @@ impl App {
             parts: 1,
             part_settings: vec![PartSettings::default()],
             selected_part: 0,
+            publication: PublicationSettings::default(),
             running: false,
             running_item: None,
             progress: 0.0,
@@ -470,11 +563,21 @@ impl App {
             && self.video_duration_secs.is_some()
     }
 
+    fn selected_source_file_exists(&self) -> bool {
+        let path = self
+            .queue
+            .get(self.selected_video_index())
+            .map(|item| item.path.trim())
+            .unwrap_or("");
+        !path.is_empty() && Path::new(path).is_file()
+    }
+
     fn normalize_source_dependent_settings(&mut self) {
-        if self.source_video_selected() {
+        if self.selected_source_file_exists() {
             return;
         }
         self.processing_expanded = false;
+        self.publication.enabled = false;
         for settings in &mut self.part_settings {
             settings.use_subtitles = false;
             settings.zalipalki.enabled = false;
@@ -499,8 +602,10 @@ impl App {
         settings.banner_path = self.banner_path.clone();
         settings.output_folder = self.output_folder.clone();
         settings.parts = self.parts;
+        settings.processing_expanded = self.processing_expanded;
         settings.selected_part = self.selected_part;
         settings.part_settings = self.part_settings.clone();
+        settings.publication = self.publication.clone();
     }
 
     /// Загружает настройки ролика очереди в интерфейс.
@@ -509,8 +614,10 @@ impl App {
         self.banner_path = settings.banner_path;
         self.output_folder = settings.output_folder;
         self.parts = settings.parts.clamp(1, MAX_PARTS);
+        self.processing_expanded = settings.processing_expanded;
         self.part_settings = settings.part_settings;
         self.sync_part_settings();
+        self.publication = settings.publication;
         self.selected_part = settings
             .selected_part
             .min(self.part_settings.len().saturating_sub(1));
@@ -742,6 +849,8 @@ impl App {
             "banner" => dialog
                 .add_filter("Медиафайлы", &["mov", "mp4", "gif", "png", "jpg", "jpeg"])
                 .pick_file(),
+            "tiktok_cookies" => dialog.add_filter("Cookies TikTok", &["txt"]).pick_file(),
+            "youtube_cookies" => dialog.add_filter("Cookies YouTube", &["txt"]).pick_file(),
             _ => None,
         };
         if let Some(path) = selected {
@@ -755,6 +864,12 @@ impl App {
                 "banner" => {
                     self.banner_path = path.to_string_lossy().into_owned();
                     self.load_banner_preview(path);
+                }
+                "tiktok_cookies" => {
+                    self.publication.tiktok_cookies = path.to_string_lossy().into_owned();
+                }
+                "youtube_cookies" => {
+                    self.publication.youtube_cookies = path.to_string_lossy().into_owned();
                 }
                 _ => {}
             }
@@ -816,7 +931,6 @@ impl App {
         self.preview_texture = None;
         self.preview_blur_texture = None;
         self.video_duration_secs = None;
-        self.normalize_source_dependent_settings();
         self.set_log_message(format!(
             "Не удалось подготовить превью за {PREVIEW_TIMEOUT_SECS} секунд — файл пропущен"
         ));
@@ -857,16 +971,35 @@ impl App {
             self.queue[index].status = QueueStatus::Failed;
         }
         let mut ready_indexes = Vec::new();
+        let mut publication_without_platforms = false;
         for index in queued_indexes {
-            let folder = self.queue[index].settings.output_folder.trim();
-            if Path::new(folder).is_dir() {
+            let settings = &self.queue[index].settings;
+            let folder = settings.output_folder.trim();
+            let publish = settings.publication.enabled;
+            if publish && settings.publication.platforms().is_empty() {
+                publication_without_platforms = true;
+                self.queue[index].status = QueueStatus::Failed;
+                continue;
+            }
+            // Без папки экспорта обрабатываем только при включённой публикации:
+            // результат уйдёт во временную папку проекта.
+            let folder_ready = if folder.is_empty() {
+                publish
+            } else {
+                Path::new(folder).is_dir()
+            };
+            if folder_ready {
                 ready_indexes.push(index);
             } else {
                 self.queue[index].status = QueueStatus::Failed;
             }
         }
         if ready_indexes.is_empty() {
-            self.set_log_message("Выберите существующую папку сохранения");
+            self.set_log_message(if publication_without_platforms {
+                "Публикация включена, но не выбрана ни одна платформа"
+            } else {
+                "Выберите существующую папку сохранения"
+            });
             return;
         }
 
@@ -1002,7 +1135,6 @@ impl App {
                             self.preview_texture = None;
                             self.preview_blur_texture = None;
                             self.video_duration_secs = None;
-                            self.normalize_source_dependent_settings();
                             self.set_log_message(format!("Не удалось создать превью: {error}"));
                         }
                     }
@@ -1077,11 +1209,18 @@ impl App {
         ui.add_space(16.0);
 
         let available = viewport_size.x;
-        let left_width = (available * 0.58).clamp(360.0, 620.0);
-        let right_width = (available - left_width - 12.0).clamp(280.0, 460.0);
-        let content_width = left_width + right_width + 12.0;
+        let publication_visible = self.publication.enabled;
+        let left_width =
+            (available * if publication_visible { 0.44 } else { 0.58 }).clamp(360.0, 620.0);
+        let middle_width = if publication_visible {
+            (available * 0.22).clamp(280.0, 380.0)
+        } else {
+            0.0
+        };
+        let gaps = if publication_visible { 24.0 } else { 12.0 };
+        let right_width = (available - left_width - middle_width - gaps).clamp(280.0, 460.0);
+        let content_width = left_width + middle_width + right_width + gaps;
         let horizontal_offset = ((available - content_width) * 0.5).max(0.0);
-        let mut zalipalki_card_height = 0.0;
         let mut color_picker_position = None;
         let zalipalka_sim_visible = self.current_part().zalipalki.enabled;
         ui.horizontal_top(|ui| {
@@ -1094,12 +1233,22 @@ impl App {
                     ui.add_space(10.0);
                     card(ui, |ui| self.draw_settings_card(ui));
                     ui.add_space(10.0);
-                    zalipalki_card_height = card(ui, |ui| self.draw_zalipalki_card(ui)).height();
+                    card(ui, |ui| self.draw_zalipalki_card(ui));
                     ui.add_space(10.0);
                     card(ui, |ui| self.draw_subtitle_card(ui));
                 },
             );
             ui.add_space(12.0);
+            if publication_visible {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(middle_width, viewport_size.y),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        card(ui, |ui| self.draw_publication_card(ui));
+                    },
+                );
+                ui.add_space(12.0);
+            }
             ui.allocate_ui_with_layout(
                 Vec2::new(right_width, viewport_size.y),
                 Layout::top_down(Align::Min),
@@ -1113,12 +1262,7 @@ impl App {
                     let mut sim_bottom = None;
                     if zalipalka_sim_visible {
                         ui.add_space(10.0);
-                        sim_bottom = Some(
-                            card_with_min_height(ui, zalipalki_card_height, |ui| {
-                                self.draw_zalipalka_sim_card(ui)
-                            })
-                            .bottom(),
-                        );
+                        sim_bottom = Some(card(ui, |ui| self.draw_zalipalka_sim_card(ui)).bottom());
                     }
                     let picker_y = sim_bottom.unwrap_or(log_rect.bottom()) + COLOR_PICKER_GAP;
                     color_picker_position = Some(egui::pos2(log_rect.left(), picker_y));
@@ -1132,7 +1276,7 @@ impl App {
     }
 
     fn draw_media_card(&mut self, ui: &mut egui::Ui) {
-        section_title(ui, "", "Медиафайлы", "Исходник, баннер и папка результата");
+        section_title(ui, "", "Медиафайлы", "Исходник, баннер и папка экспорта");
         ui.add_space(10.0);
         let (choose_video, video_path_changed) = path_input(
             ui,
@@ -1191,6 +1335,114 @@ impl App {
             } else {
                 self.clear_banner_preview();
             }
+        }
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Публикация").size(11.0).color(MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_enabled(
+                    self.selected_source_file_exists(),
+                    egui::Checkbox::new(
+                        &mut self.publication.enabled,
+                        RichText::new("Добавить").color(TEXT),
+                    ),
+                );
+            });
+        });
+    }
+
+    fn draw_publication_card(&mut self, ui: &mut egui::Ui) {
+        section_title(ui, "", "Публикация", "Опубликовать вTikTok и YouTube Shorts");
+        ui.add_space(8.0);
+        ui.label(RichText::new("Куда загружать").size(11.0).color(MUTED));
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(
+                &mut self.publication.tiktok,
+                RichText::new("TikTok").color(TEXT),
+            );
+            ui.checkbox(
+                &mut self.publication.youtube,
+                RichText::new("YouTube Shorts").color(TEXT),
+            );
+        });
+        if self.publication.platforms().is_empty() {
+            ui.label(
+                RichText::new("Выберите хотя бы одну платформу.")
+                    .size(10.0)
+                    .color(Color32::from_rgb(190, 90, 90)),
+            );
+        }
+        if self.publication.tiktok {
+            ui.add_space(8.0);
+            if cookie_path_input(
+                ui,
+                "Cookies TikTok (Netscape .txt)",
+                &mut self.publication.tiktok_cookies,
+            ) {
+                self.choose_file("tiktok_cookies");
+            }
+            ui.label(
+                RichText::new("Пусто — использовать сохранённый вход.")
+                    .size(9.0)
+                    .color(MUTED),
+            );
+        }
+        if self.publication.youtube {
+            ui.add_space(8.0);
+            if cookie_path_input(
+                ui,
+                "Cookies YouTube (Netscape .txt)",
+                &mut self.publication.youtube_cookies,
+            ) {
+                self.choose_file("youtube_cookies");
+            }
+            ui.label(
+                RichText::new("Пусто — использовать сохранённый вход.")
+                    .size(9.0)
+                    .color(MUTED),
+            );
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new("Доступ").size(11.0).color(MUTED));
+        ui.horizontal_wrapped(|ui| {
+            selectable_chip(
+                ui,
+                &mut self.publication.visibility,
+                PublishVisibility::Public,
+                "Общедоступное",
+            );
+            selectable_chip(
+                ui,
+                &mut self.publication.visibility,
+                PublishVisibility::Private,
+                "Только для себя",
+            );
+        });
+        ui.add_space(8.0);
+        ui.label(RichText::new("Описание").size(11.0).color(MUTED));
+        ui.add(
+            egui::TextEdit::multiline(&mut self.publication.description)
+                .char_limit(5000)
+                .hint_text(RichText::new("Текст под видео…").color(INPUT_HINT))
+                .text_color(INPUT_TEXT)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(8.0);
+        if self.output_folder.trim().is_empty() {
+            ui.label(
+                RichText::new(
+                    "Папка экспорта не выбрана: ролики уйдут во временную папку проекта и удалятся после публикации.",
+                )
+                .size(10.0)
+                .color(MUTED),
+            );
+        } else {
+            ui.label(
+                RichText::new("Ролики сохранятся в папку экспорта и будут опубликованы.")
+                    .size(10.0)
+                    .color(MUTED),
+            );
         }
     }
 
@@ -1358,10 +1610,7 @@ impl App {
                 if ui
                     .add_enabled(
                         source_available,
-                        egui::Checkbox::new(
-                            &mut enabled,
-                            RichText::new("Добавить").color(TEXT),
-                        ),
+                        egui::Checkbox::new(&mut enabled, RichText::new("Добавить").color(TEXT)),
                     )
                     .changed()
                 {
@@ -1719,9 +1968,8 @@ impl App {
             10.0,
             Stroke::new(1.0_f32, Color32::from_rgb(48, 55, 68)),
         );
-        // Кнопка пуска/паузы — внизу карточки, в её свободном отступе.
-        let remaining = ui.available_height();
-        ui.add_space((remaining - 44.0).max(8.0));
+        // Кнопка пуска/паузы — под окном симуляции, на фиксированном отступе.
+        ui.add_space(10.0);
         ui.vertical_centered(|ui| {
             let toggle = self.zalipalka_paused;
             if draw_play_pause_button(ui, toggle) {
@@ -1802,10 +2050,7 @@ impl App {
                 if ui
                     .add_enabled(
                         source_available,
-                        egui::Checkbox::new(
-                            &mut enabled,
-                            RichText::new("Добавить").color(TEXT),
-                        ),
+                        egui::Checkbox::new(&mut enabled, RichText::new("Добавить").color(TEXT)),
                     )
                     .changed()
                 {
@@ -1816,6 +2061,73 @@ impl App {
             });
         });
         if self.current_part().use_subtitles {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Модель Whisper").size(11.0).color(MUTED));
+                let part_index = selected_part.min(self.part_settings.len().saturating_sub(1));
+                let model = &mut self.part_settings[part_index].whisper_model;
+                if !WHISPER_MODELS.contains(&model.as_str()) {
+                    *model = RECOMMENDED_WHISPER_MODEL.to_owned();
+                }
+                ui.scope(|combo_ui| {
+                    let style = combo_ui.style_mut();
+                    style.visuals.override_text_color = Some(Color32::BLACK);
+                    style.visuals.extreme_bg_color = Color32::WHITE;
+                    style.visuals.faint_bg_color = Color32::WHITE;
+                    style.visuals.window_fill = Color32::WHITE;
+                    style.visuals.panel_fill = Color32::WHITE;
+                    style.visuals.widgets.inactive.bg_fill = Color32::WHITE;
+                    style.visuals.widgets.inactive.weak_bg_fill = Color32::WHITE;
+                    style.visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+                    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::BLACK);
+                    style.visuals.widgets.hovered.bg_fill = Color32::WHITE;
+                    style.visuals.widgets.hovered.weak_bg_fill = Color32::WHITE;
+                    style.visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+                    style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::BLACK);
+                    style.visuals.widgets.active.bg_fill = Color32::WHITE;
+                    style.visuals.widgets.active.weak_bg_fill = Color32::WHITE;
+                    style.visuals.widgets.active.bg_stroke = Stroke::NONE;
+                    style.visuals.widgets.open.bg_fill = Color32::WHITE;
+                    style.visuals.widgets.open.weak_bg_fill = Color32::WHITE;
+                    style.visuals.widgets.open.bg_stroke = Stroke::NONE;
+                    style.visuals.selection.bg_fill = Color32::from_rgb(225, 221, 255);
+
+                    egui::ComboBox::from_id_salt("whisper-model")
+                        .width(170.0)
+                        .selected_text(if model.as_str() == RECOMMENDED_WHISPER_MODEL {
+                            RichText::new(format!("{model} (рекомендуемая)"))
+                                .size(11.0)
+                                .color(Color32::BLACK)
+                        } else {
+                            RichText::new(model.clone())
+                                .size(11.0)
+                                .color(Color32::BLACK)
+                        })
+                        .show_ui(combo_ui, |popup_ui| {
+                            popup_ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
+                            popup_ui.style_mut().visuals.window_fill = Color32::WHITE;
+                            popup_ui.style_mut().visuals.panel_fill = Color32::WHITE;
+                            popup_ui.style_mut().visuals.widgets.inactive.bg_fill = Color32::WHITE;
+                            popup_ui.style_mut().visuals.widgets.hovered.bg_fill =
+                                Color32::from_rgb(225, 221, 255);
+                            popup_ui.style_mut().visuals.widgets.hovered.weak_bg_fill =
+                                Color32::from_rgb(225, 221, 255);
+                            popup_ui.style_mut().visuals.selection.bg_fill =
+                                Color32::from_rgb(225, 221, 255);
+                            for available_model in WHISPER_MODELS {
+                                let label = if available_model == RECOMMENDED_WHISPER_MODEL {
+                                    format!("{available_model} (рекомендуемая)")
+                                } else {
+                                    available_model.to_owned()
+                                };
+                                popup_ui.selectable_value(
+                                    model,
+                                    available_model.to_owned(),
+                                    RichText::new(label).size(12.0).color(Color32::BLACK),
+                                );
+                            }
+                        });
+                });
+            });
             let part = self.current_part_mut();
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Цвет субтитров").size(11.0).color(MUTED));
@@ -2245,6 +2557,17 @@ fn queue_progress(queue: &[QueueItem], selected: usize) -> (usize, usize) {
     (current, total)
 }
 
+/// Приводит выбранную модель Whisper к одной из поддерживаемых. Пустое или
+/// неизвестное значение заменяется рекомендованной моделью.
+fn normalized_whisper_model(model: &str) -> String {
+    let model = model.trim();
+    if model.is_empty() || !WHISPER_MODELS.contains(&model) {
+        RECOMMENDED_WHISPER_MODEL.to_owned()
+    } else {
+        model.to_owned()
+    }
+}
+
 /// Собирает задание обработки из одного ролика очереди. Настройки берутся
 /// только из этого ролика, поэтому у каждого видео они свои.
 fn queue_job(item: &QueueItem) -> JobConfig {
@@ -2257,21 +2580,70 @@ fn queue_job(item: &QueueItem) -> JobConfig {
         .map(|settings| PartSettings {
             header: settings.header.trim().to_owned(),
             footer: settings.footer.trim().to_owned(),
+            whisper_model: normalized_whisper_model(&settings.whisper_model),
             ..settings.clone()
         })
         .collect();
     let banner = item.settings.banner_path.trim();
+    let publication = &item.settings.publication;
+    let platforms = publication.platforms();
+    let publish = if publication.enabled && !platforms.is_empty() {
+        Some(PublishPlan {
+            platforms,
+            visibility: publication.visibility,
+            description: publication.description.trim().to_owned(),
+            tiktok_cookies: optional_path(&publication.tiktok_cookies),
+            youtube_cookies: optional_path(&publication.youtube_cookies),
+        })
+    } else {
+        None
+    };
+    let folder = item.settings.output_folder.trim();
+    let temp_output = folder.is_empty() && publish.is_some();
+    let output = if temp_output {
+        // У каждого задания своя временная папка, чтобы ролики с одинаковым
+        // именем из разных видео не перезаписывали друг друга.
+        let sequence = PUBLISH_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+        publish_temp_root().join(format!("job-{}-{sequence}", std::process::id()))
+    } else {
+        PathBuf::from(folder)
+    };
     JobConfig {
         input: PathBuf::from(item.path.trim()),
-        banner: if banner.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(banner))
-        },
-        output: PathBuf::from(item.settings.output_folder.trim()),
+        banner: optional_path(banner),
+        output,
         parts,
         part_settings,
+        publish,
+        temp_output,
     }
+}
+
+fn optional_path(value: &str) -> Option<PathBuf> {
+    let value = value.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(value))
+    }
+}
+
+/// Папка для временных результатов публикации: в корне проекта, а у
+/// собранного приложения — рядом с исполняемым файлом.
+fn publish_temp_root() -> PathBuf {
+    let mut base = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    if let Some(project) = base
+        .ancestors()
+        .find(|path| path.join("Cargo.toml").is_file())
+        .map(Path::to_path_buf)
+    {
+        base = project;
+    }
+    base.join("publish-temp")
 }
 
 impl eframe::App for App {
@@ -2573,6 +2945,31 @@ fn path_input(
     (clicked, changed)
 }
 
+fn cookie_path_input(ui: &mut egui::Ui, label: &str, value: &mut String) -> bool {
+    let mut clicked = false;
+    ui.vertical(|ui| {
+        ui.label(RichText::new(label).size(10.0).color(MUTED));
+        ui.horizontal(|ui| {
+            let button_width = button_text_width(ui, "Обзор", egui::FontId::proportional(10.0));
+            let input_width =
+                (ui.available_width() - button_width - ui.spacing().item_spacing.x).max(60.0);
+            ui.add(
+                egui::TextEdit::singleline(value)
+                    .hint_text(RichText::new("cookies.txt…").color(INPUT_HINT))
+                    .text_color(INPUT_TEXT)
+                    .desired_width(input_width),
+            );
+            clicked = ui
+                .add(
+                    egui::Button::new(RichText::new("Обзор").size(10.0).color(INPUT_TEXT))
+                        .fill(Color32::WHITE),
+                )
+                .clicked();
+        });
+    });
+    clicked
+}
+
 fn button_text_width(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 {
     let text_width = ui.fonts(|fonts| {
         fonts
@@ -2820,7 +3217,7 @@ fn extract_preview_frame(input: &Path) -> Result<PreviewFrame, String> {
     if rgba.is_empty() {
         return Err("FFmpeg не смог извлечь кадр для превью".to_owned());
     }
-    let blurred_screen = if source_width > source_height {
+    let blurred_screen = if source_width >= source_height {
         let main_height =
             ((PREVIEW_FRAME_WIDTH as f64 * source_height as f64 / source_width as f64).round()
                 as usize)
@@ -3114,6 +3511,31 @@ fn probe_video_dimensions(input: &Path) -> Result<(usize, usize), String> {
     Ok((width, height))
 }
 
+fn normalize_preview_rgba(rgba: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || rgba.len() % 4 != 0 {
+        return None;
+    }
+    let pixel_count = rgba.len() / 4;
+    if pixel_count % width != 0 {
+        return None;
+    }
+    let actual_height = pixel_count / width;
+    if actual_height == 0 || actual_height.abs_diff(height) > 2 || actual_height == height {
+        return None;
+    }
+
+    let actual = image::RgbaImage::from_raw(width as u32, actual_height as u32, rgba.to_vec())?;
+    Some(
+        image::imageops::resize(
+            &actual,
+            width as u32,
+            height as u32,
+            image::imageops::FilterType::Triangle,
+        )
+        .into_raw(),
+    )
+}
+
 fn decode_preview_rgba(
     input: &Path,
     timestamp: &str,
@@ -3158,6 +3580,9 @@ fn decode_preview_rgba(
     }
 
     if output.stdout.len() != expected_len {
+        if let Some(normalized) = normalize_preview_rgba(&output.stdout, width, height) {
+            return Ok(normalized);
+        }
         return Err(format!(
             "FFmpeg вернул кадр неожиданного размера ({} байт вместо {expected_len})",
             output.stdout.len()
@@ -3201,6 +3626,13 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
         })
         .collect();
     let needs_subtitles = part_settings.iter().any(|settings| settings.use_subtitles);
+    let upload_platforms = config
+        .publish
+        .as_ref()
+        .map(|plan| plan.platforms.clone())
+        .unwrap_or_default();
+    let upload_total = upload_platforms.len() * count;
+    let render_share = 1.0 / (1.0 + upload_total as f32);
     let source_size = probe_video_dimensions(&config.input)?;
     let audio = has_audio(&config.input)?;
     let banner = config
@@ -3253,25 +3685,51 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
     let result = (|| {
         fs::write(&font_path, include_bytes!("../Rubik.ttf"))
             .map_err(|e| format!("Не удалось подготовить шрифт Rubik: {e}"))?;
-        let subtitle_cues = if needs_subtitles {
-            log(tx, "Распознавание речи через Whisper (Python)…".into());
-            let path = transcribe(&config.input, &workspace.join("transcript.srt"), tx)?;
-            let cues = read_subtitle_cues(&path)?;
-            if cues.is_empty() {
+        let subtitle_cues: HashMap<String, Vec<SubtitleCue>> = if needs_subtitles {
+            let mut models: Vec<String> = Vec::new();
+            for settings in &part_settings {
+                if !settings.use_subtitles {
+                    continue;
+                }
+                let model = normalized_whisper_model(&settings.whisper_model);
+                if !models.contains(&model) {
+                    models.push(model);
+                }
+            }
+            let total_models = models.len().max(1);
+            let mut cues_by_model = HashMap::new();
+            for (index, model) in models.iter().enumerate() {
                 log(
                     tx,
-                    "Распознавание речи не нашло реплик — субтитры будут пропущены.".into(),
+                    format!("Распознавание речи через Whisper: модель {model}…"),
                 );
-            } else {
-                log(
+                let path = transcribe(
+                    &config.input,
+                    &workspace.join(format!("transcript-{index}.srt")),
+                    model,
                     tx,
-                    format!("Распознавание речи завершено: {} реплик.", cues.len()),
+                )?;
+                let cues = read_subtitle_cues(&path)?;
+                if cues.is_empty() {
+                    log(
+                        tx,
+                        "Распознавание речи не нашло реплик — субтитры будут пропущены.".into(),
+                    );
+                } else {
+                    log(
+                        tx,
+                        format!("Распознавание речи завершено: {} реплик.", cues.len()),
+                    );
+                }
+                cues_by_model.insert(model.clone(), cues);
+                progress.report(
+                    render_share * TRANSCRIBE_PROGRESS_SHARE * (index + 1) as f32
+                        / total_models as f32,
                 );
             }
-            progress.report(TRANSCRIBE_PROGRESS_SHARE);
-            cues
+            cues_by_model
         } else {
-            Vec::new()
+            HashMap::new()
         };
 
         let parts_share = 1.0
@@ -3281,6 +3739,7 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                 0.0
             };
         let part_span = parts_share / count as f32;
+        let mut rendered_paths: Vec<PathBuf> = Vec::new();
         for index in 0..count {
             let settings = &part_settings[index];
             let part_number = index + 1;
@@ -3303,7 +3762,9 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
             let has_header = !settings.header.is_empty();
             let has_footer = !settings.footer.is_empty();
             let clipped_cues = if settings.use_subtitles {
-                clip_cues(&subtitle_cues, start, part_duration)
+                let model = normalized_whisper_model(&settings.whisper_model);
+                let cues = subtitle_cues.get(&model).map(Vec::as_slice).unwrap_or(&[]);
+                clip_cues(cues, start, part_duration)
             } else {
                 Vec::new()
             };
@@ -3424,7 +3885,10 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                     ZALIPALKA_OUTPUT_SIZE,
                     ZALIPALKA_FPS,
                     &mut |fraction: f32| {
-                        progress.report(part_base + part_span * 0.35 * fraction.clamp(0.0, 1.0));
+                        progress.report(
+                            render_share
+                                * (part_base + part_span * 0.35 * fraction.clamp(0.0, 1.0)),
+                        );
                     },
                 )?;
                 Some(path)
@@ -3461,19 +3925,61 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
             };
             let render_result = render_part(&job, &mut |fraction: f32| {
                 progress.report(
-                    part_base
-                        + part_span
-                            * (overlay_share + (1.0 - overlay_share) * fraction.clamp(0.0, 1.0)),
+                    render_share
+                        * (part_base
+                            + part_span
+                                * (overlay_share
+                                    + (1.0 - overlay_share) * fraction.clamp(0.0, 1.0))),
                 );
             });
             let _ = fs::remove_dir_all(&part_workspace);
             render_result?;
-            progress.report(part_base + part_span);
+            progress.report(render_share * (part_base + part_span));
             log(tx, format!("Сохранено: {}", final_path.display()));
+            rendered_paths.push(final_path);
         }
-        progress.report(1.0);
+        progress.report(render_share);
+        if let Some(plan) = &config.publish {
+            let mut completed = 0usize;
+            for path in &rendered_paths {
+                for platform in &plan.platforms {
+                    completed += 1;
+                    let file_name = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("video");
+                    log(
+                        tx,
+                        format!(
+                            "Публикация {completed}/{upload_total}: {} — {file_name}…",
+                            platform.label()
+                        ),
+                    );
+                    run_uploader(*platform, path, plan, tx)?;
+                    log(
+                        tx,
+                        format!(
+                            "Публикация {completed}/{upload_total}: {} завершена.",
+                            platform.label()
+                        ),
+                    );
+                    progress.report(render_share * (1.0 + completed as f32));
+                }
+            }
+            log(tx, "Публикация завершена.".to_owned());
+        }
         Ok(export_dir.clone())
     })();
+
+    if result.is_ok() && config.temp_output {
+        match fs::remove_dir_all(&config.output) {
+            Ok(()) => log(tx, "Временная папка публикации удалена.".to_owned()),
+            Err(error) => log(
+                tx,
+                format!("Не удалось удалить временную папку публикации: {error}"),
+            ),
+        }
+    }
 
     let _ = fs::remove_dir_all(&workspace);
     result
@@ -3516,6 +4022,8 @@ fn render_part(job: &PartRenderJob<'_>, on_progress: &mut dyn FnMut(f32)) -> Res
     let subtitle_outline_width = if settings.subtitle_outline { "3" } else { "0" };
 
     let (source_width, source_height) = job.source_size;
+    let source_width = source_width.max(2);
+    let source_height = source_height.max(2);
     let zalipalka_input = job.zalipalka.map(|_| 1_usize);
     let banner_input = job.banner.map(|_| {
         if job.zalipalka.is_some() {
@@ -4022,13 +4530,20 @@ fn color_to_ffmpeg(color: Color32) -> String {
     )
 }
 
-fn transcribe(input: &Path, output: &Path, tx: &Sender<WorkerMessage>) -> Result<PathBuf, String> {
+fn transcribe(
+    input: &Path,
+    output: &Path,
+    whisper_model: &str,
+    tx: &Sender<WorkerMessage>,
+) -> Result<PathBuf, String> {
     let script = transcription_script_path()?;
     let mut command = hidden_command("python");
     command
         .arg(script)
         .arg(input)
         .arg(output)
+        .arg("--model")
+        .arg(whisper_model)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| {
@@ -4265,6 +4780,143 @@ fn run_command_with_progress(
     }
 }
 
+fn uploader_dir(platform: UploadPlatform) -> Option<PathBuf> {
+    let folder = platform.folder();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            roots.extend(parent.ancestors().map(Path::to_path_buf));
+        }
+    }
+    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    for root in roots {
+        for candidate in [root.join(folder), root.join("uploaders").join(folder)] {
+            if candidate.join("main.py").is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn uploader_python(platform: UploadPlatform) -> PathBuf {
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let folder = match platform {
+            UploadPlatform::TikTok => "TikTokUploader",
+            UploadPlatform::YouTube => "YouTubeShortsUploader",
+        };
+        let python = PathBuf::from(local_app_data)
+            .join(folder)
+            .join("venv")
+            .join("Scripts")
+            .join("python.exe");
+        if python.is_file() {
+            return python;
+        }
+    }
+    PathBuf::from("python")
+}
+
+/// Запускает неинтерактивный режим загрузчика и транслирует его вывод в журнал.
+fn run_uploader(
+    platform: UploadPlatform,
+    video: &Path,
+    plan: &PublishPlan,
+    tx: &Sender<WorkerMessage>,
+) -> Result<(), String> {
+    let directory = uploader_dir(platform).ok_or_else(|| {
+        format!(
+            "Не найдена папка загрузчика «{}». Положите её рядом с приложением.",
+            platform.folder()
+        )
+    })?;
+    let python = uploader_python(platform);
+    let mut command = hidden_command(python.to_string_lossy().as_ref());
+    command
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .current_dir(&directory)
+        .arg("-u")
+        .arg(directory.join("main.py"))
+        .arg("--video")
+        .arg(video)
+        .arg("--description")
+        .arg(&plan.description)
+        .arg("--visibility")
+        .arg(match plan.visibility {
+            PublishVisibility::Public => "public",
+            PublishVisibility::Private => "private",
+        });
+    match platform {
+        UploadPlatform::TikTok => {
+            if let Some(cookies) = &plan.tiktok_cookies {
+                command.arg("--cookies").arg(cookies);
+            }
+        }
+        UploadPlatform::YouTube => {
+            if let Some(cookies) = &plan.youtube_cookies {
+                command.arg("--cookies").arg(cookies);
+            }
+            let title = video
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("video");
+            command.arg("--title").arg(title);
+        }
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| {
+        format!(
+            "{}: не удалось запустить Python ({}): {error}",
+            platform.label(),
+            python.display()
+        )
+    })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{}: не удалось читать вывод загрузчика", platform.label()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("{}: не удалось читать ошибки загрузчика", platform.label()))?;
+    let log_tx = tx.clone();
+    let stdout_thread = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let line = line.trim();
+            if !line.is_empty() {
+                log(&log_tx, line.to_owned());
+            }
+        }
+    });
+    let error_tx = tx.clone();
+    let stderr_thread = thread::spawn(move || {
+        let mut buffer = String::new();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let line = line.trim();
+            if !line.is_empty() {
+                log(&error_tx, line.to_owned());
+                buffer.push_str(line);
+                buffer.push('\n');
+            }
+        }
+        buffer
+    });
+    let status = child
+        .wait()
+        .map_err(|error| format!("{}: {error}", platform.label()))?;
+    let _ = stdout_thread.join();
+    let errors = stderr_thread.join().unwrap_or_default();
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{}: {}", platform.label(), tail(&errors, 1200)))
+    }
+}
+
 fn tail(text: &str, limit: usize) -> String {
     let start = text
         .char_indices()
@@ -4327,10 +4979,18 @@ mod tests {
         queue_job, queue_progress, retain_recent_log_lines, subtitle_line_baseline,
         wrap_preview_text, wrap_subtitle_text, zalipalka_preview_rect, JobConfig, PartSettings,
         QueueItem, QueueStatus, SubtitleCue, WorkerMessage, ZalipalkaRun, ZalipalkiSettings,
-        MAX_ZALIPALKA_RUNS, SUBTITLE_BASELINE_OFFSET, SUBTITLE_LINE_HEIGHT, SUBTITLE_TOP_Y,
-        ZALIPALKA_BOTTOM_MARGIN_SHARE,
+        MAX_ZALIPALKA_RUNS, RECOMMENDED_WHISPER_MODEL, SUBTITLE_BASELINE_OFFSET,
+        SUBTITLE_LINE_HEIGHT, SUBTITLE_TOP_Y, ZALIPALKA_BOTTOM_MARGIN_SHARE,
     };
     use eframe::egui::{pos2, Color32, Rect, Vec2};
+
+    #[test]
+    fn normalizes_preview_height_difference_by_one_pixel() {
+        let rgba = vec![255u8; 270 * 479 * 4];
+        let normalized =
+            super::normalize_preview_rgba(&rgba, 270, 480).expect("ожидалась нормализация");
+        assert_eq!(normalized.len(), 270 * 480 * 4);
+    }
 
     #[test]
     fn plans_queue_in_order_and_marks_empty_and_missing_items() {
@@ -4389,9 +5049,13 @@ mod tests {
         first.settings.part_settings = vec![
             PartSettings {
                 header: "  Заголовок  ".to_owned(),
+                whisper_model: "tiny".to_owned(),
                 ..PartSettings::default()
             },
-            PartSettings::default(),
+            PartSettings {
+                whisper_model: "unsupported".to_owned(),
+                ..PartSettings::default()
+            },
         ];
         let mut second = QueueItem::default();
         second.path = "second.mp4".to_owned();
@@ -4406,6 +5070,11 @@ mod tests {
         assert_eq!(first_job.parts, 2);
         assert_eq!(first_job.part_settings.len(), 2);
         assert_eq!(first_job.part_settings[0].header, "Заголовок");
+        assert_eq!(first_job.part_settings[0].whisper_model, "tiny");
+        assert_eq!(
+            first_job.part_settings[1].whisper_model,
+            RECOMMENDED_WHISPER_MODEL
+        );
         assert!(first_job.banner.is_none());
 
         assert_eq!(second_job.parts, 1);
@@ -4414,6 +5083,34 @@ mod tests {
             second_job.banner,
             Some(std::path::PathBuf::from("banner.mp4"))
         );
+    }
+
+    #[test]
+    fn publication_requires_temp_output_only_without_export_folder() {
+        let mut item = QueueItem::default();
+        item.path = "video.mp4".to_owned();
+        item.settings.publication.enabled = true;
+        item.settings.publication.tiktok = true;
+        item.settings.publication.youtube = true;
+        item.settings.publication.description = "  Описание  ".to_owned();
+
+        let temp_job = queue_job(&item);
+        assert!(temp_job.temp_output);
+        assert!(temp_job.output.starts_with(super::publish_temp_root()));
+        let plan = temp_job.publish.expect("публикация должна быть включена");
+        assert_eq!(plan.platforms.len(), 2);
+        assert_eq!(plan.description, "Описание");
+
+        item.settings.output_folder = "C:/export".to_owned();
+        let saved_job = queue_job(&item);
+        assert!(!saved_job.temp_output);
+        assert_eq!(saved_job.output, std::path::PathBuf::from("C:/export"));
+
+        item.settings.output_folder.clear();
+        item.settings.publication.enabled = false;
+        let idle_job = queue_job(&item);
+        assert!(!idle_job.temp_output);
+        assert!(idle_job.publish.is_none());
     }
 
     #[test]
@@ -4513,6 +5210,8 @@ mod tests {
             output: dir.clone(),
             parts: 2,
             part_settings: vec![settings.clone(), settings],
+            publish: None,
+            temp_output: false,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let export = super::process_video(config, &tx).unwrap();
@@ -4845,6 +5544,8 @@ mod tests {
             output: dir.clone(),
             parts: 1,
             part_settings: vec![settings],
+            publish: None,
+            temp_output: false,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let export = super::process_video(config, &tx).unwrap();
@@ -4961,6 +5662,8 @@ mod tests {
             output: dir.clone(),
             parts: 1,
             part_settings: vec![settings],
+            publish: None,
+            temp_output: false,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let export = super::process_video(config, &tx).unwrap();
@@ -5096,6 +5799,8 @@ mod tests {
             output: dir.clone(),
             parts: 1,
             part_settings: vec![settings],
+            publish: None,
+            temp_output: false,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let export = super::process_video(config, &tx).unwrap();
@@ -5216,6 +5921,8 @@ mod tests {
             output: dir.clone(),
             parts: 1,
             part_settings: vec![settings],
+            publish: None,
+            temp_output: false,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let export = super::process_video(config, &tx).unwrap();

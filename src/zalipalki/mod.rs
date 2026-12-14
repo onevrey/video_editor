@@ -29,12 +29,12 @@ pub struct GifFrame {
 pub const PRESETS: [Preset; PRESET_COUNT] = [
     Preset {
         kind: Kind::Dome,
-        title: "Сцена 1",
+        title: "Купол",
         palette: 0,
     },
     Preset {
         kind: Kind::Coil,
-        title: "Сцена 2",
+        title: "Побег из колец",
         palette: 3,
     },
 ];
