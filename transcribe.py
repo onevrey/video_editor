@@ -6,6 +6,7 @@ from pathlib import Path
 
 MODEL_NAME = os.environ.get("WHISPER_MODEL", "large-v3")
 LANGUAGE = os.environ.get("WHISPER_LANGUAGE", "ru")
+DEFAULT_DOWNLOAD_ROOT = Path(__file__).resolve().parent / "models"
 
 
 def format_timestamp(seconds: float) -> str:
@@ -30,6 +31,12 @@ def main() -> int:
         default=MODEL_NAME,
         help="Whisper model name",
     )
+    parser.add_argument(
+        "--download-root",
+        type=Path,
+        default=DEFAULT_DOWNLOAD_ROOT,
+        help="folder used to download and cache Whisper models",
+    )
     args = parser.parse_args()
 
     if not args.input.is_file():
@@ -44,7 +51,11 @@ def main() -> int:
         )
         return 1
 
-    model = whisper.load_model(args.model)
+    args.download_root.mkdir(parents=True, exist_ok=True)
+    model = whisper.load_model(
+        args.model,
+        download_root=str(args.download_root),
+    )
     result = model.transcribe(
         str(args.input),
         language=LANGUAGE or None,

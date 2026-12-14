@@ -45,9 +45,11 @@ const SUBTITLE_TOP_Y: f64 = 1360.0;
 const SUBTITLE_BASELINE_OFFSET: f64 = 28.0;
 const MAX_LOG_LINES: usize = 10_500;
 const LOG_KEEP_LINES: usize = 9_000;
-const MAX_PARTS: usize = 100;
+const MAX_PARTS: usize = 10;
 /// Максимум роликов в очереди.
-const MAX_QUEUE_ITEMS: usize = 10;
+const MAX_QUEUE_ITEMS: usize = 100;
+const QUEUE_TAB_WIDTH: f32 = 36.0;
+const QUEUE_TAB_HEIGHT: f32 = 28.0;
 const TRANSCRIBE_PROGRESS_SHARE: f32 = 0.10;
 const PREVIEW_TIMEOUT_SECS: u64 = 20;
 const ZALIPALKA_SIM_SIZE: usize = 337;
@@ -64,6 +66,7 @@ const ZALIPALKA_FPS: u32 = 30;
 const MAX_ZALIPALKA_RUNS: usize = 60;
 const COLOR_PICKER_GAP: f32 = 17.0;
 const COLOR_PICKER_HEIGHT: f32 = 160.0;
+const PUBLICATION_DESCRIPTION_LIMIT: usize = 300;
 const BANNER_IMAGE_DISPLAY_SECS: f64 = 3.0;
 const BANNER_PAUSE_MAX_SECS: f64 = 30.0;
 const WHISPER_MODELS: [&str; 8] = [
@@ -106,7 +109,7 @@ struct PublicationSettings {
     youtube: bool,
     tiktok_cookies: String,
     youtube_cookies: String,
-    visibility: PublishVisibility,
+    visibility: Option<PublishVisibility>,
     description: String,
 }
 
@@ -114,11 +117,11 @@ impl Default for PublicationSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            tiktok: true,
+            tiktok: false,
             youtube: false,
             tiktok_cookies: String::new(),
             youtube_cookies: String::new(),
-            visibility: PublishVisibility::Private,
+            visibility: None,
             description: String::new(),
         }
     }
@@ -162,7 +165,7 @@ impl UploadPlatform {
 #[derive(Clone)]
 struct PublishPlan {
     platforms: Vec<UploadPlatform>,
-    visibility: PublishVisibility,
+    visibility: Option<PublishVisibility>,
     description: String,
     tiktok_cookies: Option<PathBuf>,
     youtube_cookies: Option<PathBuf>,
@@ -972,12 +975,18 @@ impl App {
         }
         let mut ready_indexes = Vec::new();
         let mut publication_without_platforms = false;
+        let mut publication_without_visibility = false;
         for index in queued_indexes {
             let settings = &self.queue[index].settings;
             let folder = settings.output_folder.trim();
             let publish = settings.publication.enabled;
             if publish && settings.publication.platforms().is_empty() {
                 publication_without_platforms = true;
+                self.queue[index].status = QueueStatus::Failed;
+                continue;
+            }
+            if publish && settings.publication.visibility.is_none() {
+                publication_without_visibility = true;
                 self.queue[index].status = QueueStatus::Failed;
                 continue;
             }
@@ -997,6 +1006,8 @@ impl App {
         if ready_indexes.is_empty() {
             self.set_log_message(if publication_without_platforms {
                 "Публикация включена, но не выбрана ни одна платформа"
+            } else if publication_without_visibility {
+                "Публикация включена, но не выбран доступ"
             } else {
                 "Выберите существующую папку сохранения"
             });
@@ -1209,15 +1220,9 @@ impl App {
         ui.add_space(16.0);
 
         let available = viewport_size.x;
-        let publication_visible = self.publication.enabled;
-        let left_width =
-            (available * if publication_visible { 0.44 } else { 0.58 }).clamp(360.0, 620.0);
-        let middle_width = if publication_visible {
-            (available * 0.22).clamp(280.0, 380.0)
-        } else {
-            0.0
-        };
-        let gaps = if publication_visible { 24.0 } else { 12.0 };
+        let left_width = (available * 0.44).clamp(360.0, 620.0);
+        let middle_width = (available * 0.22).clamp(280.0, 380.0);
+        let gaps = 24.0;
         let right_width = (available - left_width - middle_width - gaps).clamp(280.0, 460.0);
         let content_width = left_width + middle_width + right_width + gaps;
         let horizontal_offset = ((available - content_width) * 0.5).max(0.0);
@@ -1239,18 +1244,8 @@ impl App {
                 },
             );
             ui.add_space(12.0);
-            if publication_visible {
-                ui.allocate_ui_with_layout(
-                    Vec2::new(middle_width, viewport_size.y),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        card(ui, |ui| self.draw_publication_card(ui));
-                    },
-                );
-                ui.add_space(12.0);
-            }
             ui.allocate_ui_with_layout(
-                Vec2::new(right_width, viewport_size.y),
+                Vec2::new(middle_width, viewport_size.y),
                 Layout::top_down(Align::Min),
                 |ui| {
                     let color_picker_open = ui.ctx().memory(|memory| memory.any_popup_open());
@@ -1269,6 +1264,14 @@ impl App {
                     if color_picker_open {
                         ui.add_space(COLOR_PICKER_GAP + COLOR_PICKER_HEIGHT);
                     }
+                },
+            );
+            ui.add_space(12.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_width, viewport_size.y),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    card(ui, |ui| self.draw_publication_card(ui));
                 },
             );
         });
@@ -1336,9 +1339,18 @@ impl App {
                 self.clear_banner_preview();
             }
         }
-        ui.add_space(12.0);
+    }
+
+    fn draw_publication_card(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Публикация").size(11.0).color(MUTED));
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Публикация").size(14.0).strong().color(TEXT));
+                ui.label(
+                    RichText::new("Опубликовать в TikTok и YouTube Shorts")
+                        .size(10.0)
+                        .color(MUTED),
+                );
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled(
                     self.selected_source_file_exists(),
@@ -1349,58 +1361,41 @@ impl App {
                 );
             });
         });
-    }
-
-    fn draw_publication_card(&mut self, ui: &mut egui::Ui) {
-        section_title(ui, "", "Публикация", "Опубликовать вTikTok и YouTube Shorts");
-        ui.add_space(8.0);
-        ui.label(RichText::new("Куда загружать").size(11.0).color(MUTED));
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(
-                &mut self.publication.tiktok,
-                RichText::new("TikTok").color(TEXT),
-            );
-            ui.checkbox(
-                &mut self.publication.youtube,
-                RichText::new("YouTube Shorts").color(TEXT),
-            );
-        });
-        if self.publication.platforms().is_empty() {
-            ui.label(
-                RichText::new("Выберите хотя бы одну платформу.")
-                    .size(10.0)
-                    .color(Color32::from_rgb(190, 90, 90)),
-            );
+        if !self.publication.enabled {
+            return;
         }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Опубликовать в TikTok").size(11.0).color(MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.checkbox(&mut self.publication.tiktok, "");
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Опубликовать в YouTube Shorts").size(11.0).color(MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.checkbox(&mut self.publication.youtube, "");
+            });
+        });
         if self.publication.tiktok {
             ui.add_space(8.0);
             if cookie_path_input(
                 ui,
-                "Cookies TikTok (Netscape .txt)",
+                "Cookies TikTok",
                 &mut self.publication.tiktok_cookies,
             ) {
                 self.choose_file("tiktok_cookies");
             }
-            ui.label(
-                RichText::new("Пусто — использовать сохранённый вход.")
-                    .size(9.0)
-                    .color(MUTED),
-            );
         }
         if self.publication.youtube {
             ui.add_space(8.0);
             if cookie_path_input(
                 ui,
-                "Cookies YouTube (Netscape .txt)",
+                "Cookies YouTube",
                 &mut self.publication.youtube_cookies,
             ) {
                 self.choose_file("youtube_cookies");
             }
-            ui.label(
-                RichText::new("Пусто — использовать сохранённый вход.")
-                    .size(9.0)
-                    .color(MUTED),
-            );
         }
         ui.add_space(8.0);
         ui.label(RichText::new("Доступ").size(11.0).color(MUTED));
@@ -1408,13 +1403,13 @@ impl App {
             selectable_chip(
                 ui,
                 &mut self.publication.visibility,
-                PublishVisibility::Public,
+                Some(PublishVisibility::Public),
                 "Общедоступное",
             );
             selectable_chip(
                 ui,
                 &mut self.publication.visibility,
-                PublishVisibility::Private,
+                Some(PublishVisibility::Private),
                 "Только для себя",
             );
         });
@@ -1422,25 +1417,25 @@ impl App {
         ui.label(RichText::new("Описание").size(11.0).color(MUTED));
         ui.add(
             egui::TextEdit::multiline(&mut self.publication.description)
-                .char_limit(5000)
+                .char_limit(PUBLICATION_DESCRIPTION_LIMIT)
                 .hint_text(RichText::new("Текст под видео…").color(INPUT_HINT))
                 .text_color(INPUT_TEXT)
-                .desired_rows(4)
+                .desired_rows(1)
                 .desired_width(f32::INFINITY),
         );
         ui.add_space(8.0);
         if self.output_folder.trim().is_empty() {
             ui.label(
                 RichText::new(
-                    "Папка экспорта не выбрана: ролики уйдут во временную папку проекта и удалятся после публикации.",
+                    "Папка экспорта не выбрана: ролики будут в очереди и удалятся после публикации.",
                 )
-                .size(10.0)
+                .size(11.0)
                 .color(MUTED),
             );
         } else {
             ui.label(
                 RichText::new("Ролики сохранятся в папку экспорта и будут опубликованы.")
-                    .size(10.0)
+                    .size(11.0)
                     .color(MUTED),
             );
         }
@@ -1465,38 +1460,7 @@ impl App {
         }
 
         ui.add_space(8.0);
-        let mut parts = self.parts;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Количество частей").size(11.0).color(MUTED));
-            ui.scope(|ui| {
-                let visuals = ui.visuals_mut();
-                visuals.widgets.inactive.bg_fill = Color32::WHITE;
-                visuals.widgets.inactive.weak_bg_fill = Color32::WHITE;
-                visuals.widgets.hovered.bg_fill = Color32::WHITE;
-                visuals.widgets.hovered.weak_bg_fill = Color32::WHITE;
-                visuals.widgets.active.bg_fill = Color32::WHITE;
-                visuals.widgets.active.weak_bg_fill = Color32::WHITE;
-                visuals.widgets.open.bg_fill = Color32::WHITE;
-                visuals.widgets.open.weak_bg_fill = Color32::WHITE;
-                ui.add(egui::DragValue::new(&mut parts).range(1..=MAX_PARTS));
-            });
-            ui.label(
-                RichText::new(if parts == 1 {
-                    "Без нарезки"
-                } else {
-                    "Частей на выходе"
-                })
-                .size(10.0)
-                .color(MUTED),
-            );
-        });
-        if parts != self.parts {
-            self.parts = parts.clamp(1, MAX_PARTS);
-            self.sync_part_settings();
-        }
-        if self.parts > 1 {
-            self.draw_part_selector(ui);
-        }
+        self.draw_part_selector(ui);
 
         let has_banner = Path::new(self.banner_path.trim()).is_file();
         let color_picker_position = self.color_picker_position;
@@ -1980,6 +1944,8 @@ impl App {
 
     fn draw_part_selector(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
+        let mut add_part = false;
+        let mut remove_part = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!(
@@ -1992,23 +1958,70 @@ impl App {
             );
             for index in 0..self.parts {
                 let selected = self.selected_part == index;
-                let button = egui::Button::new(
+                let mut button = egui::Button::new(
                     RichText::new((index + 1).to_string())
                         .size(11.0)
                         .color(INPUT_TEXT)
                         .strong(),
                 )
-                .fill(if selected {
-                    Color32::from_rgb(225, 221, 255)
-                } else {
-                    Color32::WHITE
-                })
+                .fill(Color32::WHITE)
+                .min_size(Vec2::new(QUEUE_TAB_WIDTH, QUEUE_TAB_HEIGHT))
                 .rounding(7.0);
+                if selected {
+                    button = button.stroke(Stroke::new(2.0_f32, ACCENT));
+                }
                 if ui.add(button).clicked() {
                     self.selected_part = index;
                 }
             }
+            if ui
+                .add_enabled(
+                    self.parts < MAX_PARTS,
+                    egui::Button::new(RichText::new("+").size(11.0).color(INPUT_TEXT).strong())
+                        .fill(Color32::WHITE)
+                        .min_size(Vec2::new(QUEUE_TAB_WIDTH, QUEUE_TAB_HEIGHT))
+                        .rounding(7.0),
+                )
+                .clicked()
+            {
+                add_part = true;
+            }
         });
+        if add_part {
+            self.parts = (self.parts + 1).clamp(1, MAX_PARTS);
+            self.sync_part_settings();
+            self.selected_part = self.parts - 1;
+            self.zalipalka_built = None;
+        }
+        if self.parts > 1 {
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Удалить нарезку").size(11.0).color(INPUT_TEXT),
+                        )
+                        .fill(Color32::WHITE)
+                        .rounding(7.0),
+                    )
+                    .clicked()
+                {
+                    remove_part = true;
+                }
+            });
+        }
+        if remove_part {
+            let index = self.selected_part.min(self.part_settings.len().saturating_sub(1));
+            if self.parts > 1 && index < self.part_settings.len() {
+                self.part_settings.remove(index);
+                self.parts = self.parts.saturating_sub(1);
+                self.part_settings.truncate(self.parts);
+                self.sync_part_settings();
+                self.selected_part = self
+                    .selected_part
+                    .min(self.parts.saturating_sub(1));
+                self.zalipalka_built = None;
+            }
+        }
         ui.horizontal(|ui| {
             let button = egui::Button::new(
                 RichText::new("Применить ко всем частям")
@@ -2375,7 +2388,7 @@ impl App {
         } else if queued_count > 1 {
             format!("▶   ОБРАБОТАТЬ {queued_count} ВИДЕО")
         } else {
-            "▶   СОЗДАТЬ ВИДЕО".to_owned()
+            "▶   ЗАПУСТИТЬ".to_owned()
         };
         ui.vertical_centered(|ui| {
             let button =
@@ -2397,8 +2410,7 @@ impl App {
                 RichText::new(format!("Статус текущей сессии: {status}"))
                     .size(10.0)
                     .color(MUTED),
-            )
-            .truncate(),
+            ),
         );
         ui.add_space(8.0);
 
@@ -2429,6 +2441,7 @@ impl App {
                         .strong(),
                 )
                 .fill(Color32::WHITE)
+                .min_size(Vec2::new(QUEUE_TAB_WIDTH, QUEUE_TAB_HEIGHT))
                 .rounding(7.0);
                 if selected {
                     button = button.stroke(Stroke::new(2.0_f32, ACCENT));
@@ -2442,6 +2455,7 @@ impl App {
                     !self.running && self.queue.len() < MAX_QUEUE_ITEMS,
                     egui::Button::new(RichText::new("+").size(11.0).color(INPUT_TEXT).strong())
                         .fill(Color32::WHITE)
+                        .min_size(Vec2::new(QUEUE_TAB_WIDTH, QUEUE_TAB_HEIGHT))
                         .rounding(7.0),
                 )
                 .clicked()
@@ -3632,7 +3646,7 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
         .map(|plan| plan.platforms.clone())
         .unwrap_or_default();
     let upload_total = upload_platforms.len() * count;
-    let render_share = 1.0 / (1.0 + upload_total as f32);
+    let render_share = 1.0;
     let source_size = probe_video_dimensions(&config.input)?;
     let audio = has_audio(&config.input)?;
     let banner = config
@@ -3963,7 +3977,6 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                             platform.label()
                         ),
                     );
-                    progress.report(render_share * (1.0 + completed as f32));
                 }
             }
             log(tx, "Публикация завершена.".to_owned());
@@ -4537,6 +4550,10 @@ fn transcribe(
     tx: &Sender<WorkerMessage>,
 ) -> Result<PathBuf, String> {
     let script = transcription_script_path()?;
+    let models_dir = script
+        .parent()
+        .ok_or_else(|| "Не удалось определить папку моделей Whisper".to_owned())?
+        .join("models");
     let mut command = hidden_command("python");
     command
         .arg(script)
@@ -4544,6 +4561,8 @@ fn transcribe(
         .arg(output)
         .arg("--model")
         .arg(whisper_model)
+        .arg("--download-root")
+        .arg(&models_dir)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| {
@@ -4841,12 +4860,13 @@ fn run_uploader(
         .arg("--video")
         .arg(video)
         .arg("--description")
-        .arg(&plan.description)
-        .arg("--visibility")
-        .arg(match plan.visibility {
+        .arg(&plan.description);
+    if let Some(visibility) = plan.visibility {
+        command.arg("--visibility").arg(match visibility {
             PublishVisibility::Public => "public",
             PublishVisibility::Private => "private",
         });
+    }
     match platform {
         UploadPlatform::TikTok => {
             if let Some(cookies) = &plan.tiktok_cookies {
@@ -4955,11 +4975,11 @@ fn main() -> eframe::Result<()> {
             .with_title("Video Studio")
             .with_fullscreen(false)
             .with_decorations(true)
-            .with_inner_size([1433.0, 958.0])
-            .with_resizable(true)
+            .with_maximized(true)
+            .with_resizable(false)
             .with_close_button(true)
             .with_minimize_button(true)
-            .with_maximize_button(true)
+            .with_maximize_button(false)
             .with_icon(icon),
         ..Default::default()
     };
@@ -4979,10 +4999,19 @@ mod tests {
         queue_job, queue_progress, retain_recent_log_lines, subtitle_line_baseline,
         wrap_preview_text, wrap_subtitle_text, zalipalka_preview_rect, JobConfig, PartSettings,
         QueueItem, QueueStatus, SubtitleCue, WorkerMessage, ZalipalkaRun, ZalipalkiSettings,
-        MAX_ZALIPALKA_RUNS, RECOMMENDED_WHISPER_MODEL, SUBTITLE_BASELINE_OFFSET,
-        SUBTITLE_LINE_HEIGHT, SUBTITLE_TOP_Y, ZALIPALKA_BOTTOM_MARGIN_SHARE,
+        MAX_PARTS, MAX_QUEUE_ITEMS, MAX_ZALIPALKA_RUNS, QUEUE_TAB_HEIGHT, QUEUE_TAB_WIDTH,
+        RECOMMENDED_WHISPER_MODEL, SUBTITLE_BASELINE_OFFSET, SUBTITLE_LINE_HEIGHT,
+        SUBTITLE_TOP_Y, ZALIPALKA_BOTTOM_MARGIN_SHARE,
     };
     use eframe::egui::{pos2, Color32, Rect, Vec2};
+
+    #[test]
+    fn limits_parts_and_queue_sizes_to_the_requested_values() {
+        assert_eq!(MAX_PARTS, 10);
+        assert_eq!(MAX_QUEUE_ITEMS, 100);
+        assert_eq!(QUEUE_TAB_WIDTH, 36.0);
+        assert_eq!(QUEUE_TAB_HEIGHT, 28.0);
+    }
 
     #[test]
     fn normalizes_preview_height_difference_by_one_pixel() {
@@ -5088,6 +5117,10 @@ mod tests {
     #[test]
     fn publication_requires_temp_output_only_without_export_folder() {
         let mut item = QueueItem::default();
+        assert!(!item.settings.publication.enabled);
+        assert!(!item.settings.publication.tiktok);
+        assert!(!item.settings.publication.youtube);
+        assert!(item.settings.publication.visibility.is_none());
         item.path = "video.mp4".to_owned();
         item.settings.publication.enabled = true;
         item.settings.publication.tiktok = true;
