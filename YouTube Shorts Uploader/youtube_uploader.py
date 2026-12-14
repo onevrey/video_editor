@@ -30,9 +30,29 @@ VISIBILITY_NAMES = {
 }
 
 VISIBILITY_TEXTS = {
-    "public": ("Public", "Публичный", "Публичное", "Все"),
-    "unlisted": ("Unlisted", "Доступ по ссылке", "По ссылке"),
-    "private": ("Private", "Личный", "Личное", "Только я", "Только вы"),
+    "public": (
+        "Public",
+        "Публичный",
+        "Публичное",
+        "Открытый доступ",
+        "Общедоступное",
+        "Для всех",
+        "Все",
+    ),
+    "unlisted": (
+        "Unlisted",
+        "Доступ по ссылке",
+        "По ссылке",
+        "Ограниченный доступ по ссылке",
+    ),
+    "private": (
+        "Private",
+        "Личный",
+        "Личное",
+        "Ограниченный доступ",
+        "Только я",
+        "Только вы",
+    ),
 }
 
 
@@ -169,6 +189,19 @@ def cookies_have_session(cookies: list[dict]) -> bool:
     return any(name in names for name in COOKIE_SESSION_NAMES)
 
 
+def _session_signature(cookies: list[dict] | None) -> tuple[tuple[str, str], ...]:
+    """Возвращает ключевые cookies входа YouTube для сравнения аккаунтов."""
+    if not cookies:
+        return ()
+    items = {
+        (str(cookie.get("name", "")), str(cookie.get("value", "")))
+        for cookie in cookies
+        if cookie.get("name") in COOKIE_SESSION_NAMES
+        and str(cookie.get("domain", "")).lower().lstrip(".").endswith("youtube.com")
+    }
+    return tuple(sorted(items))
+
+
 def save_cookies(cookies: list[dict]) -> None:
     """Сохраняет импортированные cookies вне OneDrive."""
     APP_DATA.mkdir(parents=True, exist_ok=True)
@@ -264,7 +297,6 @@ class YouTubeUploader:
         self._context.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
         )
-        self._apply_cookies()
         pages = self._context.pages
         self._page = pages[0] if pages else self._context.new_page()
         self._page.set_default_timeout(30_000)
@@ -283,6 +315,43 @@ class YouTubeUploader:
                 self._context.add_cookies([cookie])
             except Exception:
                 pass
+
+    def _current_youtube_session(self) -> tuple[tuple[str, str], ...]:
+        """Читает текущие сессионные cookies YouTube из профиля браузера."""
+        if self._context is None:
+            return ()
+        try:
+            current = self._context.cookies(
+                ["https://studio.youtube.com", "https://www.youtube.com"]
+            )
+        except Exception:
+            return ()
+        return _session_signature(current)
+
+    def _sync_cookies_if_needed(self, page, ready: bool) -> bool:
+        """Применяет импортированные cookies только если профиль не авторизован
+        или в файле указан другой аккаунт, чтобы не сбрасывать PREF/тему профиля.
+        """
+        if not self.cookies or self._context is None:
+            return ready
+
+        current_sig = self._current_youtube_session()
+        desired_sig = _session_signature(self.cookies)
+        if ready and desired_sig and current_sig == desired_sig:
+            return True
+
+        try:
+            if current_sig or not ready:
+                self._context.clear_cookies()
+        except Exception:
+            pass
+
+        self._apply_cookies()
+        try:
+            page.goto(STUDIO_URL, wait_until="domcontentloaded", timeout=90_000)
+        except Exception:
+            return False
+        return self._wait_studio_ready(page)
 
     def close(self) -> None:
         try:
@@ -307,15 +376,96 @@ class YouTubeUploader:
 
     @staticmethod
     def _logged_in(page) -> bool:
-        url = page.url.lower()
+        try:
+            if page.is_closed():
+                return False
+            url = page.url.lower()
+        except Exception:
+            return False
         if "accounts.google.com" in url or "/signin" in url:
             return False
-        if "studio.youtube.com" in url:
+        if "studio.youtube.com/channel/" in url:
             return True
+        if "studio.youtube.com" in url:
+            for selector in (
+                "ytcp-button.ytcpAppHeaderCreateIcon",
+                "#create-icon",
+                "#upload-icon",
+                "#avatar-btn",
+                "ytcp-uploads-dialog",
+            ):
+                try:
+                    if page.locator(selector).count():
+                        return True
+                except Exception:
+                    continue
+            return False
         try:
             return page.locator("#avatar-btn").count() > 0
         except Exception:
             return False
+
+    @classmethod
+    def _wait_studio_ready(cls, page, timeout: int = 25) -> bool:
+        """Ждёт завершения редиректов входа и отрисовки интерфейса Studio."""
+        deadline = time.time() + timeout
+        login_since: float | None = None
+        channel_since: float | None = None
+
+        while time.time() < deadline:
+            try:
+                if page.is_closed():
+                    return False
+                url = page.url.lower()
+            except Exception:
+                return False
+
+            if "accounts.google.com" in url or "/signin" in url:
+                now = time.time()
+                if login_since is None:
+                    login_since = now
+                if (
+                    "/v3/signin" in url
+                    or "/challenge/" in url
+                    or "passive=true" not in url
+                    or now - login_since >= 3.5
+                ):
+                    return False
+                try:
+                    page.wait_for_timeout(400)
+                except Exception:
+                    return False
+                continue
+
+            login_since = None
+
+            if "studio.youtube.com/channel/" in url:
+                now = time.time()
+                if channel_since is None:
+                    channel_since = now
+                for selector in (
+                    "ytcp-button.ytcpAppHeaderCreateIcon",
+                    "#create-icon",
+                    "#upload-icon",
+                    "#avatar-btn",
+                    "ytcp-uploads-dialog",
+                ):
+                    try:
+                        if page.locator(selector).count():
+                            return True
+                    except Exception:
+                        continue
+                if now - channel_since >= 2.5:
+                    return True
+            elif "youtube.com" in url and cls._logged_in(page):
+                return True
+
+            try:
+                page.wait_for_timeout(400)
+            except Exception:
+                return False
+
+        return cls._logged_in(page)
 
     def check_login(self) -> bool:
         """Открывает Studio и проверяет, приняты ли текущие cookies."""
@@ -326,13 +476,13 @@ class YouTubeUploader:
             return False
         try:
             page.goto(STUDIO_URL, wait_until="domcontentloaded", timeout=90_000)
-            page.wait_for_timeout(4000)
         except Exception:
             return False
-        return self._logged_in(page)
+        ready = self._wait_studio_ready(page)
+        return self._sync_cookies_if_needed(page, ready)
 
     def ensure_login(self, force: bool = False) -> None:
-        """Проверяет вход и при необходимости открывает обычный Chrome."""
+        """Проверяет вход и при необходимости ждёт авторизации в браузере."""
         if force:
             self.close()
             self.cookies = None
@@ -340,14 +490,30 @@ class YouTubeUploader:
         if self._context is None:
             self._start()
         page = self._page
-        try:
-            page.goto(STUDIO_URL, wait_until="domcontentloaded", timeout=90_000)
-            page.wait_for_timeout(3500)
-        except Exception as error:
-            self.close()
-            raise UploadError(f"Не удалось открыть YouTube Studio: {error}") from error
+        if page is None:
+            raise AuthError("Не удалось открыть страницу браузера.")
 
-        if not force and self._logged_in(page):
+        if force:
+            try:
+                self._context.clear_cookies()
+            except Exception:
+                pass
+
+        if force or not self._wait_studio_ready(page, timeout=5):
+            try:
+                page.goto(STUDIO_URL, wait_until="domcontentloaded", timeout=90_000)
+            except Exception as error:
+                self.close()
+                raise UploadError(
+                    f"Не удалось открыть YouTube Studio: {error}"
+                ) from error
+            ready = self._wait_studio_ready(page)
+            if not force:
+                ready = self._sync_cookies_if_needed(page, ready)
+        else:
+            ready = True
+
+        if not force and ready:
             return
 
         print()
@@ -359,10 +525,14 @@ class YouTubeUploader:
         deadline = time.time() + 600
         while time.time() < deadline:
             try:
+                if page.is_closed():
+                    raise AuthError("Окно браузера было закрыто до завершения входа.")
                 if self._logged_in(page):
                     print("[OK] Вход в YouTube выполнен.")
                     return
-                page.wait_for_timeout(2000)
+                page.wait_for_timeout(1000)
+            except AuthError:
+                raise
             except Exception:
                 break
 
@@ -450,23 +620,22 @@ class YouTubeUploader:
             raise AuthError("Браузер не запущен.")
 
         try:
-            page.goto(UPLOAD_URL, wait_until="domcontentloaded", timeout=90_000)
-            page.wait_for_timeout(3000)
-            if not self._logged_in(page):
+            if "studio.youtube.com/channel/" not in page.url.lower():
+                page.goto(STUDIO_URL, wait_until="domcontentloaded", timeout=90_000)
+            if not self._wait_studio_ready(page):
                 self.close()
                 self.ensure_login()
                 page = self._page
                 if page is None:
                     raise AuthError("Не удалось войти в YouTube.")
-                page.goto(UPLOAD_URL, wait_until="domcontentloaded", timeout=90_000)
-                page.wait_for_timeout(3000)
-                if not self._logged_in(page):
+                page.goto(STUDIO_URL, wait_until="domcontentloaded", timeout=90_000)
+                if not self._wait_studio_ready(page):
                     raise AuthError(
                         "YouTube просит войти. Запустите приложение с ключом --login."
                     )
 
-            self._wait_file_input(page)
-            page.locator("input[type=file]").first.set_input_files(str(video_path))
+            file_input = self._wait_file_input(page)
+            file_input.set_input_files(str(video_path))
             self._wait_details(page)
 
             self._fill_details(page, title, description)
@@ -481,32 +650,187 @@ class YouTubeUploader:
             raise
         except Exception as error:
             self._save_debug(page, "error")
+            if "has been closed" in str(error).lower():
+                raise UploadError(
+                    "Окно браузера было закрыто до завершения публикации."
+                ) from error
             raise UploadError(f"Ошибка при работе с YouTube Studio: {error}") from error
 
-    def _wait_file_input(self, page, timeout: int = 90) -> None:
+    @staticmethod
+    def _find_file_input(page):
+        for selector in (
+            "ytcp-uploads-dialog input[type=file]",
+            "ytcp-uploads-file-picker input[type=file]",
+            "input[type=file][name='Filedata']",
+            "input[type=file]",
+        ):
+            try:
+                locator = page.locator(selector)
+                if locator.count():
+                    return locator.first
+            except Exception:
+                continue
+        return None
+
+    def _wait_for_file_input(self, page, timeout: float = 6.0):
         deadline = time.time() + timeout
-        tried_menu = False
         while time.time() < deadline:
-            if page.locator("input[type=file]").count():
-                return
+            if page.is_closed():
+                raise UploadError(
+                    "Окно браузера было закрыто до завершения загрузки."
+                )
+            file_input = self._find_file_input(page)
+            if file_input is not None:
+                return file_input
+            page.wait_for_timeout(300)
+        return None
 
-            if not tried_menu:
-                tried_menu = True
-                create = page.locator("#create-icon, ytcp-button#create-icon").first
-                if create.count():
-                    try:
-                        self._safe_click(create)
-                        page.wait_for_timeout(700)
-                        for pattern in (r"^Upload videos$", r"^Загрузить видео$"):
-                            item = page.get_by_text(re.compile(pattern, re.I))
-                            if item.count():
-                                self._safe_click(item.first)
-                                page.wait_for_timeout(700)
+    def _try_open_upload_ui(self, page) -> bool:
+        """Открывает окно загрузки через кнопки интерфейса YouTube Studio."""
+        create = self._first_visible(
+            page,
+            (
+                "ytcp-button.ytcpAppHeaderCreateIcon button",
+                "ytcp-button.ytcpAppHeaderCreateIcon",
+                "#create-icon",
+                "ytcp-button#create-icon",
+                "button[aria-label='Создать']",
+                "button[aria-label='Create']",
+            ),
+        )
+        if create is None:
+            candidate = page.get_by_role(
+                "button", name=re.compile(r"^(Create|Создать)$", re.I)
+            )
+            for index in range(min(candidate.count(), 4)):
+                element = candidate.nth(index)
+                try:
+                    if element.is_visible():
+                        create = element
+                        break
+                except Exception:
+                    continue
+
+        if create is not None:
+            try:
+                self._safe_click(create)
+                page.wait_for_timeout(700)
+                upload_pattern = re.compile(
+                    r"^(Upload videos?|Добавить видео|Загрузить видео|Добавить ролики?)\s*$",
+                    re.I,
+                )
+                menu_item = None
+                for selector in (
+                    "tp-yt-paper-item",
+                    "[role='menuitem']",
+                    "ytcp-ve",
+                ):
+                    items = page.locator(selector)
+                    for index in range(min(items.count(), 20)):
+                        element = items.nth(index)
+                        try:
+                            if not element.is_visible():
+                                continue
+                            lines = [
+                                line.strip()
+                                for line in (
+                                    element.inner_text(timeout=1000) or ""
+                                ).splitlines()
+                                if line.strip()
+                            ]
+                            if any(upload_pattern.match(line) for line in lines):
+                                menu_item = element
                                 break
-                    except Exception:
-                        pass
+                        except Exception:
+                            continue
+                    if menu_item is not None:
+                        break
 
-            page.wait_for_timeout(1200)
+                if menu_item is None:
+                    text_items = page.get_by_text(upload_pattern)
+                    for index in range(min(text_items.count(), 6)):
+                        element = text_items.nth(index)
+                        try:
+                            if element.is_visible():
+                                menu_item = element
+                                break
+                        except Exception:
+                            continue
+
+                if menu_item is not None:
+                    self._safe_click(menu_item)
+                    if self._wait_for_file_input(page, timeout=6.0) is not None:
+                        return True
+                else:
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(300)
+            except UploadError:
+                raise
+            except Exception:
+                pass
+
+        direct = self._first_visible(
+            page,
+            (
+                "button[aria-label='Добавить видео']",
+                "button[aria-label='Upload videos']",
+                "ytcp-icon-button#upload-icon",
+                "#upload-icon",
+            ),
+        )
+        if direct is not None:
+            try:
+                self._safe_click(direct)
+                if self._wait_for_file_input(page, timeout=6.0) is not None:
+                    return True
+            except UploadError:
+                raise
+            except Exception:
+                pass
+
+        return False
+
+    def _wait_file_input(self, page, timeout: int = 90):
+        started = time.time()
+        deadline = started + timeout
+        next_ui_attempt = 0.0
+        tried_upload_url = False
+
+        while time.time() < deadline:
+            if page.is_closed():
+                raise UploadError(
+                    "Окно браузера было закрыто до завершения загрузки."
+                )
+
+            file_input = self._find_file_input(page)
+            if file_input is not None:
+                return file_input
+
+            self._raise_upload_error(page)
+
+            now = time.time()
+            if now >= next_ui_attempt:
+                if self._try_open_upload_ui(page):
+                    file_input = self._find_file_input(page)
+                    if file_input is not None:
+                        return file_input
+                next_ui_attempt = time.time() + 4.0
+
+            if not tried_upload_url and time.time() - started >= 18.0:
+                tried_upload_url = True
+                try:
+                    page.goto(
+                        UPLOAD_URL, wait_until="domcontentloaded", timeout=90_000
+                    )
+                    self._wait_studio_ready(page, timeout=20)
+                    next_ui_attempt = 0.0
+                    continue
+                except UploadError:
+                    raise
+                except Exception:
+                    pass
+
+            page.wait_for_timeout(800)
 
         raise UploadError(
             "Не нашёл кнопку выбора файла. Возможно, YouTube изменил интерфейс."
@@ -515,9 +839,13 @@ class YouTubeUploader:
     def _wait_details(self, page, timeout: int = 300) -> None:
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if page.locator("#title-textarea").count():
-                return
-            if page.locator("ytcp-uploads-dialog #textbox").count():
+            if page.is_closed():
+                raise UploadError(
+                    "Окно браузера было закрыто во время загрузки видео."
+                )
+            if self._first_visible(
+                page, ("#title-textarea", "ytcp-uploads-dialog #textbox")
+            ):
                 return
             self._raise_upload_error(page)
             page.wait_for_timeout(1000)
@@ -555,7 +883,7 @@ class YouTubeUploader:
             ),
         )
         if desc_box is None:
-            for label in ("Show more", "Ещё", "Показать больше"):
+            for label in ("Show more", "Ещё", "Показать больше", "Развернуть"):
                 button = page.get_by_text(label, exact=True)
                 if button.count():
                     try:
@@ -636,7 +964,7 @@ class YouTubeUploader:
 
         for pattern in (
             r"No, (it'?s|this video is) not made for kids",
-            r"Нет, (это видео|видео) не для детей",
+            r"Нет, (это видео|видео|контент) не для детей",
         ):
             label = page.get_by_text(re.compile(pattern, re.I))
             if label.count():
@@ -652,10 +980,26 @@ class YouTubeUploader:
                     continue
 
     def _answer_altered_content(self, page) -> None:
+        radios = page.locator(
+            "tp-yt-paper-radio-button[name='VIDEO_HAS_ALTERED_CONTENT_NO'], "
+            "input[name='VIDEO_HAS_ALTERED_CONTENT_NO']"
+        )
+        for index in range(min(radios.count(), 4)):
+            radio = radios.nth(index)
+            try:
+                if radio.is_visible():
+                    if not self._is_checked(radio):
+                        self._safe_click(radio)
+                        page.wait_for_timeout(500)
+                    return
+            except Exception:
+                continue
+
         question = page.get_by_text(
             re.compile(
                 r"Altered content|altered or synthetic|synthetic content|"
-                r"изменённ\w* контент|измененн\w* контент|синтетическ\w* контент",
+                r"изменённ\w* контент|измененн\w* контент|синтетическ\w* контент|"
+                r"искусственн\w* интеллект",
                 re.I,
             )
         )
@@ -780,6 +1124,10 @@ class YouTubeUploader:
 
         deadline = time.time() + 600
         while time.time() < deadline:
+            if page.is_closed():
+                raise UploadError(
+                    "Окно браузера было закрыто до подтверждения публикации."
+                )
             self._raise_upload_error(page)
             try:
                 body = page.locator("body").inner_text(timeout=3000)
@@ -796,6 +1144,10 @@ class YouTubeUploader:
 
             if re.search(r"/videos(?:/|$|\?)", page.url) and "upload" not in page.url:
                 return self._extract_link(page)
+
+            link = self._extract_link(page)
+            if link and not self._first_visible(page, ("#done-button",)):
+                return link
 
             page.wait_for_timeout(1000)
 
@@ -1001,6 +1353,11 @@ class YouTubeUploader:
                 pass
             try:
                 base.with_suffix(".html").write_text(page.content(), encoding="utf-8")
+            except Exception:
+                pass
+            try:
+                info = f"URL: {page.url}\nReason: {reason}\n"
+                base.with_suffix(".txt").write_text(info, encoding="utf-8")
             except Exception:
                 pass
             self.last_debug = str(base.with_suffix(".png"))

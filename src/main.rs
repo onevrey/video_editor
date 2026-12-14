@@ -1473,7 +1473,7 @@ impl App {
         });
         if has_banner {
             ui.add_space(8.0);
-            ui.label(RichText::new("Баннер").size(11.0).color(MUTED));
+            ui.label(RichText::new("Наложение баннера").size(11.0).color(MUTED));
             ui.horizontal(|ui| {
                 selectable_chip(
                     ui,
