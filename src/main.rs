@@ -3,7 +3,7 @@ mod process;
 mod zalipalki;
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke, Vec2};
-use process::hidden_command;
+use process::{hidden_command, visible_command};
 use std::{
     collections::HashMap,
     fs,
@@ -4850,7 +4850,7 @@ fn run_uploader(
         )
     })?;
     let python = uploader_python(platform);
-    let mut command = hidden_command(python.to_string_lossy().as_ref());
+    let mut command = visible_command(python.to_string_lossy().as_ref());
     command
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUTF8", "1")
@@ -4885,7 +4885,7 @@ fn run_uploader(
         }
     }
     command
-        .stdin(Stdio::null())
+        .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| {
