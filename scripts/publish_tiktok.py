@@ -285,6 +285,7 @@ class TikTokPublisher:
         video_path: Path,
         description: str = "",
         visibility: str = "everyone",
+        add_music: bool = False,
     ) -> bool:
         if self._page is None:
             self._start()
@@ -323,6 +324,9 @@ class TikTokPublisher:
                 )
 
             self._dismiss_onboarding()
+            if add_music:
+                self._add_recommended_music()
+                self._dismiss_onboarding()
             self._set_description(description)
 
             if visibility != "everyone":
@@ -359,6 +363,206 @@ class TikTokPublisher:
                     "Окно браузера было закрыто до завершения публикации."
                 ) from error
             raise PublishError(f"Ошибка при работе с TikTok Studio: {error}") from error
+
+    def _add_recommended_music(self) -> None:
+        page = self._require_page()
+        _log("[>] Добавляю рекомендованную музыку TikTok...")
+
+        direct_sound = self._find_visible_control(
+            (
+                r"^Add sound$",
+                r"^Добавить звук$",
+                r"^Sounds$",
+                r"^Звуки$",
+            ),
+            timeout_ms=2500,
+        )
+        opened_editor = False
+        if direct_sound is not None:
+            direct_sound.click(timeout=5000)
+            page.wait_for_timeout(1200)
+        else:
+            edit_btn = self._find_visible_control(
+                (
+                    r"^Edit video$",
+                    r"^Редактировать видео$",
+                    r"^Изменить видео$",
+                    r"Edit video",
+                    r"Редактировать видео",
+                ),
+                timeout_ms=20_000,
+                wait_enabled=True,
+            )
+            if edit_btn is None:
+                raise PublishError(
+                    "Не нашёл кнопку «Edit video» / «Звуки» для добавления музыки в TikTok Studio."
+                )
+            edit_btn.click(timeout=10_000)
+            opened_editor = True
+            page.wait_for_timeout(1500)
+            self._dismiss_onboarding()
+
+            sounds_tab = self._find_visible_control(
+                (
+                    r"^Sounds$",
+                    r"^Звуки$",
+                    r"^Music$",
+                    r"^Музыка$",
+                    r"^Audio$",
+                    r"^Аудио$",
+                ),
+                timeout_ms=15_000,
+            )
+            if sounds_tab is not None:
+                sounds_tab.click(timeout=5000)
+                page.wait_for_timeout(1200)
+
+        self._dismiss_onboarding()
+
+        recommended_tab = self._find_visible_control(
+            (
+                r"^Recommended$",
+                r"^Рекомендации$",
+                r"^Рекомендованные$",
+                r"^Рекомендуемые$",
+                r"^For you$",
+                r"^Для вас$",
+            ),
+            timeout_ms=5000,
+        )
+        if recommended_tab is not None:
+            try:
+                recommended_tab.click(timeout=5000)
+                page.wait_for_timeout(1500)
+            except Exception:
+                pass
+
+        if not self._select_first_recommended_sound():
+            raise PublishError(
+                "Не удалось выбрать рекомендованную музыку в TikTok Studio."
+            )
+
+        page.wait_for_timeout(1200)
+        if opened_editor:
+            save_btn = self._find_visible_control(
+                (
+                    r"^Save edits$",
+                    r"^Save$",
+                    r"^Сохранить$",
+                    r"^Сохранить изменения$",
+                    r"^Done$",
+                    r"^Готово$",
+                ),
+                timeout_ms=10_000,
+                wait_enabled=True,
+            )
+            if save_btn is None:
+                raise PublishError(
+                    "Музыка выбрана, но не найдена кнопка сохранения в редакторе TikTok Studio."
+                )
+            save_btn.click(timeout=10_000)
+            page.wait_for_timeout(1800)
+        else:
+            done_btn = self._find_visible_control(
+                (
+                    r"^Save$",
+                    r"^Сохранить$",
+                    r"^Done$",
+                    r"^Готово$",
+                ),
+                timeout_ms=2000,
+                wait_enabled=True,
+            )
+            if done_btn is not None:
+                try:
+                    done_btn.click(timeout=5000)
+                    page.wait_for_timeout(1000)
+                except Exception:
+                    pass
+
+        _log("[OK] Рекомендованная музыка добавлена.")
+
+    def _find_visible_control(
+        self,
+        patterns: tuple[str, ...],
+        timeout_ms: int = 5000,
+        wait_enabled: bool = False,
+    ):
+        page = self._require_page()
+        deadline = time.time() + timeout_ms / 1000.0
+        selectors = (
+            "button",
+            "[role='button']",
+            "[role='tab']",
+        )
+        while time.time() < deadline:
+            for pattern in patterns:
+                regex = re.compile(pattern, re.I)
+                for selector in selectors:
+                    locator = page.locator(selector).filter(has_text=regex)
+                    count = min(locator.count(), 12)
+                    for index in range(count):
+                        element = locator.nth(index)
+                        try:
+                            if not element.is_visible():
+                                continue
+                            if wait_enabled and not element.is_enabled():
+                                continue
+                            return element
+                        except Exception:
+                            continue
+            page.wait_for_timeout(300)
+        return None
+
+    def _select_first_recommended_sound(self) -> bool:
+        page = self._require_page()
+        plus_button_selectors = (
+            ".MusicPanelMusicItem__operation button[data-type='primary']",
+            ".MusicPanelMusicItem__operation button:has([data-icon='PlusBold'], [data-testid='PlusBold'])",
+            "button:has([data-icon='PlusBold'], [data-testid='PlusBold'])",
+        )
+        use_patterns = (
+            r"^Use$",
+            r"^Использовать$",
+            r"^Add$",
+            r"^Добавить$",
+            r"^Select$",
+            r"^Выбрать$",
+        )
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            if self._dismiss_onboarding():
+                page.wait_for_timeout(400)
+
+            for selector in plus_button_selectors:
+                buttons = page.locator(selector)
+                count = min(buttons.count(), 6)
+                for index in range(count):
+                    btn = buttons.nth(index)
+                    try:
+                        if not btn.is_visible() or not btn.is_enabled():
+                            continue
+                        btn.scroll_into_view_if_needed(timeout=2000)
+                        btn.click(timeout=5000)
+                        return True
+                    except Exception:
+                        if self._dismiss_onboarding():
+                            page.wait_for_timeout(400)
+                        continue
+
+            use_btn = self._find_visible_control(
+                use_patterns, timeout_ms=700, wait_enabled=True
+            )
+            if use_btn is not None:
+                try:
+                    use_btn.scroll_into_view_if_needed(timeout=2000)
+                    use_btn.click(timeout=5000)
+                    return True
+                except Exception:
+                    pass
+
+            page.wait_for_timeout(400)
+        return False
 
     def _set_description(self, description: str) -> None:
         page = self._require_page()
@@ -594,8 +798,20 @@ class TikTokPublisher:
 
         self._click_visible_button(("Включить", "Turn on"))
 
-    def _dismiss_onboarding(self) -> None:
-        self._click_visible_button(("Понятно", "Got it"))
+    def _dismiss_onboarding(self) -> bool:
+        if self._click_visible_button(("Понятно", "Got it")):
+            return True
+        page = self._page
+        if page is None:
+            return False
+        guide_btn = page.locator(".editor-guide-tooltip__footer button").first
+        try:
+            if guide_btn.count() and guide_btn.is_visible():
+                guide_btn.click(timeout=3000)
+                return True
+        except Exception:
+            pass
+        return False
 
     def _click_visible_button(self, labels: tuple[str, ...]) -> bool:
         page = self._require_page()
@@ -724,6 +940,9 @@ def run_request(payload: dict) -> int:
 
     description = str(payload.get("description") or "").strip()[:4000]
     visibility = _normalize_visibility(str(payload.get("visibility") or "everyone"))
+    add_music = bool(payload.get("add_music"))
+    if add_music:
+        _log("[i] Музыка: рекомендованная TikTok")
 
     publisher = TikTokPublisher(
         cookies=cookies,
@@ -736,6 +955,7 @@ def run_request(payload: dict) -> int:
             video_path=video_path.resolve(),
             description=description,
             visibility=visibility,
+            add_music=add_music,
         )
     except AuthError as error:
         print(str(error), file=sys.stderr, flush=True)

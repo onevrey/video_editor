@@ -31,7 +31,6 @@ const BG: Color32 = Color32::from_rgb(15, 18, 24);
 const PANEL: Color32 = Color32::from_rgb(23, 27, 35);
 const PANEL_LIGHT: Color32 = Color32::from_rgb(31, 37, 47);
 const ACCENT: Color32 = Color32::from_rgb(116, 92, 255);
-const ERROR: Color32 = Color32::from_rgb(255, 145, 135);
 const TEXT: Color32 = Color32::from_rgb(235, 239, 247);
 const MUTED: Color32 = Color32::from_rgb(145, 155, 173);
 const INPUT_TEXT: Color32 = Color32::from_rgb(24, 27, 33);
@@ -68,7 +67,8 @@ const ZALIPALKA_FPS: u32 = 30;
 const MAX_ZALIPALKA_RUNS: usize = 60;
 const COLOR_PICKER_GAP: f32 = 17.0;
 const COLOR_PICKER_HEIGHT: f32 = 160.0;
-const PUBLICATION_DESCRIPTION_LIMIT: usize = 300;
+const PUBLICATION_DESCRIPTION_LIMIT: usize = 1000;
+const PUBLICATION_KEYWORDS_LIMIT: usize = 120;
 const BANNER_IMAGE_DISPLAY_SECS: f64 = 3.0;
 const BANNER_PAUSE_MAX_SECS: f64 = 30.0;
 const WHISPER_MODELS: [&str; 8] = [
@@ -125,14 +125,17 @@ impl Default for PublishVisibility {
     }
 }
 
-/// Настройки публикации на одной площадке: доступ и описание у TikTok и
-/// YouTube Shorts независимые.
+/// Настройки публикации на одной площадке: доступ, описание и ключевые слова
+/// у TikTok и YouTube Shorts независимые.
 #[derive(Clone, PartialEq)]
 struct PlatformPublication {
     enabled: bool,
     cookies: String,
     visibility: PublishVisibility,
     description: String,
+    keywords: String,
+    /// Только для TikTok: добавить при публикации рекомендованную музыку.
+    add_music: bool,
 }
 
 impl Default for PlatformPublication {
@@ -142,6 +145,8 @@ impl Default for PlatformPublication {
             cookies: String::new(),
             visibility: PublishVisibility::Public,
             description: String::new(),
+            keywords: String::new(),
+            add_music: false,
         }
     }
 }
@@ -181,6 +186,7 @@ impl PublicationSettings {
                 visibility: self.tiktok.visibility,
                 description: self.tiktok.description.trim().to_owned(),
                 cookies: optional_path(&self.tiktok.cookies),
+                add_music: self.tiktok.add_music,
             });
         }
         if self.youtube.enabled {
@@ -189,6 +195,7 @@ impl PublicationSettings {
                 visibility: self.youtube.visibility,
                 description: self.youtube.description.trim().to_owned(),
                 cookies: optional_path(&self.youtube.cookies),
+                add_music: false,
             });
         }
         targets
@@ -223,6 +230,7 @@ struct PublishTarget {
     visibility: PublishVisibility,
     description: String,
     cookies: Option<PathBuf>,
+    add_music: bool,
 }
 
 #[derive(Clone, Default)]
@@ -634,6 +642,8 @@ struct App {
     /// Длительность выбранного видео, сек. Нужна, чтобы понять, сколько раз
     /// залипалка успеет проиграться в каждой нарезке.
     video_duration_secs: Option<f64>,
+    description_generating: Option<UploadPlatform>,
+    description_request_id: u64,
 }
 
 enum WorkerMessage {
@@ -647,6 +657,14 @@ enum WorkerMessage {
         item_id: u64,
         request: SubtitleRequest,
         result: Result<Vec<SubtitleCue>, String>,
+    },
+    /// Фоновая генерация описания через Qwen завершилась.
+    DescriptionReady {
+        request_id: u64,
+        item_id: u64,
+        part_index: usize,
+        platform: UploadPlatform,
+        result: Result<String, String>,
     },
     /// Очередь обработана полностью.
     QueueFinished {
@@ -797,6 +815,8 @@ impl App {
                 .collect(),
             zalipalka_built: None,
             video_duration_secs: None,
+            description_generating: None,
+            description_request_id: 0,
         };
         app.set_log_message(initial_message);
         app
@@ -932,77 +952,6 @@ impl App {
             self.current_subtitle_state(),
             Some(SubtitleState::Ready { .. })
         )
-    }
-
-    /// Подпись под выбором источника субтитров в карточке «Медиафайлы».
-    fn subtitle_source_status(&self, source_available: bool) -> (String, Color32) {
-        if let Some(state) = self.current_subtitle_state() {
-            return match state {
-                SubtitleState::Loading => ("Субтитры загружаются…".to_owned(), MUTED),
-                SubtitleState::Ready { cues, .. } => {
-                    let path = self
-                        .current_subtitle_request()
-                        .map(|request| request.output_path())
-                        .unwrap_or_default();
-                    (
-                        format!(
-                            "Субтитры готовы: {} реплик. Файл: {} (можно отредактировать).",
-                            cues.len(),
-                            path.display()
-                        ),
-                        MUTED,
-                    )
-                }
-                SubtitleState::Failed { error, .. } => {
-                    (format!("Ошибка загрузки субтитров: {error}"), ERROR)
-                }
-            };
-        }
-        let has_request = self
-            .queue
-            .get(self.selected_video_index())
-            .and_then(|item| self.subtitle_source.request(item.path.trim()))
-            .is_some();
-        if has_request {
-            return ("Субтитры загружаются…".to_owned(), MUTED);
-        }
-        if !self.selected_source_file_exists() {
-            return (
-                "Выберите видео, затем модель или файл субтитров.".to_owned(),
-                MUTED,
-            );
-        }
-        match self.subtitle_source.mode {
-            SubtitleSourceMode::Whisper if self.subtitle_source.model.trim().is_empty() => (
-                "Модель Whisper не выбрана — субтитры и цензура недоступны.".to_owned(),
-                MUTED,
-            ),
-            SubtitleSourceMode::Whisper if !source_available => {
-                ("Дождитесь загрузки превью видео.".to_owned(), MUTED)
-            }
-            SubtitleSourceMode::Whisper => ("Выберите модель Whisper из списка.".to_owned(), MUTED),
-            SubtitleSourceMode::GigaAm if self.subtitle_source.gigaam_model.trim().is_empty() => (
-                "Модель GigaAM не выбрана — субтитры и цензура недоступны.".to_owned(),
-                MUTED,
-            ),
-            SubtitleSourceMode::GigaAm if !source_available => {
-                ("Дождитесь загрузки превью видео.".to_owned(), MUTED)
-            }
-            SubtitleSourceMode::GigaAm => {
-                ("Выберите модель GigaAM v2 из списка.".to_owned(), MUTED)
-            }
-            SubtitleSourceMode::File if self.subtitle_source.file.trim().is_empty() => (
-                "Файл субтитров не выбран — субтитры и цензура недоступны.".to_owned(),
-                MUTED,
-            ),
-            SubtitleSourceMode::File if !source_available => {
-                ("Дождитесь загрузки превью видео.".to_owned(), MUTED)
-            }
-            SubtitleSourceMode::File => (
-                "Укажите существующий файл субтитров .srt, .ass или .ssa.".to_owned(),
-                MUTED,
-            ),
-        }
     }
 
     fn normalize_source_dependent_settings(&mut self) {
@@ -1435,6 +1384,98 @@ impl App {
         self.zalipalka_texture = None;
         self.zalipalka_paused = true;
         self.zalipalka_built = None;
+        self.description_generating = None;
+        self.description_request_id = self.description_request_id.wrapping_add(1);
+    }
+
+    fn part_subtitle_text(&self, part_index: usize, cues: &[SubtitleCue]) -> String {
+        let count = self.parts.clamp(1, MAX_PARTS);
+        let selected_cues = if count > 1 {
+            if let Some(total_duration) = self.video_duration_secs {
+                let segment_duration = total_duration / count as f64;
+                let start = part_index as f64 * segment_duration;
+                let part_duration = if part_index + 1 >= count {
+                    (total_duration - start).max(0.0)
+                } else {
+                    segment_duration
+                };
+                let clipped = clip_cues(cues, start, part_duration);
+                if clipped.is_empty() {
+                    cues.to_vec()
+                } else {
+                    clipped
+                }
+            } else {
+                cues.to_vec()
+            }
+        } else {
+            cues.to_vec()
+        };
+        selected_cues
+            .iter()
+            .flat_map(|cue| cue.text.split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn start_description_generation(&mut self, platform: UploadPlatform) {
+        if self.description_generating.is_some() {
+            return;
+        }
+        let item_index = self.selected_video_index();
+        let Some(item_id) = self.queue.get(item_index).map(|item| item.id) else {
+            return;
+        };
+        let part_index = self
+            .selected_part
+            .min(self.part_settings.len().saturating_sub(1));
+        let keywords = self
+            .part_settings
+            .get(part_index)
+            .map(|settings| match platform {
+                UploadPlatform::TikTok => settings.publication.tiktok.keywords.trim().to_owned(),
+                UploadPlatform::YouTube => settings.publication.youtube.keywords.trim().to_owned(),
+            })
+            .unwrap_or_default();
+        if keywords.is_empty() {
+            self.set_log_message("Введите ключевые слова для генерации описания.");
+            return;
+        }
+        let cues = match self.current_subtitle_state() {
+            Some(SubtitleState::Ready { cues, .. }) => cues.clone(),
+            Some(SubtitleState::Loading) => {
+                self.set_log_message("Дождитесь окончания загрузки субтитров.");
+                return;
+            }
+            _ => {
+                self.set_log_message("Сначала загрузите субтитры в карточке «Медиафайлы».");
+                return;
+            }
+        };
+        let subtitles = self.part_subtitle_text(part_index, &cues);
+        if subtitles.trim().is_empty() {
+            self.set_log_message("В субтитрах нет текста для генерации описания.");
+            return;
+        }
+
+        self.description_request_id = self.description_request_id.wrapping_add(1);
+        let request_id = self.description_request_id;
+        self.description_generating = Some(platform);
+        self.set_log_message(format!(
+            "Генерирую описание для {} через Qwen3-VL…",
+            platform.label()
+        ));
+        let tx = self.sender.clone();
+        thread::spawn(move || {
+            let result = run_qwen_description(&subtitles, &keywords);
+            let _ = tx.send(WorkerMessage::DescriptionReady {
+                request_id,
+                item_id,
+                part_index,
+                platform,
+                result,
+            });
+        });
     }
 
     fn start(&mut self) {
@@ -1598,7 +1639,7 @@ impl App {
                                 .entry(item_id)
                                 .or_default()
                                 .insert(request, SubtitleState::Ready { cues, file_stamp });
-                            self.set_log_message(format!("Субтитры загружены: {count} реплик."));
+                            self.set_log_message(format!("Субтитры загружены рядом с оригинальным видео (можно самостоятельно подправить): {count} реплик."));
                         }
                         Err(error) => {
                             let file_stamp = subtitle_file_stamp(&request.output_path());
@@ -1607,6 +1648,58 @@ impl App {
                                 .entry(item_id)
                                 .or_default()
                                 .insert(request, SubtitleState::Failed { error, file_stamp });
+                        }
+                    }
+                }
+                WorkerMessage::DescriptionReady {
+                    request_id,
+                    item_id,
+                    part_index,
+                    platform,
+                    result,
+                } => {
+                    if request_id != self.description_request_id {
+                        continue;
+                    }
+                    self.description_generating = None;
+                    match result {
+                        Ok(description) => {
+                            let char_count = description.chars().count();
+                            if self
+                                .queue
+                                .get(self.selected_video_index())
+                                .map(|item| item.id == item_id)
+                                .unwrap_or(false)
+                            {
+                                if let Some(part) = self.part_settings.get_mut(part_index) {
+                                    apply_generated_description(
+                                        &mut part.publication,
+                                        platform,
+                                        &description,
+                                    );
+                                }
+                            }
+                            if let Some(item) =
+                                self.queue.iter_mut().find(|item| item.id == item_id)
+                            {
+                                if let Some(part) = item.settings.part_settings.get_mut(part_index)
+                                {
+                                    apply_generated_description(
+                                        &mut part.publication,
+                                        platform,
+                                        &description,
+                                    );
+                                }
+                            }
+                            self.set_log_message(format!(
+                                "Описание для {} сгенерировано ({char_count} симв.).",
+                                platform.label()
+                            ));
+                        }
+                        Err(error) => {
+                            self.set_log_message(format!(
+                                "Не удалось сгенерировать описание: {error}"
+                            ));
                         }
                     }
                 }
@@ -1915,12 +2008,12 @@ impl App {
         if choose_subtitles {
             self.choose_file("subtitles");
         }
-        let (status_text, status_color) = self.subtitle_source_status(source_available);
-        ui.label(RichText::new(status_text).size(10.0).color(status_color));
     }
 
     fn draw_publication_card(&mut self, ui: &mut egui::Ui) {
         let source_available = self.selected_source_file_exists();
+        let subtitles_ready = self.selected_subtitles_ready();
+        let description_generating = self.description_generating;
         let part_index = self
             .selected_part
             .min(self.part_settings.len().saturating_sub(1));
@@ -1954,6 +2047,7 @@ impl App {
             .selected_part
             .min(self.part_settings.len().saturating_sub(1));
         let mut choose_cookies = None;
+        let mut generate_platform = None;
         {
             let publication = &mut self.part_settings[part_index].publication;
             ui.add_space(8.0);
@@ -1995,9 +2089,43 @@ impl App {
                         .char_limit(PUBLICATION_DESCRIPTION_LIMIT)
                         .hint_text(RichText::new("Текст под видео…").color(INPUT_HINT))
                         .text_color(INPUT_TEXT)
-                        .desired_rows(1)
+                        .desired_rows(3)
                         .desired_width(f32::INFINITY),
                 );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut publication.tiktok.keywords)
+                        .char_limit(PUBLICATION_KEYWORDS_LIMIT)
+                        .hint_text(RichText::new("Ввести ключевые слова...").color(INPUT_HINT))
+                        .text_color(INPUT_TEXT)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(6.0);
+                let tiktok_can_generate = description_generating.is_none()
+                    && subtitles_ready
+                    && !publication.tiktok.keywords.trim().is_empty();
+                let tiktok_gen_label = if description_generating == Some(UploadPlatform::TikTok) {
+                    "Генерация описания…"
+                } else {
+                    "Сгенерировать описание"
+                };
+                let tiktok_gen_button = egui::Button::new(
+                    RichText::new(tiktok_gen_label)
+                        .size(11.0)
+                        .color(INPUT_TEXT)
+                        .strong(),
+                )
+                .fill(Color32::WHITE)
+                .rounding(7.0)
+                .min_size(Vec2::new(ui.available_width(), 28.0));
+                if ui
+                    .add_enabled(tiktok_can_generate, tiktok_gen_button)
+                    .clicked()
+                {
+                    generate_platform = Some(UploadPlatform::TikTok);
+                }
+                ui.add_space(6.0);
+                toggle_chip(ui, &mut publication.tiktok.add_music, "Добавить музыку");
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -2046,10 +2174,45 @@ impl App {
                         .char_limit(PUBLICATION_DESCRIPTION_LIMIT)
                         .hint_text(RichText::new("Текст под видео…").color(INPUT_HINT))
                         .text_color(INPUT_TEXT)
-                        .desired_rows(1)
+                        .desired_rows(3)
                         .desired_width(f32::INFINITY),
                 );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut publication.youtube.keywords)
+                        .char_limit(PUBLICATION_KEYWORDS_LIMIT)
+                        .hint_text(RichText::new("Ввести ключевые слова...").color(INPUT_HINT))
+                        .text_color(INPUT_TEXT)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(6.0);
+                let youtube_can_generate = description_generating.is_none()
+                    && subtitles_ready
+                    && !publication.youtube.keywords.trim().is_empty();
+                let youtube_gen_label = if description_generating == Some(UploadPlatform::YouTube) {
+                    "Генерация описания…"
+                } else {
+                    "Сгенерировать описание"
+                };
+                let youtube_gen_button = egui::Button::new(
+                    RichText::new(youtube_gen_label)
+                        .size(11.0)
+                        .color(INPUT_TEXT)
+                        .strong(),
+                )
+                .fill(Color32::WHITE)
+                .rounding(7.0)
+                .min_size(Vec2::new(ui.available_width(), 28.0));
+                if ui
+                    .add_enabled(youtube_can_generate, youtube_gen_button)
+                    .clicked()
+                {
+                    generate_platform = Some(UploadPlatform::YouTube);
+                }
             }
+        }
+        if let Some(platform) = generate_platform {
+            self.start_description_generation(platform);
         }
         if let Some(kind) = choose_cookies {
             self.choose_file(kind);
@@ -2095,8 +2258,6 @@ impl App {
 
         let has_banner = Path::new(self.banner_path.trim()).is_file();
         let subtitles_ready = source_available && self.selected_subtitles_ready();
-        let subtitles_loading =
-            matches!(self.current_subtitle_state(), Some(SubtitleState::Loading));
         let color_picker_position = self.color_picker_position;
         let part = self.current_part_mut();
         if has_banner {
@@ -2176,17 +2337,6 @@ impl App {
             );
             toggle_chip_enabled(ui, &mut part.censor, subtitles_ready, "Добавить цензуру");
         });
-        if !subtitles_ready {
-            ui.label(
-                RichText::new(if subtitles_loading {
-                    "Дождитесь загрузки субтитров."
-                } else {
-                    "Сначала выберите модель или загрузите субтитры в карточке «Медиафайлы»."
-                })
-                .size(10.0)
-                .color(MUTED),
-            );
-        }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Заголовок").size(11.0).color(MUTED));
@@ -3224,7 +3374,7 @@ impl eframe::App for App {
                         );
                     });
             });
-        if self.running || self.preview_loading {
+        if self.running || self.preview_loading || self.description_generating.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         if self
@@ -4680,9 +4830,15 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
         Ok(export_dir.clone())
     })();
 
-    if result.is_ok() && config.temp_output {
+    if config.temp_output {
         match fs::remove_dir_all(&config.output) {
-            Ok(()) => log(tx, "Временная папка публикации удалена.".to_owned()),
+            Ok(()) => {
+                log(tx, "Временная папка публикации удалена.".to_owned());
+                let _ = fs::remove_dir(publish_temp_root());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let _ = fs::remove_dir(publish_temp_root());
+            }
             Err(error) => log(
                 tx,
                 format!("Не удалось удалить временную папку публикации: {error}"),
@@ -5800,6 +5956,95 @@ fn json_string(value: &str) -> String {
     escaped
 }
 
+/// Записывает сгенерированное описание в выбранную площадку.
+fn apply_generated_description(
+    publication: &mut PublicationSettings,
+    platform: UploadPlatform,
+    description: &str,
+) {
+    let limited: String = description
+        .trim()
+        .chars()
+        .take(PUBLICATION_DESCRIPTION_LIMIT)
+        .collect();
+    match platform {
+        UploadPlatform::TikTok => publication.tiktok.description = limited,
+        UploadPlatform::YouTube => publication.youtube.description = limited,
+    }
+}
+
+/// Запускает локальную модель Qwen3-VL-4B через Python-скрипт для генерации
+/// описания и хештегов по субтитрам и ключевым словам.
+fn run_qwen_description(subtitles: &str, keywords: &str) -> Result<String, String> {
+    let script = transcription_script_path("generate_description.py")?;
+    let models_dir = models_directory()?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = WORKSPACE_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_dir = std::env::temp_dir();
+    let subs_file = temp_dir.join(format!(
+        "frame-studio-qwen-subs-{}-{stamp}-{seq}.txt",
+        std::process::id()
+    ));
+    let out_file = temp_dir.join(format!(
+        "frame-studio-qwen-out-{}-{stamp}-{seq}.txt",
+        std::process::id()
+    ));
+
+    fs::write(&subs_file, subtitles)
+        .map_err(|error| format!("Не удалось записать временный файл субтитров: {error}"))?;
+
+    let mut command = hidden_command("python");
+    command
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .arg(script)
+        .arg("--subtitles-file")
+        .arg(&subs_file)
+        .arg("--keywords")
+        .arg(keywords)
+        .arg("--models-dir")
+        .arg(&models_dir)
+        .arg("--output")
+        .arg(&out_file);
+
+    let output = command
+        .output()
+        .map_err(|error| format!("Не удалось запустить Python для Qwen: {error}"));
+    let _ = fs::remove_file(&subs_file);
+
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = fs::remove_file(&out_file);
+            return Err(error);
+        }
+    };
+
+    if !output.status.success() {
+        let _ = fs::remove_file(&out_file);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let details = if !stderr.trim().is_empty() {
+            tail(&stderr, 1500)
+        } else {
+            tail(&stdout, 1500)
+        };
+        return Err(details);
+    }
+
+    let generated = fs::read_to_string(&out_file)
+        .map_err(|error| format!("Не удалось прочитать ответ Qwen: {error}"))?;
+    let _ = fs::remove_file(&out_file);
+    let trimmed = generated.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err("Модель Qwen вернула пустое описание.".to_owned());
+    }
+    Ok(trimmed)
+}
+
 /// Собирает JSON-задание для встроенного публикатора.
 fn uploader_payload(platform: UploadPlatform, video: &Path, target: &PublishTarget) -> String {
     let mut fields = vec![
@@ -5818,6 +6063,9 @@ fn uploader_payload(platform: UploadPlatform, video: &Path, target: &PublishTarg
             "\"cookies_path\": {}",
             json_string(&cookies.to_string_lossy())
         ));
+    }
+    if platform == UploadPlatform::TikTok {
+        fields.push(format!("\"add_music\": {}", target.add_music));
     }
     if platform == UploadPlatform::YouTube {
         let title = video
@@ -6237,9 +6485,60 @@ mod tests {
         let defaults = PartSettings::default().publication;
         assert!(!defaults.enabled);
         assert!(!defaults.tiktok.enabled);
+        assert!(defaults.tiktok.keywords.is_empty());
+        assert!(!defaults.tiktok.add_music);
         assert!(!defaults.youtube.enabled);
+        assert!(defaults.youtube.keywords.is_empty());
+        assert!(!defaults.youtube.add_music);
         assert_eq!(defaults.tiktok.visibility, PublishVisibility::Public);
         assert_eq!(defaults.youtube.visibility, PublishVisibility::Public);
+    }
+
+    #[test]
+    fn tiktok_add_music_is_included_only_in_tiktok_payload() {
+        let mut pub_settings = super::PublicationSettings::default();
+        pub_settings.enabled = true;
+        pub_settings.tiktok.enabled = true;
+        pub_settings.tiktok.add_music = true;
+        pub_settings.youtube.enabled = true;
+        pub_settings.youtube.add_music = true;
+
+        let targets = pub_settings.targets();
+        assert_eq!(targets.len(), 2);
+        assert!(targets[0].add_music);
+        assert!(!targets[1].add_music);
+
+        let video = std::path::Path::new("clip.mp4");
+        let tiktok_json = super::uploader_payload(UploadPlatform::TikTok, video, &targets[0]);
+        let youtube_json = super::uploader_payload(UploadPlatform::YouTube, video, &targets[1]);
+        assert!(tiktok_json.contains("\"add_music\": true"));
+        assert!(!youtube_json.contains("\"add_music\""));
+    }
+
+    #[test]
+    fn applies_generated_description_only_to_target_platform() {
+        let mut pub_settings = super::PublicationSettings::default();
+        super::apply_generated_description(
+            &mut pub_settings,
+            UploadPlatform::TikTok,
+            "Описание TikTok\n#тег1 #тег2",
+        );
+        assert_eq!(
+            pub_settings.tiktok.description,
+            "Описание TikTok\n#тег1 #тег2"
+        );
+        assert!(pub_settings.youtube.description.is_empty());
+
+        super::apply_generated_description(
+            &mut pub_settings,
+            UploadPlatform::YouTube,
+            "Описание YouTube\n#yt",
+        );
+        assert_eq!(
+            pub_settings.tiktok.description,
+            "Описание TikTok\n#тег1 #тег2"
+        );
+        assert_eq!(pub_settings.youtube.description, "Описание YouTube\n#yt");
     }
 
     #[test]
