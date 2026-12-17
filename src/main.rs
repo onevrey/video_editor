@@ -40,6 +40,7 @@ const PREVIEW_FRAME_HEIGHT: usize = 480;
 const PREVIEW_TEXT_LINE_LIMIT: usize = 15;
 const HEADER_TEXT_LIMIT: usize = 60;
 const FOOTER_TEXT_LIMIT: usize = 15;
+const CENTER_TEXT_LIMIT: usize = 60;
 const SUBTITLE_WRAP_TARGET: usize = 30;
 const SUBTITLE_MAX_LINE: usize = 40;
 const SUBTITLE_LINE_HEIGHT: f64 = 56.0;
@@ -244,8 +245,11 @@ struct JobConfig {
     banner: Option<PathBuf>,
     output: PathBuf,
     parts: usize,
-    /// Индекс нарезки, которую нужно обработать (с нуля).
+    /// Индекс нарезки, которую нужно обработать (с нуля) среди оставшихся.
     selected_part: usize,
+    /// На сколько равных отрезков изначально поделён ролик. Не меняется,
+    /// когда уже обработанные нарезки убираются из списка.
+    segments_total: usize,
     part_settings: Vec<PartSettings>,
     /// Субтитры ролика, заранее загруженные или извлечённые один раз.
     subtitle_cues: Vec<SubtitleCue>,
@@ -301,12 +305,23 @@ impl Default for ZalipalkiSettings {
 
 #[derive(Clone, PartialEq)]
 struct PartSettings {
+    /// Номер отрезка исходного видео (с нуля) среди `segments_total` равных
+    /// отрезков. Он закреплён за нарезкой и не меняется, когда соседние
+    /// нарезки обработаны и убраны из списка.
+    slot: usize,
+    /// Медиафайлы нарезки (кроме исходного видео, он общий для ролика).
+    banner_path: String,
+    output_folder: String,
+    /// Источник субтитров нарезки: извлекается или загружается один раз.
+    subtitle_source: SubtitleSourceSettings,
     background: BackgroundMode,
     banner_mode: BannerMode,
     banner_remove_green: bool,
     speed: f32,
     header: String,
     footer: String,
+    /// Надпись по центру кадра.
+    center: String,
     text_color: Color32,
     text_outline_color: Color32,
     text_outline: bool,
@@ -322,12 +337,17 @@ struct PartSettings {
 impl Default for PartSettings {
     fn default() -> Self {
         Self {
+            slot: 0,
+            banner_path: String::new(),
+            output_folder: String::new(),
+            subtitle_source: SubtitleSourceSettings::default(),
             background: BackgroundMode::Blur,
             banner_mode: BannerMode::LoopBottom,
             banner_remove_green: false,
             speed: 1.0,
             header: String::new(),
             footer: String::new(),
+            center: String::new(),
             text_color: Color32::WHITE,
             text_outline_color: Color32::BLACK,
             text_outline: true,
@@ -439,20 +459,32 @@ impl SubtitleRequest {
     }
 }
 
-/// Удаляет извлечённые моделью SRT-файлы и очищает кэш субтитров сессии.
-/// Пользовательские файлы субтитров, выбранные вручную, не трогаем.
-fn remove_extracted_subtitles(states: &mut HashMap<u64, HashMap<SubtitleRequest, SubtitleState>>) {
-    for item_states in states.values() {
-        for request in item_states.keys() {
-            if matches!(
-                request,
-                SubtitleRequest::Whisper { .. } | SubtitleRequest::GigaAm { .. }
-            ) {
-                let _ = fs::remove_file(request.output_path());
-            }
+/// Удаляет извлечённые моделью SRT-файлы одного ролика и очищает его кэш
+/// субтитров. Пользовательские файлы субтитров, выбранные вручную, не трогаем.
+fn remove_item_subtitles(
+    states: &mut HashMap<u64, HashMap<SubtitleRequest, SubtitleState>>,
+    item_id: u64,
+) {
+    let Some(item_states) = states.remove(&item_id) else {
+        return;
+    };
+    for request in item_states.keys() {
+        if matches!(
+            request,
+            SubtitleRequest::Whisper { .. } | SubtitleRequest::GigaAm { .. }
+        ) {
+            let _ = fs::remove_file(request.output_path());
         }
     }
-    states.clear();
+}
+
+/// То же для всех роликов сразу.
+#[cfg(test)]
+fn remove_extracted_subtitles(states: &mut HashMap<u64, HashMap<SubtitleRequest, SubtitleState>>) {
+    let ids: Vec<u64> = states.keys().copied().collect();
+    for id in ids {
+        remove_item_subtitles(states, id);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -534,26 +566,23 @@ enum QueueStatus {
 /// количество частей и оформление каждой части.
 #[derive(Clone, PartialEq)]
 struct VideoSettings {
-    banner_path: String,
-    output_folder: String,
+    /// Сколько нарезок осталось в списке.
     parts: usize,
+    /// На сколько равных отрезков изначально поделён ролик.
+    segments_total: usize,
     processing_expanded: bool,
     part_settings: Vec<PartSettings>,
     selected_part: usize,
-    /// Источник субтитров один на ролик: извлекается или загружается один раз.
-    subtitle_source: SubtitleSourceSettings,
 }
 
 impl Default for VideoSettings {
     fn default() -> Self {
         Self {
-            banner_path: String::new(),
-            output_folder: String::new(),
             parts: 1,
+            segments_total: 1,
             processing_expanded: false,
             part_settings: vec![PartSettings::default()],
             selected_part: 0,
-            subtitle_source: SubtitleSourceSettings::default(),
         }
     }
 }
@@ -597,18 +626,20 @@ struct App {
     /// Очередь роликов: каждый элемент обрабатывается по порядку.
     queue: Vec<QueueItem>,
     selected_video: usize,
-    banner_path: String,
-    output_folder: String,
     parts: usize,
+    /// На сколько равных отрезков изначально поделён выбранный ролик.
+    segments_total: usize,
     part_settings: Vec<PartSettings>,
     selected_part: usize,
-    subtitle_source: SubtitleSourceSettings,
     /// Загруженные/извлечённые субтитры: для каждого ролика хранятся все
     /// выбранные источники (модель/файл), чтобы повторно их не загружать.
     subtitle_states: HashMap<u64, HashMap<SubtitleRequest, SubtitleState>>,
     running: bool,
     /// Индекс ролика очереди, который обрабатывается прямо сейчас.
     running_item: Option<usize>,
+    /// Ролик (его `id`) и отрезок (`slot`), которые обрабатываются сейчас.
+    /// После успешной обработки и публикации они убираются из списка.
+    running_target: Option<(u64, usize)>,
     progress: f32,
     logo: egui::TextureHandle,
     preview_texture: Option<egui::TextureHandle>,
@@ -775,15 +806,14 @@ impl App {
         let mut app = Self {
             queue: vec![QueueItem::default()],
             selected_video: 0,
-            banner_path: String::new(),
-            output_folder: String::new(),
             parts: 1,
+            segments_total: 1,
             part_settings: vec![PartSettings::default()],
             selected_part: 0,
-            subtitle_source: SubtitleSourceSettings::default(),
             subtitle_states: HashMap::new(),
             running: false,
             running_item: None,
+            running_target: None,
             progress: 0.0,
             log_message: String::new(),
             logo,
@@ -892,7 +922,7 @@ impl App {
         };
         let item_id = item.id;
         let video_path = item.path.trim().to_owned();
-        let Some(request) = self.subtitle_source.request(&video_path) else {
+        let Some(request) = self.current_part().subtitle_source.request(&video_path) else {
             return;
         };
         if let Some(states) = self.subtitle_states.get_mut(&item_id) {
@@ -936,7 +966,9 @@ impl App {
     /// Текущий запрос на загрузку субтитров, если источник выбран и видео есть.
     fn current_subtitle_request(&self) -> Option<SubtitleRequest> {
         let item = self.queue.get(self.selected_video_index())?;
-        self.subtitle_source.request(item.path.trim())
+        self.current_part()
+            .subtitle_source
+            .request(item.path.trim())
     }
 
     /// Состояние субтитров, соответствующее текущему источнику и видео.
@@ -967,10 +999,11 @@ impl App {
             self.zalipalka_built = None;
         }
         if !self.selected_subtitles_ready() {
-            for settings in &mut self.part_settings {
-                settings.use_subtitles = false;
-                settings.censor = false;
-            }
+            // Источник субтитров у каждой нарезки свой, поэтому сбрасываем
+            // только показ субтитров и цензуру выбранной нарезки.
+            let part = self.current_part_mut();
+            part.use_subtitles = false;
+            part.censor = false;
         }
     }
 
@@ -987,24 +1020,20 @@ impl App {
     fn sync_current_video_settings(&mut self) {
         let index = self.selected_video_index();
         let settings = &mut self.queue[index].settings;
-        settings.banner_path = self.banner_path.clone();
-        settings.output_folder = self.output_folder.clone();
         settings.parts = self.parts;
+        settings.segments_total = self.segments_total;
         settings.processing_expanded = self.processing_expanded;
         settings.selected_part = self.selected_part;
         settings.part_settings = self.part_settings.clone();
-        settings.subtitle_source = self.subtitle_source.clone();
     }
 
     /// Загружает настройки ролика очереди в интерфейс.
     fn load_video_settings(&mut self, index: usize) {
         let settings = self.queue[index].settings.clone();
-        self.banner_path = settings.banner_path;
-        self.output_folder = settings.output_folder;
         self.parts = settings.parts.clamp(1, MAX_PARTS);
+        self.segments_total = settings.segments_total.max(self.parts);
         self.processing_expanded = settings.processing_expanded;
         self.part_settings = settings.part_settings;
-        self.subtitle_source = settings.subtitle_source;
         self.sync_part_settings();
         self.selected_part = settings
             .selected_part
@@ -1038,7 +1067,7 @@ impl App {
     }
 
     fn reload_selected_banner_preview(&mut self) {
-        let path = self.banner_path.trim().to_owned();
+        let path = self.current_part().banner_path.trim().to_owned();
         if path.is_empty() || !Path::new(&path).is_file() {
             self.clear_banner_preview();
         } else {
@@ -1055,6 +1084,7 @@ impl App {
         while self.part_settings.len() < self.parts {
             let part_index = self.part_settings.len();
             let mut settings = template.clone();
+            settings.slot = part_index;
             settings.zalipalki.selected_run = 0;
             for (run_index, run) in settings.zalipalki.runs.iter_mut().enumerate() {
                 run.seed = zalipalki::run_seed(run.kind, part_index, run_index);
@@ -1064,16 +1094,39 @@ impl App {
         self.selected_part = self.selected_part.min(self.parts - 1);
     }
 
-    /// Длительность выбранной нарезки в секундах (последняя забирает остаток).
+    /// Заново делит ролик на равные отрезки по числу нарезок: нарезка с
+    /// номером N получает N-й отрезок. Вызывается, когда пользователь сам
+    /// добавляет или удаляет нарезку.
+    fn reset_slots(&mut self) {
+        for (index, settings) in self.part_settings.iter_mut().enumerate() {
+            settings.slot = index;
+        }
+        self.segments_total = self.part_settings.len().max(1);
+    }
+
+    /// Переключает выбранную нарезку: у каждой нарезки свои медиафайлы,
+    /// поэтому предпросмотр баннера подгружается заново.
+    fn select_part(&mut self, index: usize) {
+        let index = index.min(self.part_settings.len().saturating_sub(1));
+        if index == self.selected_part {
+            return;
+        }
+        let old_banner = self.current_part().banner_path.trim().to_owned();
+        self.selected_part = index;
+        let new_banner = self.current_part().banner_path.trim().to_owned();
+        if old_banner != new_banner {
+            self.reload_selected_banner_preview();
+        }
+    }
+
+    /// Длительность нарезки в секундах (последний отрезок забирает остаток).
     fn part_duration_secs(&self, index: usize) -> Option<f64> {
         let total = self.video_duration_secs?;
-        let count = self.parts.max(1);
-        let segment = total / count as f64;
-        if index + 1 >= count {
-            Some((total - segment * (count - 1) as f64).max(0.0))
-        } else {
-            Some(segment)
-        }
+        let slot = self
+            .part_settings
+            .get(index)
+            .map_or(index, |part| part.slot);
+        Some(segment_range(total, slot, self.segments_total).1)
     }
 
     fn current_run_index(&self) -> usize {
@@ -1242,12 +1295,13 @@ impl App {
                     self.load_video_preview(path);
                 }
                 "banner" => {
-                    self.banner_path = path.to_string_lossy().into_owned();
+                    self.current_part_mut().banner_path = path.to_string_lossy().into_owned();
                     self.load_banner_preview(path);
                 }
                 "subtitles" => {
-                    self.subtitle_source.mode = SubtitleSourceMode::File;
-                    self.subtitle_source.file = path.to_string_lossy().into_owned();
+                    let source = &mut self.current_part_mut().subtitle_source;
+                    source.mode = SubtitleSourceMode::File;
+                    source.file = path.to_string_lossy().into_owned();
                 }
                 "tiktok_cookies" => {
                     let index = self
@@ -1289,7 +1343,7 @@ impl App {
 
     fn choose_folder(&mut self) {
         if let Some(path) = rfd::FileDialog::new().pick_folder() {
-            self.output_folder = path.to_string_lossy().into_owned();
+            self.current_part_mut().output_folder = path.to_string_lossy().into_owned();
         }
     }
 
@@ -1350,55 +1404,74 @@ impl App {
         self.banner_source_size = None;
     }
 
-    /// После успешной обработки возвращает приложение к состоянию запуска:
-    /// очищает настройки, субтитры, предпросмотры и шкалу прогресса.
-    fn reset_after_processing(&mut self) {
-        remove_extracted_subtitles(&mut self.subtitle_states);
-        let default_kind = ZalipalkaKind::Dome;
-        let default_params = ZalipalkaParams::defaults(default_kind);
-        let default_palette = zalipalki::preset(default_kind).palette;
-
-        self.queue = vec![QueueItem::default()];
-        self.selected_video = 0;
-        self.banner_path.clear();
-        self.output_folder.clear();
-        self.parts = 1;
-        self.part_settings = vec![PartSettings::default()];
-        self.selected_part = 0;
-        self.subtitle_source = SubtitleSourceSettings::default();
-        self.running_item = None;
+    /// После успешной обработки (и публикации, если она включена) убирает из
+    /// списка обработанную нарезку и переключает на следующую, вместе с её
+    /// настройками. Если у ролика нарезок не было (или это была последняя),
+    /// из очереди убирается весь ролик и выбирается следующий. Шкала
+    /// обнуляется. Видеофайлы на диске не удаляются.
+    fn finish_processed(&mut self, item_id: u64, slot: usize) {
         self.progress = 0.0;
         self.failed = false;
-        self.processing_expanded = false;
         self.color_picker_position = None;
-        self.clear_video_preview();
-        self.clear_banner_preview();
-        self.zalipalka_sim = ZalipalkaSim::new(default_kind, default_params, default_palette, None);
-        self.zalipalka_renderer = ZalipalkaRenderer::new_cropped(
-            ZALIPALKA_SIM_SIZE,
-            ZALIPALKA_SIM_SIZE,
-            background_tint(default_kind, default_palette),
-            SQUARE_VIEW_TOP,
-        );
-        self.zalipalka_rgba.fill(0);
-        self.zalipalka_texture = None;
-        self.zalipalka_paused = true;
-        self.zalipalka_built = None;
         self.description_generating = None;
         self.description_request_id = self.description_request_id.wrapping_add(1);
+        self.sync_current_video_settings();
+        let selected_id = self.queue[self.selected_video_index()].id;
+        match remove_processed(&mut self.queue, item_id, slot) {
+            None => return,
+            Some(ProcessedRemoval::Part {
+                item_index,
+                remaining,
+            }) => {
+                if self.queue[item_index].id == selected_id {
+                    self.load_video_settings(item_index);
+                    self.reload_selected_banner_preview();
+                }
+                self.set_log_message(format!(
+                    "Нарезка {} обработана и убрана из списка, осталось нарезок: {remaining}.",
+                    slot + 1
+                ));
+            }
+            Some(ProcessedRemoval::Item {
+                item_index,
+                removed_id,
+            }) => {
+                remove_item_subtitles(&mut self.subtitle_states, removed_id);
+                if removed_id == selected_id {
+                    self.selected_video = item_index.min(self.queue.len() - 1);
+                    self.load_video_settings(self.selected_video);
+                    self.reload_selected_video_preview();
+                    self.reload_selected_banner_preview();
+                } else {
+                    self.selected_video = self
+                        .queue
+                        .iter()
+                        .position(|item| item.id == selected_id)
+                        .unwrap_or(0);
+                }
+                let left = self
+                    .queue
+                    .iter()
+                    .filter(|item| !item.path.is_empty())
+                    .count();
+                self.set_log_message(format!(
+                    "Ролик обработан и убран из очереди, осталось роликов: {left}."
+                ));
+            }
+        }
+        self.zalipalka_paused = true;
+        self.zalipalka_built = None;
     }
 
     fn part_subtitle_text(&self, part_index: usize, cues: &[SubtitleCue]) -> String {
-        let count = self.parts.clamp(1, MAX_PARTS);
+        let count = self.segments_total.max(1);
+        let slot = self
+            .part_settings
+            .get(part_index)
+            .map_or(part_index, |part| part.slot);
         let selected_cues = if count > 1 {
             if let Some(total_duration) = self.video_duration_secs {
-                let segment_duration = total_duration / count as f64;
-                let start = part_index as f64 * segment_duration;
-                let part_duration = if part_index + 1 >= count {
-                    (total_duration - start).max(0.0)
-                } else {
-                    segment_duration
-                };
+                let (start, part_duration) = segment_range(total_duration, slot, count);
                 let clipped = clip_cues(cues, start, part_duration);
                 if clipped.is_empty() {
                     cues.to_vec()
@@ -1508,7 +1581,9 @@ impl App {
         }
         // Без папки экспорта обрабатываем только при включённой публикации:
         // результат уйдёт во временную папку проекта.
-        let folder = settings.output_folder.trim();
+        let folder = active_part(&settings)
+            .map(|part| part.output_folder.trim())
+            .unwrap_or("");
         let folder_ready = if folder.is_empty() {
             video_publishes(&settings)
         } else {
@@ -1545,6 +1620,7 @@ impl App {
 
         self.running = true;
         self.running_item = None;
+        self.running_target = active_part(&settings).map(|part| (self.queue[index].id, part.slot));
         self.failed = false;
         self.progress = 0.0;
         self.set_log_message("Начинаю обработку выбранной нарезки.".to_owned());
@@ -1603,8 +1679,13 @@ impl App {
                     self.running = false;
                     self.running_item = None;
                     self.failed = failed > 0;
+                    let target = self.running_target.take();
                     if failed == 0 {
-                        self.reset_after_processing();
+                        if let Some((item_id, slot)) = target {
+                            self.finish_processed(item_id, slot);
+                        } else {
+                            self.progress = 0.0;
+                        }
                         if total > 1 {
                             self.set_log_message(format!(
                                 "Очередь завершена: обработано роликов — {total}."
@@ -1838,8 +1919,6 @@ impl App {
                     card(ui, |ui| self.draw_settings_card(ui));
                     ui.add_space(10.0);
                     card(ui, |ui| self.draw_zalipalki_card(ui));
-                    ui.add_space(10.0);
-                    card(ui, |ui| self.draw_subtitle_card(ui));
                 },
             );
             ui.add_space(12.0);
@@ -1912,10 +1991,23 @@ impl App {
         }
         ui.add_space(12.0);
         let source_available = self.source_video_selected();
+        if self.parts > 1 {
+            let part = self.current_part();
+            ui.label(
+                RichText::new(format!(
+                    "Нарезка {} из {}: папка экспорта, баннер и субтитры настраиваются для неё отдельно.",
+                    part.slot + 1,
+                    self.segments_total
+                ))
+                .size(10.0)
+                .color(MUTED),
+            );
+            ui.add_space(8.0);
+        }
         if path_input(
             ui,
             "Папка экспорта",
-            &mut self.output_folder,
+            &mut self.current_part_mut().output_folder,
             "Выбрать папку…",
             "Обзор",
             source_available,
@@ -1928,7 +2020,7 @@ impl App {
         let (choose_banner, banner_path_changed) = path_input(
             ui,
             "Баннер",
-            &mut self.banner_path,
+            &mut self.current_part_mut().banner_path,
             "Добавить баннер…",
             "Обзор",
             source_available,
@@ -1936,10 +2028,10 @@ impl App {
         if choose_banner {
             self.choose_file("banner");
         } else if banner_path_changed {
-            let path = self.banner_path.trim();
+            let path = self.current_part().banner_path.trim().to_owned();
             if path.is_empty() {
                 self.clear_banner_preview();
-            } else if Path::new(path).is_file() {
+            } else if Path::new(&path).is_file() {
                 self.load_banner_preview(PathBuf::from(path));
             } else {
                 self.clear_banner_preview();
@@ -1947,56 +2039,56 @@ impl App {
         }
         ui.add_space(12.0);
         let mut choose_subtitles = false;
+        let source = &mut self.current_part_mut().subtitle_source;
         ui.add_enabled_ui(source_available, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Субтитры").size(11.0).color(MUTED));
                 selectable_chip(
                     ui,
-                    &mut self.subtitle_source.mode,
+                    &mut source.mode,
                     SubtitleSourceMode::Whisper,
                     "Модель Whisper",
                 );
                 selectable_chip(
                     ui,
-                    &mut self.subtitle_source.mode,
+                    &mut source.mode,
                     SubtitleSourceMode::GigaAm,
                     "GigaAM v2",
                 );
                 selectable_chip(
                     ui,
-                    &mut self.subtitle_source.mode,
+                    &mut source.mode,
                     SubtitleSourceMode::File,
                     "Загрузить файл",
                 );
             });
-            match self.subtitle_source.mode {
+            match source.mode {
                 SubtitleSourceMode::Whisper => {
-                    if !self.subtitle_source.model.is_empty()
-                        && !WHISPER_MODELS.contains(&self.subtitle_source.model.as_str())
+                    if !source.model.is_empty() && !WHISPER_MODELS.contains(&source.model.as_str())
                     {
-                        self.subtitle_source.model.clear();
+                        source.model.clear();
                     }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Модель").size(11.0).color(MUTED));
-                        whisper_model_combo(ui, &mut self.subtitle_source.model);
+                        whisper_model_combo(ui, &mut source.model);
                     });
                 }
                 SubtitleSourceMode::GigaAm => {
-                    if !self.subtitle_source.gigaam_model.is_empty()
-                        && !GIGAAM_MODELS.contains(&self.subtitle_source.gigaam_model.as_str())
+                    if !source.gigaam_model.is_empty()
+                        && !GIGAAM_MODELS.contains(&source.gigaam_model.as_str())
                     {
-                        self.subtitle_source.gigaam_model.clear();
+                        source.gigaam_model.clear();
                     }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Модель").size(11.0).color(MUTED));
-                        gigaam_model_combo(ui, &mut self.subtitle_source.gigaam_model);
+                        gigaam_model_combo(ui, &mut source.gigaam_model);
                     });
                 }
                 SubtitleSourceMode::File => {
                     let (choose, _) = path_input(
                         ui,
                         "Файл",
-                        &mut self.subtitle_source.file,
+                        &mut source.file,
                         "Путь к .srt, .ass или .ssa…",
                         "Загрузить…",
                         true,
@@ -2218,7 +2310,7 @@ impl App {
             self.choose_file(kind);
         }
         ui.add_space(8.0);
-        if self.output_folder.trim().is_empty() {
+        if self.current_part().output_folder.trim().is_empty() {
             ui.label(
                 RichText::new(
                     "Папка экспорта не выбрана: ролики будут в очереди и удалятся после публикации.",
@@ -2256,7 +2348,7 @@ impl App {
         ui.add_space(8.0);
         self.draw_part_selector(ui);
 
-        let has_banner = Path::new(self.banner_path.trim()).is_file();
+        let has_banner = Path::new(self.current_part().banner_path.trim()).is_file();
         let subtitles_ready = source_available && self.selected_subtitles_ready();
         let color_picker_position = self.color_picker_position;
         let part = self.current_part_mut();
@@ -2337,6 +2429,32 @@ impl App {
             );
             toggle_chip_enabled(ui, &mut part.censor, subtitles_ready, "Добавить цензуру");
         });
+        // Оформление субтитров настраивается только при включённых субтитрах.
+        let subtitle_style_enabled = part.use_subtitles;
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Цвет субтитров").size(11.0).color(MUTED));
+            color_field_enabled(
+                ui,
+                &mut part.subtitle_color,
+                color_picker_position,
+                subtitle_style_enabled,
+            );
+            ui.add_enabled(
+                subtitle_style_enabled,
+                egui::Checkbox::new(
+                    &mut part.subtitle_outline,
+                    RichText::new("Обводка").color(TEXT),
+                ),
+            );
+            ui.label(RichText::new("Цвет обводки").size(11.0).color(MUTED));
+            color_field_enabled(
+                ui,
+                &mut part.subtitle_outline_color,
+                color_picker_position,
+                subtitle_style_enabled,
+            );
+        });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Заголовок").size(11.0).color(MUTED));
@@ -2359,11 +2477,39 @@ impl App {
             );
         });
         ui.horizontal(|ui| {
+            ui.label(RichText::new("Надпись").size(11.0).color(MUTED));
+            ui.add(
+                egui::TextEdit::singleline(&mut part.center)
+                    .char_limit(CENTER_TEXT_LIMIT)
+                    .hint_text(RichText::new("Текст по центру…").color(INPUT_HINT))
+                    .text_color(INPUT_TEXT)
+                    .desired_width(f32::INFINITY),
+            );
+        });
+        // Цвет текста настраивается, только если есть хоть одна надпись:
+        // заголовок, подвал или надпись по центру.
+        let text_style_enabled = !part.header.trim().is_empty()
+            || !part.footer.trim().is_empty()
+            || !part.center.trim().is_empty();
+        ui.horizontal(|ui| {
             ui.label(RichText::new("Цвет текста").size(11.0).color(MUTED));
-            color_field(ui, &mut part.text_color, color_picker_position);
-            ui.checkbox(&mut part.text_outline, RichText::new("Обводка").color(TEXT));
+            color_field_enabled(
+                ui,
+                &mut part.text_color,
+                color_picker_position,
+                text_style_enabled,
+            );
+            ui.add_enabled(
+                text_style_enabled,
+                egui::Checkbox::new(&mut part.text_outline, RichText::new("Обводка").color(TEXT)),
+            );
             ui.label(RichText::new("Цвет обводки").size(11.0).color(MUTED));
-            color_field(ui, &mut part.text_outline_color, color_picker_position);
+            color_field_enabled(
+                ui,
+                &mut part.text_outline_color,
+                color_picker_position,
+                text_style_enabled,
+            );
         });
     }
 
@@ -2724,20 +2870,24 @@ impl App {
         ui.add_space(8.0);
         let mut add_part = false;
         let mut remove_part = false;
+        let mut clicked_part = None;
         ui.horizontal_wrapped(|ui| {
+            let current_slot = self.current_part().slot;
             ui.label(
                 RichText::new(format!(
                     "Настройки нарезки {} из {}",
-                    self.selected_part + 1,
-                    self.parts
+                    current_slot + 1,
+                    self.segments_total
                 ))
                 .size(11.0)
                 .color(MUTED),
             );
-            for index in 0..self.parts {
+            for index in 0..self.parts.min(self.part_settings.len()) {
                 let selected = self.selected_part == index;
+                // На вкладке — исходный номер нарезки: он совпадает с номером
+                // в имени файла и не сдвигается, когда соседние обработаны.
                 let mut button = egui::Button::new(
-                    RichText::new((index + 1).to_string())
+                    RichText::new((self.part_settings[index].slot + 1).to_string())
                         .size(11.0)
                         .color(INPUT_TEXT)
                         .strong(),
@@ -2749,7 +2899,7 @@ impl App {
                     button = button.stroke(Stroke::new(2.0_f32, ACCENT));
                 }
                 if ui.add(button).clicked() {
-                    self.selected_part = index;
+                    clicked_part = Some(index);
                 }
             }
             if ui
@@ -2765,10 +2915,14 @@ impl App {
                 add_part = true;
             }
         });
+        if let Some(index) = clicked_part {
+            self.select_part(index);
+        }
         if add_part {
             self.parts = (self.parts + 1).clamp(1, MAX_PARTS);
             self.sync_part_settings();
-            self.selected_part = self.parts - 1;
+            self.reset_slots();
+            self.select_part(self.parts - 1);
             self.zalipalka_built = None;
         }
         if self.parts > 1 {
@@ -2798,38 +2952,12 @@ impl App {
                 self.parts = self.parts.saturating_sub(1);
                 self.part_settings.truncate(self.parts);
                 self.sync_part_settings();
+                self.reset_slots();
                 self.selected_part = self.selected_part.min(self.parts.saturating_sub(1));
+                self.reload_selected_banner_preview();
                 self.zalipalka_built = None;
             }
         }
-    }
-
-    fn draw_subtitle_card(&mut self, ui: &mut egui::Ui) {
-        let color_picker_position = self.color_picker_position;
-        section_title(ui, "", "Субтитры", "Оформление субтитров");
-        if !self.current_part().use_subtitles {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "Включите «Добавить субтитры» в карточке «Обработка». Источник субтитров выбирается в карточке «Медиафайлы».",
-                )
-                .size(10.0)
-                .color(MUTED),
-            );
-            return;
-        }
-        ui.add_space(8.0);
-        let part = self.current_part_mut();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Цвет субтитров").size(11.0).color(MUTED));
-            color_field(ui, &mut part.subtitle_color, color_picker_position);
-            ui.checkbox(
-                &mut part.subtitle_outline,
-                RichText::new("Обводка").color(TEXT),
-            );
-            ui.label(RichText::new("Цвет обводки").size(11.0).color(MUTED));
-            color_field(ui, &mut part.subtitle_outline_color, color_picker_position);
-        });
     }
 
     fn draw_preview_card(&mut self, ui: &mut egui::Ui) {
@@ -2986,6 +3114,21 @@ impl App {
                     preview.center().x,
                     screen.top() + 6.0 * preview_scale + (index as f32 + 0.5) * line_height,
                 ),
+                line,
+                egui::FontId::proportional(font_size),
+                part.text_color,
+                part.text_outline.then_some(part.text_outline_color),
+                preview_scale,
+            );
+        }
+        // Надпись по центру: ровно по центру экрана, строки выровнены по нему.
+        let center_lines =
+            wrap_preview_text(&part.center, PREVIEW_TEXT_LINE_LIMIT, CENTER_TEXT_LIMIT);
+        for (index, line) in center_lines.iter().enumerate() {
+            let offset = index as f32 - (center_lines.len() as f32 - 1.0) * 0.5;
+            paint_preview_text(
+                ui.painter(),
+                egui::pos2(screen.center().x, screen.center().y + offset * line_height),
                 line,
                 egui::FontId::proportional(font_size),
                 part.text_color,
@@ -3210,6 +3353,71 @@ impl App {
     }
 }
 
+/// Что убрано из очереди после успешной обработки.
+#[derive(Debug, PartialEq)]
+enum ProcessedRemoval {
+    /// Убрана одна нарезка; у ролика осталось `remaining` нарезок. Выбрана
+    /// та, что идёт следующей (или предыдущая, если убрана последняя).
+    Part { item_index: usize, remaining: usize },
+    /// Нарезок не было (или это была последняя): убран весь ролик. Если
+    /// очередь опустела, в ней появляется один пустой ролик.
+    Item { item_index: usize, removed_id: u64 },
+}
+
+/// Убирает из очереди обработанную нарезку `slot` ролика `item_id`. Остальные
+/// нарезки сохраняют свои настройки и отрезки исходного видео.
+fn remove_processed(
+    queue: &mut Vec<QueueItem>,
+    item_id: u64,
+    slot: usize,
+) -> Option<ProcessedRemoval> {
+    let item_index = queue.iter().position(|item| item.id == item_id)?;
+    let parts = queue[item_index].settings.parts.clamp(1, MAX_PARTS);
+    if parts > 1 {
+        let item = &mut queue[item_index];
+        let settings = &mut item.settings;
+        let position = settings
+            .part_settings
+            .iter()
+            .position(|part| part.slot == slot)
+            .unwrap_or(settings.selected_part.min(parts - 1));
+        if position < settings.part_settings.len() {
+            settings.part_settings.remove(position);
+        }
+        settings.part_settings.truncate(parts - 1);
+        settings.parts = parts - 1;
+        settings.selected_part = position.min(settings.parts - 1);
+        item.status = QueueStatus::Idle;
+        Some(ProcessedRemoval::Part {
+            item_index,
+            remaining: parts - 1,
+        })
+    } else {
+        let removed = queue.remove(item_index);
+        if queue.is_empty() {
+            queue.push(QueueItem::default());
+        }
+        Some(ProcessedRemoval::Item {
+            item_index,
+            removed_id: removed.id,
+        })
+    }
+}
+
+/// Начало и длительность отрезка `slot` из `total_slots` равных отрезков
+/// видео длиной `total` секунд. Последний отрезок забирает остаток.
+fn segment_range(total: f64, slot: usize, total_slots: usize) -> (f64, f64) {
+    let count = total_slots.max(1);
+    let slot = slot.min(count - 1);
+    let segment = total / count as f64;
+    let start = slot as f64 * segment;
+    if slot + 1 >= count {
+        (start, (total - start).max(0.0))
+    } else {
+        (start, segment)
+    }
+}
+
 fn plan_zalipalka_runs(duration: f64, runs: &[ZalipalkaRun]) -> Vec<(f64, f64)> {
     let duration = duration.max(0.01);
     let mut plan = Vec::new();
@@ -3286,6 +3494,7 @@ fn queue_job(item: &QueueItem, subtitle_cues: &[SubtitleCue]) -> JobConfig {
         .map(|settings| PartSettings {
             header: settings.header.trim().to_owned(),
             footer: settings.footer.trim().to_owned(),
+            center: settings.center.trim().to_owned(),
             ..settings
         })
         .collect();
@@ -3299,8 +3508,16 @@ fn queue_job(item: &QueueItem, subtitle_cues: &[SubtitleCue]) -> JobConfig {
         .get(selected_part)
         .map(|plan| !plan.targets.is_empty())
         .unwrap_or(false);
-    let banner = item.settings.banner_path.trim();
-    let folder = item.settings.output_folder.trim();
+    // Баннер и папка экспорта у каждой нарезки свои.
+    let selected = &part_settings[selected_part];
+    let banner = selected.banner_path.trim();
+    let folder = selected.output_folder.trim();
+    let max_slot = part_settings
+        .iter()
+        .map(|part| part.slot)
+        .max()
+        .unwrap_or(0);
+    let segments_total = item.settings.segments_total.max(parts).max(max_slot + 1);
     let temp_output = folder.is_empty() && has_publish;
     let output = if temp_output {
         // У каждого задания своя временная папка, чтобы ролики с одинаковым
@@ -3316,6 +3533,7 @@ fn queue_job(item: &QueueItem, subtitle_cues: &[SubtitleCue]) -> JobConfig {
         output,
         parts,
         selected_part,
+        segments_total,
         part_settings,
         subtitle_cues: subtitle_cues.to_vec(),
         publish,
@@ -3692,18 +3910,30 @@ fn button_text_width(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 {
     (text_width + ui.spacing().button_padding.x * 2.0).max(ui.spacing().interact_size.x)
 }
 
-fn color_field(ui: &mut egui::Ui, color: &mut Color32, popup_position: Option<egui::Pos2>) {
+/// Выбор цвета; пока `enabled == false`, цвет менять нельзя, а открытая
+/// палитра закрывается.
+fn color_field_enabled(
+    ui: &mut egui::Ui,
+    color: &mut Color32,
+    popup_position: Option<egui::Pos2>,
+    enabled: bool,
+) {
     let [red, green, blue, _] = color.to_srgba_unmultiplied();
     *color = Color32::from_rgb(red, green, blue);
 
     let popup_id = ui.auto_id_with("opaque-color-picker");
-    let response = ui.add_sized(
-        Vec2::new(24.0, 20.0),
-        egui::Button::new("")
-            .fill(*color)
-            .stroke(Stroke::NONE)
-            .rounding(4.0),
-    );
+    let swatch = egui::Button::new("")
+        .fill(*color)
+        .stroke(Stroke::NONE)
+        .rounding(4.0);
+    let response = ui.add_enabled_ui(enabled, |ui| ui.add_sized(Vec2::new(24.0, 20.0), swatch));
+    let response = response.inner;
+    if !enabled {
+        if ui.memory(|memory| memory.is_popup_open(popup_id)) {
+            ui.memory_mut(|memory| memory.close_popup());
+        }
+        return;
+    }
     if response.clicked() {
         ui.memory_mut(|memory| memory.toggle_popup(popup_id));
     }
@@ -4463,11 +4693,9 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
         .map_err(|e| format!("Не удалось создать папку экспорта: {e}"))?;
 
     let duration = probe_duration(&config.input)?;
-    let count = config.parts.clamp(1, MAX_PARTS);
-    let selected_part = config.selected_part.min(count - 1);
-    let split = count > 1;
-    let segment_duration = duration / count as f64;
-    let part_settings: Vec<PartSettings> = (0..count)
+    let available_parts = config.parts.clamp(1, MAX_PARTS);
+    let selected_part = config.selected_part.min(available_parts - 1);
+    let part_settings: Vec<PartSettings> = (0..available_parts)
         .map(|index| {
             config
                 .part_settings
@@ -4478,6 +4706,11 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
         })
         .collect();
     let settings = &part_settings[selected_part];
+    // Отрезок исходного видео закреплён за нарезкой: он не сдвигается, когда
+    // соседние нарезки уже обработаны и убраны из списка.
+    let slot = settings.slot;
+    let count = config.segments_total.max(slot + 1).max(1);
+    let split = count > 1;
     let part_plans: Vec<PartPublishPlan> = vec![config
         .publish
         .get(selected_part)
@@ -4524,7 +4757,7 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
     log(
         tx,
         if split {
-            format!("Запуск нарезки {} из {}", selected_part + 1, count)
+            format!("Запуск нарезки {} из {}", slot + 1, count)
         } else {
             "Запуск обработки видео".to_owned()
         },
@@ -4547,22 +4780,14 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
         let part_span = 1.0;
         let mut rendered_paths: Vec<PathBuf> = Vec::new();
         {
-            let index = selected_part;
+            let index = slot;
             let part_number = index + 1;
             let part_base = 0.0;
-            let start = if split {
-                index as f64 * segment_duration
-            } else {
-                0.0
-            };
-            let part_duration = if index + 1 == count {
-                duration - start
-            } else {
-                segment_duration
-            };
+            let (start, part_duration) = segment_range(duration, slot, count);
             let has_speed = (settings.speed - 1.0).abs() > 0.01;
             let has_header = !settings.header.is_empty();
             let has_footer = !settings.footer.is_empty();
+            let has_center = !settings.center.is_empty();
             // Whisper пишет SRT уже по словам с реальными метками времени.
             // На видео показывается ровно одно слово, а те же пословные
             // интервалы управляют цензурой звука.
@@ -4602,21 +4827,26 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                     background_label(settings.background)
                 ),
             );
-            if has_header || has_footer {
+            let text_parts: Vec<&str> = [
+                (has_header, "заголовок"),
+                (has_footer, "подвал"),
+                (has_center, "надпись по центру"),
+            ]
+            .into_iter()
+            .filter(|(present, _)| *present)
+            .map(|(_, name)| name)
+            .collect();
+            if !text_parts.is_empty() {
                 log(
                     tx,
-                    match (has_header, has_footer) {
-                        (true, true) => format!(
-                            "Фрагмент {part_number}/{count}: накладываю заголовок и подвал…"
-                        ),
-                        (true, false) => {
-                            format!("Фрагмент {part_number}/{count}: накладываю заголовок…")
+                    format!(
+                        "Фрагмент {part_number}/{count}: накладываю {}…",
+                        match text_parts.as_slice() {
+                            [] => String::new(),
+                            [only] => (*only).to_owned(),
+                            [head @ .., last] => format!("{} и {last}", head.join(", ")),
                         }
-                        (false, true) => {
-                            format!("Фрагмент {part_number}/{count}: накладываю подвал…")
-                        }
-                        (false, false) => String::new(),
-                    },
+                    ),
                 );
             }
             if settings.use_subtitles {
@@ -4716,7 +4946,7 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                             .or_else(|| settings.zalipalki.runs.last())
                             .cloned()
                             .unwrap_or_default();
-                        run.seed = zalipalki::run_seed(run.kind, index, run_index);
+                        run.seed = zalipalki::run_seed(run.kind, selected_part, run_index);
                         zalipalki::export::RunSpec {
                             kind: run.kind,
                             params: run.params,
@@ -5023,6 +5253,17 @@ fn render_part(job: &PartRenderJob<'_>, on_progress: &mut dyn FnMut(f32)) -> Res
             job.workspace,
         )?;
     }
+    if !settings.center.is_empty() {
+        push_center_filters(
+            &mut text_filters,
+            &settings.center,
+            &font_path,
+            &color,
+            &border_color,
+            border_width,
+            job.workspace,
+        )?;
+    }
     if !job.cues.is_empty() {
         push_subtitle_filters(
             &mut text_filters,
@@ -5187,6 +5428,31 @@ fn push_header_filters(
             .map_err(|error| format!("Не удалось подготовить текст заголовка: {error}"))?;
         filters.push(format!(
             "drawtext=fontfile='{font_path}':textfile='{}':expansion=none:fontcolor={color}:fontsize=72:x=(w-text_w)/2:y=h*0.06+{line_index}*86.4:borderw={border_width}:bordercolor={border_color}",
+            escape_filter_path(&text_path)
+        ));
+    }
+    Ok(())
+}
+
+/// Надпись по центру кадра: блок строк центрируется и по горизонтали,
+/// и по вертикали.
+fn push_center_filters(
+    filters: &mut Vec<String>,
+    center: &str,
+    font_path: &str,
+    color: &str,
+    border_color: &str,
+    border_width: &str,
+    workspace: &Path,
+) -> Result<(), String> {
+    let lines = wrap_preview_text(center, PREVIEW_TEXT_LINE_LIMIT, CENTER_TEXT_LIMIT);
+    let half = (lines.len() as f64 - 1.0) * 0.5;
+    for (line_index, line) in lines.iter().enumerate() {
+        let text_path = workspace.join(format!("center_{line_index}.txt"));
+        fs::write(&text_path, line)
+            .map_err(|error| format!("Не удалось подготовить надпись по центру: {error}"))?;
+        filters.push(format!(
+            "drawtext=fontfile='{font_path}':textfile='{}':expansion=none:fontcolor={color}:fontsize=72:x=(w-text_w)/2:y=(h-text_h)/2+({line_index}-{half:.1})*86.4:borderw={border_width}:bordercolor={border_color}",
             escape_filter_path(&text_path)
         ));
     }
@@ -6222,17 +6488,169 @@ mod tests {
         centered_banner_preview_rect, clip_cues, color_to_ffmpeg, compact_log_message,
         extracted_subtitle_path, fitted_banner_output_size, fitted_banner_preview_rect,
         footer_bottom_y, is_still_image, lowercase_first_character, parse_ass_cues, parse_srt_cues,
-        plan_zalipalka_runs, queue_job, queue_progress, read_subtitle_file_state,
-        remove_extracted_subtitles, retain_recent_log_lines, subtitle_file_stamp,
-        subtitle_line_baseline, wrap_preview_text, wrap_subtitle_text, zalipalka_preview_rect,
-        BackgroundMode, JobConfig, PartSettings, PublishVisibility, QueueItem, SubtitleCue,
-        SubtitleRequest, SubtitleSourceMode, SubtitleSourceSettings, SubtitleState, UploadPlatform,
-        VideoSettings, WorkerMessage, ZalipalkaRun, ZalipalkiSettings, MAX_PARTS, MAX_QUEUE_ITEMS,
+        plan_zalipalka_runs, push_center_filters, queue_job, queue_progress,
+        read_subtitle_file_state, remove_extracted_subtitles, remove_processed,
+        retain_recent_log_lines, segment_range, subtitle_file_stamp, subtitle_line_baseline,
+        wrap_preview_text, wrap_subtitle_text, zalipalka_preview_rect, BackgroundMode, JobConfig,
+        PartSettings, ProcessedRemoval, PublishVisibility, QueueItem, SubtitleCue, SubtitleRequest,
+        SubtitleSourceMode, SubtitleSourceSettings, SubtitleState, UploadPlatform, VideoSettings,
+        WorkerMessage, ZalipalkaRun, ZalipalkiSettings, MAX_PARTS, MAX_QUEUE_ITEMS,
         MAX_ZALIPALKA_RUNS, QUEUE_TAB_HEIGHT, QUEUE_TAB_WIDTH, RECOMMENDED_GIGAAM_MODEL,
         RECOMMENDED_WHISPER_MODEL, SUBTITLE_BASELINE_OFFSET, SUBTITLE_LINE_HEIGHT, SUBTITLE_TOP_Y,
         ZALIPALKA_BOTTOM_MARGIN_SHARE,
     };
     use eframe::egui::{pos2, Color32, Rect, Vec2};
+
+    fn item_with_parts(slots: &[usize], total: usize) -> QueueItem {
+        let mut item = QueueItem::default();
+        item.path = "video.mp4".to_owned();
+        item.settings.parts = slots.len();
+        item.settings.segments_total = total;
+        item.settings.part_settings = slots
+            .iter()
+            .map(|slot| PartSettings {
+                slot: *slot,
+                header: format!("часть {}", slot + 1),
+                ..PartSettings::default()
+            })
+            .collect();
+        item
+    }
+
+    #[test]
+    fn segment_ranges_stay_fixed_when_neighbours_are_removed() {
+        assert_eq!(segment_range(90.0, 0, 3), (0.0, 30.0));
+        assert_eq!(segment_range(90.0, 1, 3), (30.0, 30.0));
+        assert_eq!(segment_range(90.0, 2, 3), (60.0, 30.0));
+        // Без нарезки берётся всё видео, а последний отрезок забирает остаток.
+        assert_eq!(segment_range(50.0, 0, 1), (0.0, 50.0));
+        let (start, length) = segment_range(100.0, 2, 3);
+        assert!((start - 200.0 / 3.0).abs() < 1e-9);
+        assert!((start + length - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn job_keeps_the_original_segment_after_earlier_parts_were_processed() {
+        // Из трёх нарезок первая обработана и убрана: оставшиеся — 2 и 3.
+        let mut item = item_with_parts(&[1, 2], 3);
+        item.settings.selected_part = 1;
+        item.settings.part_settings[1].banner_path = "banner-three.mp4".to_owned();
+        item.settings.part_settings[1].output_folder = "C:/three".to_owned();
+        item.settings.part_settings[0].output_folder = "C:/two".to_owned();
+
+        let job = queue_job(&item, &[]);
+        assert_eq!(job.parts, 2);
+        assert_eq!(job.segments_total, 3);
+        assert_eq!(job.part_settings[job.selected_part].slot, 2);
+        assert_eq!(job.output, std::path::PathBuf::from("C:/three"));
+        assert_eq!(
+            job.banner,
+            Some(std::path::PathBuf::from("banner-three.mp4"))
+        );
+
+        item.settings.selected_part = 0;
+        let job = queue_job(&item, &[]);
+        assert_eq!(job.part_settings[job.selected_part].slot, 1);
+        assert_eq!(job.output, std::path::PathBuf::from("C:/two"));
+        assert!(job.banner.is_none());
+    }
+
+    #[test]
+    fn removes_processed_part_and_selects_the_next_one() {
+        let mut queue = vec![item_with_parts(&[0, 1, 2], 3)];
+        let id = queue[0].id;
+        queue[0].settings.part_settings[1].footer = "второй".to_owned();
+
+        // Обработана первая нарезка: вперёд встаёт вторая, со своими настройками.
+        let removal = remove_processed(&mut queue, id, 0);
+        assert_eq!(
+            removal,
+            Some(ProcessedRemoval::Part {
+                item_index: 0,
+                remaining: 2
+            })
+        );
+        let settings = &queue[0].settings;
+        assert_eq!(settings.parts, 2);
+        assert_eq!(settings.segments_total, 3);
+        assert_eq!(settings.selected_part, 0);
+        assert_eq!(settings.part_settings[0].slot, 1);
+        assert_eq!(settings.part_settings[0].footer, "второй");
+
+        // Обработана последняя из оставшихся в списке: выбирается предыдущая.
+        remove_processed(&mut queue, id, 2);
+        let settings = &queue[0].settings;
+        assert_eq!(settings.parts, 1);
+        assert_eq!(settings.selected_part, 0);
+        assert_eq!(settings.part_settings[0].slot, 1);
+    }
+
+    #[test]
+    fn removes_whole_video_when_it_has_no_more_parts() {
+        let mut queue = vec![
+            item_with_parts(&[0], 1),
+            item_with_parts(&[0], 1),
+            item_with_parts(&[0], 1),
+        ];
+        let ids: Vec<u64> = queue.iter().map(|item| item.id).collect();
+        let removal = remove_processed(&mut queue, ids[1], 0);
+        assert_eq!(
+            removal,
+            Some(ProcessedRemoval::Item {
+                item_index: 1,
+                removed_id: ids[1]
+            })
+        );
+        // На месте убранного ролика теперь следующий.
+        assert_eq!(
+            queue.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [ids[0], ids[2]]
+        );
+
+        remove_processed(&mut queue, ids[0], 0);
+        remove_processed(&mut queue, ids[2], 0);
+        // Очередь не остаётся пустой: появляется чистый ролик.
+        assert_eq!(queue.len(), 1);
+        assert!(queue[0].path.is_empty());
+        assert!(queue[0].settings == VideoSettings::default());
+        assert_eq!(remove_processed(&mut queue, ids[0], 0), None);
+    }
+
+    #[test]
+    fn centre_text_is_centred_on_both_axes() {
+        let dir = std::env::temp_dir().join(format!("video-studio-center-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut filters = Vec::new();
+        push_center_filters(
+            &mut filters,
+            "Привет",
+            "font.ttf",
+            "white",
+            "black",
+            "3",
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(filters.len(), 1);
+        assert!(filters[0].contains("x=(w-text_w)/2"));
+        assert!(filters[0].contains("y=(h-text_h)/2+(0-0.0)*86.4"));
+
+        let mut filters = Vec::new();
+        push_center_filters(
+            &mut filters,
+            "первая строка вторая строка",
+            "font.ttf",
+            "white",
+            "black",
+            "3",
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(filters.len(), 2);
+        assert!(filters[0].contains("(0-0.5)*86.4"));
+        assert!(filters[1].contains("(1-0.5)*86.4"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn limits_parts_and_queue_sizes_to_the_requested_values() {
@@ -6269,19 +6687,26 @@ mod tests {
     fn builds_individual_jobs_from_each_queue_item_settings() {
         let mut first = QueueItem::default();
         first.path = "first.mp4".to_owned();
-        first.settings.output_folder = "C:/export-one".to_owned();
         first.settings.parts = 2;
+        first.settings.segments_total = 2;
         first.settings.part_settings = vec![
             PartSettings {
                 header: "  Заголовок  ".to_owned(),
+                output_folder: "C:/export-one".to_owned(),
                 ..PartSettings::default()
             },
-            PartSettings::default(),
+            PartSettings {
+                slot: 1,
+                ..PartSettings::default()
+            },
         ];
         let mut second = QueueItem::default();
         second.path = "second.mp4".to_owned();
-        second.settings.banner_path = "banner.mp4".to_owned();
-        second.settings.output_folder = "C:/export-two".to_owned();
+        second.settings.part_settings = vec![PartSettings {
+            banner_path: "banner.mp4".to_owned(),
+            output_folder: "C:/export-two".to_owned(),
+            ..PartSettings::default()
+        }];
 
         let cues = vec![SubtitleCue {
             start: 0.1,
@@ -6568,12 +6993,12 @@ mod tests {
         assert_eq!(targets[1].description, "Описание YouTube");
         assert_eq!(targets[1].visibility, PublishVisibility::Public);
 
-        item.settings.output_folder = "C:/export".to_owned();
+        item.settings.part_settings[0].output_folder = "C:/export".to_owned();
         let saved_job = queue_job(&item, &[]);
         assert!(!saved_job.temp_output);
         assert_eq!(saved_job.output, std::path::PathBuf::from("C:/export"));
 
-        item.settings.output_folder.clear();
+        item.settings.part_settings[0].output_folder.clear();
         item.settings.part_settings[0].publication.enabled = false;
         let idle_job = queue_job(&item, &[]);
         assert!(!idle_job.temp_output);
@@ -6801,6 +7226,7 @@ mod tests {
             output: dir.clone(),
             parts: 2,
             selected_part: 0,
+            segments_total: 2,
             part_settings: vec![settings.clone(), settings],
             subtitle_cues: Vec::new(),
             publish: Vec::new(),
@@ -6842,6 +7268,68 @@ mod tests {
                 "нет записи «{expected}» в логах: {logs:?}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "требует установленный FFmpeg"]
+    fn renders_centre_text_only_for_the_slot_of_the_selected_part() {
+        use std::process::Command as Cmd;
+
+        let dir = std::env::temp_dir().join(format!("vs-centre-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("centre.mp4");
+        let status = Cmd::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=c=black:size=320x240:rate=30:duration=6")
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // Из трёх нарезок осталась только третья: она должна дать файл
+        // `_part_3` и взять последнюю треть исходного видео.
+        let settings = PartSettings {
+            slot: 2,
+            center: "ЦЕНТР".into(),
+            ..PartSettings::default()
+        };
+        let config = JobConfig {
+            input: source,
+            banner: None,
+            output: dir.clone(),
+            parts: 1,
+            selected_part: 0,
+            segments_total: 3,
+            part_settings: vec![settings],
+            subtitle_cues: Vec::new(),
+            publish: Vec::new(),
+            temp_output: false,
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let export = super::process_video(config, &tx).unwrap();
+        let output = export.join("centre_part_3.mp4");
+        assert!(output.is_file());
+        assert!(!export.join("centre_part_1.mp4").exists());
+
+        let duration = super::probe_duration(&output).unwrap();
+        assert!((duration - 2.0).abs() < 0.2, "длительность {duration}");
+
+        // Кадр из середины: в центре экрана есть белые пиксели надписи.
+        let frame = dir.join("frame.png");
+        let status = Cmd::new("ffmpeg")
+            .args(["-v", "error", "-y", "-ss", "1", "-i"])
+            .arg(&output)
+            .args(["-frames:v", "1", "-vf", "crop=1080:300:0:810,format=gray"])
+            .arg(&frame)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let decoded = image::open(&frame).unwrap().to_luma8();
+        let bright = decoded.pixels().filter(|pixel| pixel.0[0] > 200).count();
+        assert!(bright > 200, "надпись по центру не найдена: {bright}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7137,6 +7625,7 @@ mod tests {
             output: dir.clone(),
             parts: 1,
             selected_part: 0,
+            segments_total: 1,
             part_settings: vec![settings],
             subtitle_cues: Vec::new(),
             publish: Vec::new(),
@@ -7257,6 +7746,7 @@ mod tests {
             output: dir.clone(),
             parts: 1,
             selected_part: 0,
+            segments_total: 1,
             part_settings: vec![settings],
             subtitle_cues: Vec::new(),
             publish: Vec::new(),
@@ -7396,6 +7886,7 @@ mod tests {
             output: dir.clone(),
             parts: 1,
             selected_part: 0,
+            segments_total: 1,
             part_settings: vec![settings],
             subtitle_cues: Vec::new(),
             publish: Vec::new(),
@@ -7520,6 +8011,7 @@ mod tests {
             output: dir.clone(),
             parts: 1,
             selected_part: 0,
+            segments_total: 1,
             part_settings: vec![settings],
             subtitle_cues: Vec::new(),
             publish: Vec::new(),
@@ -7632,6 +8124,7 @@ mod tests {
             output: dir.clone(),
             parts: 1,
             selected_part: 0,
+            segments_total: 1,
             part_settings: vec![settings],
             subtitle_cues: Vec::new(),
             publish: Vec::new(),
