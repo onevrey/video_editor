@@ -6,7 +6,7 @@ from pathlib import Path
 
 MODEL_NAME = os.environ.get("WHISPER_MODEL", "large-v3")
 LANGUAGE = os.environ.get("WHISPER_LANGUAGE", "ru")
-DEFAULT_DOWNLOAD_ROOT = Path(__file__).resolve().parent / "models"
+DEFAULT_DOWNLOAD_ROOT = Path(__file__).resolve().parent.parent / "models"
 
 
 def format_timestamp(seconds: float) -> str:
@@ -64,16 +64,38 @@ def main() -> int:
         beam_size=5,
         best_of=5,
         condition_on_previous_text=True,
+        word_timestamps=True,
     )
 
     entries = []
     for segment in result["segments"]:
+        # Пишем в SRT каждое слово с его реальным временем: по этим меткам
+        # строятся и субтитры (одно слово за раз), и цензура звука.
+        words = segment.get("words") or []
+        if words:
+            for word in words:
+                text = str(word.get("word", "")).strip()
+                if not text or not any(character.isalnum() for character in text):
+                    continue
+                start = float(word["start"])
+                end = max(float(word["end"]), start + 0.001)
+                entries.append(
+                    f"{len(entries) + 1}\n"
+                    f"{format_timestamp(start)} --> {format_timestamp(end)}\n"
+                    f"{text}"
+                )
+            continue
+        # Запасной путь, если у сегмента нет пословных меток.
         text = segment["text"].strip()
         if not text:
             continue
-        start = format_timestamp(float(segment["start"]))
-        end = format_timestamp(float(segment["end"]))
-        entries.append(f"{len(entries) + 1}\n{start} --> {end}\n{text}")
+        start = float(segment["start"])
+        end = float(segment["end"])
+        entries.append(
+            f"{len(entries) + 1}\n"
+            f"{format_timestamp(start)} --> {format_timestamp(end)}\n"
+            f"{text}"
+        )
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text("\n\n".join(entries) + ("\n" if entries else ""), encoding="utf-8")

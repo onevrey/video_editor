@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Публикация видео и Shorts на YouTube через YouTube Studio (Playwright).
+"""Внутренний модуль публикации YouTube Shorts для Video Studio.
 
-Приложение использует установленный Chrome/Edge. Вход выполняется один раз
-в отдельном профиле браузера, который хранится вне OneDrive.
+Запускается только из приложения Video Studio через внутренний протокол
+(переменная окружения VIDEO_STUDIO_INTERNAL=1 и JSON-задача в stdin).
 """
 
 from __future__ import annotations
@@ -11,17 +11,32 @@ import json
 import os
 import re
 import shutil
-import subprocess
+import sys
 import time
 from pathlib import Path
 
-APP_DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "YouTubeShortsUploader"
-PROFILE_DIR = APP_DATA / "chrome-profile"
-LOG_DIR = APP_DATA / "logs"
-COOKIES_JSON = APP_DATA / "cookies.json"
-
 STUDIO_URL = "https://studio.youtube.com/?hl=en"
 UPLOAD_URL = "https://www.youtube.com/upload?hl=en"
+
+SUPPORTED_EXTENSIONS = frozenset(
+    {
+        "mp4",
+        "mov",
+        "m4v",
+        "avi",
+        "wmv",
+        "flv",
+        "webm",
+        "mkv",
+        "mpg",
+        "mpeg",
+        "3gp",
+        "3g2",
+        "ts",
+        "mts",
+        "m2ts",
+    }
+)
 
 VISIBILITY_NAMES = {
     "public": "PUBLIC",
@@ -55,13 +70,40 @@ VISIBILITY_TEXTS = {
     ),
 }
 
+COOKIE_DOMAIN_HINTS = (
+    "youtube.com",
+    "google.com",
+    "googleusercontent.com",
+    "gstatic.com",
+)
 
-class UploadError(Exception):
-    """Ошибка публикации; текст можно показать пользователю."""
+COOKIE_SESSION_NAMES = (
+    "SID",
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+)
 
 
-class AuthError(UploadError):
-    """Не выполнен вход в Google/YouTube."""
+class PublishError(Exception):
+    """Ошибка публикации для отображения в журнале Video Studio."""
+
+
+class AuthError(PublishError):
+    """Требуется вход в аккаунт Google/YouTube."""
+
+
+def _log(message: str) -> None:
+    print(message, flush=True)
+
+
+def default_data_dir() -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "VideoStudio"
+    return base / "data" / "youtube"
+
+
+def default_logs_dir() -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "VideoStudio"
+    return base / "logs"
 
 
 def find_browser_exe(browser: str = "chrome") -> str | None:
@@ -103,26 +145,8 @@ def detect_browser() -> str:
     return "chrome"
 
 
-COOKIE_DOMAIN_HINTS = (
-    "youtube.com",
-    "google.com",
-    "googleusercontent.com",
-    "gstatic.com",
-)
-
-COOKIE_SESSION_NAMES = (
-    "SID",
-    "__Secure-1PSID",
-    "__Secure-3PSID",
-)
-
-
 def load_cookies_txt(path: Path | str) -> list[dict]:
-    """Читает cookies.txt в формате Netscape и возвращает cookies Playwright.
-
-    Поддерживает префикс #HttpOnly_, сессионные cookies (expiration=0),
-    файлы с BOM и строки, разделённые табами или пробелами.
-    """
+    """Читает cookies.txt в формате Netscape и возвращает cookies Playwright."""
     source = Path(path)
     try:
         text = source.read_text(encoding="utf-8-sig", errors="replace")
@@ -164,7 +188,7 @@ def load_cookies_txt(path: Path | str) -> list[dict]:
         except ValueError:
             expires_at = -1
         if expires_at <= 0:
-            expires_at = -1  # сессионная cookie
+            expires_at = -1
         elif expires_at < now:
             continue
 
@@ -184,7 +208,6 @@ def load_cookies_txt(path: Path | str) -> list[dict]:
 
 
 def cookies_have_session(cookies: list[dict]) -> bool:
-    """Проверяет, что среди cookies есть ключевые cookies входа Google."""
     names = {cookie.get("name") for cookie in cookies}
     return any(name in names for name in COOKIE_SESSION_NAMES)
 
@@ -202,21 +225,19 @@ def _session_signature(cookies: list[dict] | None) -> tuple[tuple[str, str], ...
     return tuple(sorted(items))
 
 
-def save_cookies(cookies: list[dict]) -> None:
-    """Сохраняет импортированные cookies вне OneDrive."""
-    APP_DATA.mkdir(parents=True, exist_ok=True)
-    tmp = COOKIES_JSON.with_suffix(".json.tmp")
+def save_cookies(cookies_file: Path, cookies: list[dict]) -> None:
+    cookies_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cookies_file.with_suffix(".json.tmp")
     tmp.write_text(
         json.dumps(cookies, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    os.replace(tmp, COOKIES_JSON)
+    os.replace(tmp, cookies_file)
 
 
-def load_saved_cookies() -> list[dict] | None:
-    """Читает сохранённые cookies.json. Возвращает None, если их нет."""
+def load_saved_cookies(cookies_file: Path) -> list[dict] | None:
     try:
-        data = json.loads(COOKIES_JSON.read_text(encoding="utf-8-sig"))
+        data = json.loads(cookies_file.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, list) or not data:
@@ -230,33 +251,28 @@ def load_saved_cookies() -> list[dict] | None:
     return cookies or None
 
 
-def remove_saved_cookies() -> None:
-    try:
-        COOKIES_JSON.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
-class YouTubeUploader:
+class YouTubePublisher:
     """Загружает одно видео в YouTube Studio."""
 
     def __init__(
         self,
+        data_dir: Path,
+        logs_dir: Path,
         browser: str = "chrome",
         headless: bool = False,
         cookies: list[dict] | None = None,
     ):
+        self.data_dir = data_dir
+        self.profile_dir = data_dir / "chrome-profile"
+        self.cookies_file = data_dir / "cookies.json"
+        self.logs_dir = logs_dir
         self.browser = browser
         self.headless = headless
-        self.cookies = cookies if cookies is not None else load_saved_cookies()
+        self.cookies = cookies if cookies is not None else load_saved_cookies(self.cookies_file)
         self.last_debug: str | None = None
         self._pw = None
         self._context = None
         self._page = None
-
-    # ------------------------------------------------------------------
-    # Браузер и вход
-    # ------------------------------------------------------------------
 
     def _start(self) -> None:
         from playwright.sync_api import sync_playwright
@@ -264,12 +280,12 @@ class YouTubeUploader:
         if self._context is not None:
             return
 
-        APP_DATA.mkdir(parents=True, exist_ok=True)
-        PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
         self._pw = sync_playwright().start()
 
         options = {
-            "user_data_dir": str(PROFILE_DIR),
+            "user_data_dir": str(self.profile_dir),
             "headless": self.headless,
             "args": [
                 "--disable-blink-features=AutomationControlled",
@@ -289,7 +305,7 @@ class YouTubeUploader:
         except Exception as error:
             self._pw.stop()
             self._pw = None
-            raise UploadError(
+            raise PublishError(
                 "Не удалось запустить браузер. Закройте все окна Chrome, "
                 "которые открывало приложение, и попробуйте снова."
             ) from error
@@ -302,7 +318,6 @@ class YouTubeUploader:
         self._page.set_default_timeout(30_000)
 
     def _apply_cookies(self) -> None:
-        """Добавляет импортированные cookies в профиль браузера."""
         if not self.cookies or self._context is None:
             return
         try:
@@ -317,7 +332,6 @@ class YouTubeUploader:
                 pass
 
     def _current_youtube_session(self) -> tuple[tuple[str, str], ...]:
-        """Читает текущие сессионные cookies YouTube из профиля браузера."""
         if self._context is None:
             return ()
         try:
@@ -329,9 +343,7 @@ class YouTubeUploader:
         return _session_signature(current)
 
     def _sync_cookies_if_needed(self, page, ready: bool) -> bool:
-        """Применяет импортированные cookies только если профиль не авторизован
-        или в файле указан другой аккаунт, чтобы не сбрасывать PREF/тему профиля.
-        """
+        """Применяет cookies только при смене аккаунта или отсутствии входа."""
         if not self.cookies or self._context is None:
             return ready
 
@@ -367,12 +379,6 @@ class YouTubeUploader:
         self._context = None
         self._page = None
         self._pw = None
-
-    def __enter__(self) -> "YouTubeUploader":
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
 
     @staticmethod
     def _logged_in(page) -> bool:
@@ -467,60 +473,31 @@ class YouTubeUploader:
 
         return cls._logged_in(page)
 
-    def check_login(self) -> bool:
-        """Открывает Studio и проверяет, приняты ли текущие cookies."""
-        if self._context is None:
-            self._start()
-        page = self._page
-        if page is None:
-            return False
-        try:
-            page.goto(STUDIO_URL, wait_until="domcontentloaded", timeout=90_000)
-        except Exception:
-            return False
-        ready = self._wait_studio_ready(page)
-        return self._sync_cookies_if_needed(page, ready)
-
-    def ensure_login(self, force: bool = False) -> None:
-        """Проверяет вход и при необходимости ждёт авторизации в браузере."""
-        if force:
-            self.close()
-            self.cookies = None
-            remove_saved_cookies()
+    def ensure_login(self) -> None:
         if self._context is None:
             self._start()
         page = self._page
         if page is None:
             raise AuthError("Не удалось открыть страницу браузера.")
 
-        if force:
-            try:
-                self._context.clear_cookies()
-            except Exception:
-                pass
-
-        if force or not self._wait_studio_ready(page, timeout=5):
+        if not self._wait_studio_ready(page, timeout=5):
             try:
                 page.goto(STUDIO_URL, wait_until="domcontentloaded", timeout=90_000)
             except Exception as error:
                 self.close()
-                raise UploadError(
+                raise PublishError(
                     f"Не удалось открыть YouTube Studio: {error}"
                 ) from error
             ready = self._wait_studio_ready(page)
-            if not force:
-                ready = self._sync_cookies_if_needed(page, ready)
+            ready = self._sync_cookies_if_needed(page, ready)
         else:
             ready = True
 
-        if not force and ready:
+        if ready:
             return
 
-        print()
-        print("[i] Войдите в Google/YouTube в открывшемся окне браузера.")
-        print("    Видео загрузится автоматически после входа.")
-        print("    Окно браузера закрывать не нужно.")
-        print()
+        _log("[i] Войдите в Google/YouTube в открывшемся окне браузера.")
+        _log("    Видео загрузится автоматически после входа.")
 
         deadline = time.time() + 600
         while time.time() < deadline:
@@ -528,7 +505,7 @@ class YouTubeUploader:
                 if page.is_closed():
                     raise AuthError("Окно браузера было закрыто до завершения входа.")
                 if self._logged_in(page):
-                    print("[OK] Вход в YouTube выполнен.")
+                    _log("[OK] Вход в YouTube выполнен.")
                     return
                 page.wait_for_timeout(1000)
             except AuthError:
@@ -536,83 +513,15 @@ class YouTubeUploader:
             except Exception:
                 break
 
-        raise AuthError(
-            "Вход в YouTube не был завершён за 10 минут."
-        )
+        raise AuthError("Вход в YouTube не был завершён за 10 минут.")
 
-    def _login_in_real_browser(self) -> None:
-        exe = find_browser_exe(self.browser)
-        if not exe:
-            raise AuthError(
-                "Не найден Google Chrome или Microsoft Edge. "
-                "Установите Chrome и запустите приложение снова."
-            )
-
-        cmd = [
-            exe,
-            f"--user-data-dir={PROFILE_DIR}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-background-mode",
-            STUDIO_URL,
-        ]
-        try:
-            subprocess.Popen(cmd)
-        except Exception as error:
-            raise AuthError(f"Не удалось открыть браузер для входа: {error}") from error
-
-        print()
-        print("[i] Открылся Chrome с отдельным профилем приложения.")
-        print("    Войдите в свой Google-аккаунт и дождитесь YouTube Studio.")
-        print("    Затем закройте ВСЕ окна этого Chrome и нажмите Enter здесь.")
-        print()
-
-        for attempt in range(1, 6):
-            try:
-                input("Enter после входа и закрытия браузера: ")
-            except (EOFError, KeyboardInterrupt):
-                raise AuthError("Вход отменён.") from None
-
-            try:
-                self._start()
-                page = self._page
-                page.goto(STUDIO_URL, wait_until="domcontentloaded", timeout=90_000)
-                page.wait_for_timeout(3500)
-                if self._logged_in(page):
-                    print("[OK] Вход в YouTube выполнен.")
-                    remove_saved_cookies()
-                    self.cookies = None
-                    return
-                print("[!] Вход пока не виден. Проверьте аккаунт и попробуйте снова.")
-                self.close()
-            except Exception as error:
-                self.close()
-                print("[!] Профиль занят: закройте все окна Chrome приложения.")
-                if attempt == 5:
-                    raise AuthError(
-                        "Не удалось открыть профиль. Закройте все окна Chrome "
-                        "и запустите приложение снова."
-                    ) from error
-
-            if attempt < 5:
-                print("[i] Снова открываю Chrome для входа...")
-                try:
-                    subprocess.Popen(cmd)
-                except Exception:
-                    pass
-
-    # ------------------------------------------------------------------
-    # Публикация
-    # ------------------------------------------------------------------
-
-    def upload(
+    def publish(
         self,
-        video_path: Path | str,
+        video_path: Path,
         title: str,
         description: str = "",
         visibility: str = "private",
     ) -> str:
-        """Загружает видео. Возвращает ссылку на ролик (может быть пустой)."""
         if self._context is None:
             self.ensure_login()
         page = self._page
@@ -631,7 +540,7 @@ class YouTubeUploader:
                 page.goto(STUDIO_URL, wait_until="domcontentloaded", timeout=90_000)
                 if not self._wait_studio_ready(page):
                     raise AuthError(
-                        "YouTube просит войти. Запустите приложение с ключом --login."
+                        "YouTube требует войти в аккаунт. Проверьте cookies или войдите в браузере."
                     )
 
             file_input = self._wait_file_input(page)
@@ -644,17 +553,17 @@ class YouTubeUploader:
             self._answer_questions(page)
             self._set_visibility(page, visibility)
             self._answer_questions(page)
-            return self._publish(page)
-        except UploadError:
+            return self._finish_publish(page)
+        except PublishError:
             self._save_debug(page, "error")
             raise
         except Exception as error:
             self._save_debug(page, "error")
             if "has been closed" in str(error).lower():
-                raise UploadError(
+                raise PublishError(
                     "Окно браузера было закрыто до завершения публикации."
                 ) from error
-            raise UploadError(f"Ошибка при работе с YouTube Studio: {error}") from error
+            raise PublishError(f"Ошибка при работе с YouTube Studio: {error}") from error
 
     @staticmethod
     def _find_file_input(page):
@@ -676,7 +585,7 @@ class YouTubeUploader:
         deadline = time.time() + timeout
         while time.time() < deadline:
             if page.is_closed():
-                raise UploadError(
+                raise PublishError(
                     "Окно браузера было закрыто до завершения загрузки."
                 )
             file_input = self._find_file_input(page)
@@ -764,7 +673,7 @@ class YouTubeUploader:
                 else:
                     page.keyboard.press("Escape")
                     page.wait_for_timeout(300)
-            except UploadError:
+            except PublishError:
                 raise
             except Exception:
                 pass
@@ -783,7 +692,7 @@ class YouTubeUploader:
                 self._safe_click(direct)
                 if self._wait_for_file_input(page, timeout=6.0) is not None:
                     return True
-            except UploadError:
+            except PublishError:
                 raise
             except Exception:
                 pass
@@ -798,7 +707,7 @@ class YouTubeUploader:
 
         while time.time() < deadline:
             if page.is_closed():
-                raise UploadError(
+                raise PublishError(
                     "Окно браузера было закрыто до завершения загрузки."
                 )
 
@@ -825,14 +734,14 @@ class YouTubeUploader:
                     self._wait_studio_ready(page, timeout=20)
                     next_ui_attempt = 0.0
                     continue
-                except UploadError:
+                except PublishError:
                     raise
                 except Exception:
                     pass
 
             page.wait_for_timeout(800)
 
-        raise UploadError(
+        raise PublishError(
             "Не нашёл кнопку выбора файла. Возможно, YouTube изменил интерфейс."
         )
 
@@ -840,7 +749,7 @@ class YouTubeUploader:
         deadline = time.time() + timeout
         while time.time() < deadline:
             if page.is_closed():
-                raise UploadError(
+                raise PublishError(
                     "Окно браузера было закрыто во время загрузки видео."
                 )
             if self._first_visible(
@@ -849,7 +758,7 @@ class YouTubeUploader:
                 return
             self._raise_upload_error(page)
             page.wait_for_timeout(1000)
-        raise UploadError(
+        raise PublishError(
             "Видео не появилось в окне загрузки YouTube. "
             "Проверьте формат файла и интернет."
         )
@@ -870,7 +779,7 @@ class YouTubeUploader:
             if candidate.count():
                 title_box = candidate.first
         if title_box is None:
-            raise UploadError("Не нашёл поле названия видео.")
+            raise PublishError("Не нашёл поле названия видео.")
 
         self._fill_editable(page, title_box, title)
 
@@ -928,7 +837,7 @@ class YouTubeUploader:
 
             remaining = max(10, int(deadline - time.time()))
             if not self._wait_enabled(next_button, remaining):
-                raise UploadError(
+                raise PublishError(
                     "Кнопка «Далее» не стала доступной. "
                     "Проверьте, все ли обязательные поля заполнены."
                 )
@@ -937,7 +846,7 @@ class YouTubeUploader:
 
         if self._visibility_visible(page):
             return
-        raise UploadError(
+        raise PublishError(
             "Не удалось дойти до шага «Видимость». "
             "Возможно, YouTube показывает дополнительный вопрос."
         )
@@ -1024,7 +933,11 @@ class YouTubeUploader:
                     for radio_index in range(min(radios.count(), 4)):
                         radio = radios.nth(radio_index)
                         try:
-                            text = radio.inner_text() or radio.get_attribute("aria-label") or ""
+                            text = (
+                                radio.inner_text()
+                                or radio.get_attribute("aria-label")
+                                or ""
+                            )
                         except Exception:
                             text = ""
                         if re.match(r"\s*(No|Нет)\b", text, re.I):
@@ -1052,7 +965,7 @@ class YouTubeUploader:
     def _set_visibility(self, page, visibility: str) -> None:
         name = VISIBILITY_NAMES.get(visibility)
         if not name:
-            raise UploadError(f"Неизвестная видимость: {visibility}")
+            raise PublishError(f"Неизвестная видимость: {visibility}")
 
         radios = page.locator(
             f"tp-yt-paper-radio-button[name='{name}'], input[name='{name}']"
@@ -1089,10 +1002,10 @@ class YouTubeUploader:
                     break
 
         if not clicked:
-            raise UploadError("Не нашёл настройку видимости видео.")
+            raise PublishError("Не нашёл настройку видимости видео.")
         page.wait_for_timeout(800)
 
-    def _publish(self, page) -> str:
+    def _finish_publish(self, page) -> str:
         done = None
         locators = (
             page.locator("#done-button"),
@@ -1114,9 +1027,9 @@ class YouTubeUploader:
                 break
 
         if done is None:
-            raise UploadError("Не нашёл кнопку «Опубликовать».")
+            raise PublishError("Не нашёл кнопку «Опубликовать».")
         if not self._wait_enabled(done, 600):
-            raise UploadError(
+            raise PublishError(
                 "Кнопка публикации осталась недоступной. "
                 "Проверьте обязательные поля и проверки YouTube."
             )
@@ -1125,7 +1038,7 @@ class YouTubeUploader:
         deadline = time.time() + 600
         while time.time() < deadline:
             if page.is_closed():
-                raise UploadError(
+                raise PublishError(
                     "Окно браузера было закрыто до подтверждения публикации."
                 )
             self._raise_upload_error(page)
@@ -1151,11 +1064,7 @@ class YouTubeUploader:
 
             page.wait_for_timeout(1000)
 
-        raise UploadError("Не дождался подтверждения публикации от YouTube.")
-
-    # ------------------------------------------------------------------
-    # Вспомогательные методы
-    # ------------------------------------------------------------------
+        raise PublishError("Не дождался подтверждения публикации от YouTube.")
 
     def _visibility_visible(self, page) -> bool:
         for name in ("PUBLIC", "UNLISTED", "PRIVATE"):
@@ -1288,7 +1197,7 @@ class YouTubeUploader:
         )
         for pattern, message in checks:
             if re.search(pattern, text, re.I):
-                raise UploadError(message)
+                raise PublishError(message)
 
     @staticmethod
     def _extract_link(page) -> str:
@@ -1344,9 +1253,9 @@ class YouTubeUploader:
         except Exception:
             return
         try:
-            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            self.logs_dir.mkdir(parents=True, exist_ok=True)
             stamp = time.strftime("%Y%m%d-%H%M%S")
-            base = LOG_DIR / f"{stamp}-{reason}"
+            base = self.logs_dir / f"youtube-{stamp}-{reason}"
             try:
                 page.screenshot(path=str(base.with_suffix(".png")), full_page=True)
             except Exception:
@@ -1363,3 +1272,138 @@ class YouTubeUploader:
             self.last_debug = str(base.with_suffix(".png"))
         except Exception:
             pass
+
+
+def run_request(payload: dict) -> int:
+    raw_video = str(payload.get("video") or "").strip()
+    if not raw_video:
+        print("Не указан путь к видео.", file=sys.stderr, flush=True)
+        return 1
+
+    video_path = Path(raw_video)
+    if not video_path.is_file() or video_path.stat().st_size == 0:
+        print(f"Видео не найдено или пустое: {video_path}", file=sys.stderr, flush=True)
+        return 1
+
+    extension = video_path.suffix.lower().lstrip(".")
+    if extension not in SUPPORTED_EXTENSIONS:
+        print(
+            f"Формат «.{extension}» не поддерживается YouTube.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+
+    data_dir = Path(payload.get("data_dir") or default_data_dir())
+    logs_dir = Path(payload.get("logs_dir") or default_logs_dir())
+    cookies_file = data_dir / "cookies.json"
+
+    cookies: list[dict] | None = None
+    raw_cookies_path = str(payload.get("cookies_path") or "").strip()
+    if raw_cookies_path:
+        source = Path(raw_cookies_path)
+        loaded = load_cookies_txt(source)
+        if not loaded:
+            print(
+                f"Не удалось прочитать YouTube cookies из файла: {source}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+        if not cookies_have_session(loaded):
+            print(
+                "В файле YouTube cookies нет сессионных cookies входа (SID / __Secure-1PSID).",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+        save_cookies(cookies_file, loaded)
+        cookies = loaded
+        _log(f"[i] Импортировано cookies YouTube: {len(loaded)}")
+
+    title = " ".join(str(payload.get("title") or "").split())[:100]
+    if not title:
+        title = video_path.stem.replace("_", " ").strip()[:100] or "Видео"
+    description = str(payload.get("description") or "").strip()[:5000]
+    visibility = str(payload.get("visibility") or "private").strip().lower()
+    if visibility not in VISIBILITY_NAMES:
+        visibility = "private"
+
+    publisher = YouTubePublisher(
+        data_dir=data_dir,
+        logs_dir=logs_dir,
+        browser=detect_browser(),
+        headless=False,
+        cookies=cookies,
+    )
+    try:
+        link = publisher.publish(
+            video_path=video_path.resolve(),
+            title=title,
+            description=description,
+            visibility=visibility,
+        )
+    except AuthError as error:
+        print(str(error), file=sys.stderr, flush=True)
+        return 2
+    except PublishError as error:
+        print(str(error), file=sys.stderr, flush=True)
+        if publisher.last_debug:
+            print(
+                f"Скриншот диагностики: {publisher.last_debug}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return 1
+    except Exception as error:  # noqa: BLE001
+        print(f"Ошибка публикации YouTube: {error}", file=sys.stderr, flush=True)
+        if publisher.last_debug:
+            print(
+                f"Скриншот диагностики: {publisher.last_debug}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return 1
+    finally:
+        publisher.close()
+
+    if link:
+        _log(f"[OK] Видео опубликовано: {link}")
+    else:
+        _log("[OK] Видео опубликовано.")
+    return 0
+
+
+def _entrypoint() -> int:
+    if os.environ.get("VIDEO_STUDIO_INTERNAL") != "1":
+        print(
+            "Внутренний модуль Video Studio. Запускайте публикацию из приложения.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+
+    raw = sys.stdin.read()
+    if not raw.strip():
+        print(
+            "Не переданы параметры публикации от Video Studio.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+
+    try:
+        payload = json.loads(raw)
+    except ValueError as error:
+        print(f"Некорректный JSON задачи публикации: {error}", file=sys.stderr, flush=True)
+        return 1
+
+    if not isinstance(payload, dict):
+        print("Некорректный формат задачи публикации.", file=sys.stderr, flush=True)
+        return 1
+
+    return run_request(payload)
+
+
+if __name__ == "__main__":
+    raise SystemExit(_entrypoint())

@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod censor;
 mod process;
 mod uploaders;
 mod zalipalki;
@@ -30,6 +31,7 @@ const BG: Color32 = Color32::from_rgb(15, 18, 24);
 const PANEL: Color32 = Color32::from_rgb(23, 27, 35);
 const PANEL_LIGHT: Color32 = Color32::from_rgb(31, 37, 47);
 const ACCENT: Color32 = Color32::from_rgb(116, 92, 255);
+const ERROR: Color32 = Color32::from_rgb(255, 145, 135);
 const TEXT: Color32 = Color32::from_rgb(235, 239, 247);
 const MUTED: Color32 = Color32::from_rgb(145, 155, 173);
 const INPUT_TEXT: Color32 = Color32::from_rgb(24, 27, 33);
@@ -51,7 +53,6 @@ const MAX_PARTS: usize = 10;
 const MAX_QUEUE_ITEMS: usize = 100;
 const QUEUE_TAB_WIDTH: f32 = 36.0;
 const QUEUE_TAB_HEIGHT: f32 = 28.0;
-const TRANSCRIBE_PROGRESS_SHARE: f32 = 0.10;
 const PREVIEW_TIMEOUT_SECS: u64 = 20;
 const ZALIPALKA_SIM_SIZE: usize = 337;
 const ZALIPALKA_GIF_SIZE: u32 = 96;
@@ -71,11 +72,23 @@ const PUBLICATION_DESCRIPTION_LIMIT: usize = 300;
 const BANNER_IMAGE_DISPLAY_SECS: f64 = 3.0;
 const BANNER_PAUSE_MAX_SECS: f64 = 30.0;
 const WHISPER_MODELS: [&str; 8] = [
-    "tiny", "base", "small", "medium", "large", "large-v2", "large-v3", "turbo",
+    "tiny",
+    "base",
+    "small",
+    "medium",
+    "large",
+    "large-v2",
+    "large-v3",
+    "large-v3-turbo",
 ];
 const RECOMMENDED_WHISPER_MODEL: &str = "large-v3";
+const FAST_WHISPER_MODEL: &str = "large-v3-turbo";
+const GIGAAM_MODELS: [&str; 2] = ["v2_rnnt", "v2_ctc"];
+const RECOMMENDED_GIGAAM_MODEL: &str = "v2_rnnt";
+const FAST_GIGAAM_MODEL: &str = "v2_ctc";
 static PUBLISH_JOB_SEQ: AtomicU64 = AtomicU64::new(0);
 static WORKSPACE_JOB_SEQ: AtomicU64 = AtomicU64::new(0);
+static QUEUE_ITEM_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct AppLogger {
     path: PathBuf,
@@ -196,10 +209,10 @@ impl UploadPlatform {
         }
     }
 
-    fn folder(self) -> &'static str {
+    fn key(self) -> &'static str {
         match self {
-            Self::TikTok => "TikTok Uploader",
-            Self::YouTube => "YouTube Shorts Uploader",
+            Self::TikTok => "tiktok",
+            Self::YouTube => "youtube",
         }
     }
 }
@@ -226,6 +239,8 @@ struct JobConfig {
     /// Индекс нарезки, которую нужно обработать (с нуля).
     selected_part: usize,
     part_settings: Vec<PartSettings>,
+    /// Субтитры ролика, заранее загруженные или извлечённые один раз.
+    subtitle_cues: Vec<SubtitleCue>,
     /// План публикации для каждой нарезки (индекс совпадает с номером части).
     publish: Vec<PartPublishPlan>,
     /// Результат собран во временной папке проекта и удаляется после публикации.
@@ -288,10 +303,10 @@ struct PartSettings {
     text_outline_color: Color32,
     text_outline: bool,
     use_subtitles: bool,
+    censor: bool,
     subtitle_color: Color32,
     subtitle_outline_color: Color32,
     subtitle_outline: bool,
-    whisper_model: String,
     zalipalki: ZalipalkiSettings,
     publication: PublicationSettings,
 }
@@ -309,13 +324,192 @@ impl Default for PartSettings {
             text_outline_color: Color32::BLACK,
             text_outline: true,
             use_subtitles: false,
+            censor: false,
             subtitle_color: Color32::WHITE,
             subtitle_outline_color: Color32::BLACK,
             subtitle_outline: true,
-            whisper_model: RECOMMENDED_WHISPER_MODEL.to_owned(),
             zalipalki: ZalipalkiSettings::default(),
             publication: PublicationSettings::default(),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SubtitleSourceMode {
+    Whisper,
+    GigaAm,
+    File,
+}
+
+/// Источник субтитров ролика: извлечение моделью Whisper, GigaAM v2 или свой файл.
+#[derive(Clone, Debug, PartialEq)]
+struct SubtitleSourceSettings {
+    mode: SubtitleSourceMode,
+    /// Пустая строка — модель Whisper ещё не выбрана.
+    model: String,
+    /// Пустая строка — модель GigaAM v2 ещё не выбрана.
+    gigaam_model: String,
+    file: String,
+}
+
+impl Default for SubtitleSourceSettings {
+    fn default() -> Self {
+        Self {
+            mode: SubtitleSourceMode::Whisper,
+            model: String::new(),
+            gigaam_model: String::new(),
+            file: String::new(),
+        }
+    }
+}
+
+impl SubtitleSourceSettings {
+    /// Запрос на загрузку субтитров. `None`, пока источник не выбран.
+    fn request(&self, video_path: &str) -> Option<SubtitleRequest> {
+        let input = PathBuf::from(video_path.trim());
+        match self.mode {
+            SubtitleSourceMode::Whisper => {
+                let model = self.model.trim();
+                if model.is_empty() || !WHISPER_MODELS.contains(&model) || !input.is_file() {
+                    return None;
+                }
+                Some(SubtitleRequest::Whisper {
+                    input,
+                    model: model.to_owned(),
+                })
+            }
+            SubtitleSourceMode::GigaAm => {
+                let model = self.gigaam_model.trim();
+                if model.is_empty() || !GIGAAM_MODELS.contains(&model) || !input.is_file() {
+                    return None;
+                }
+                Some(SubtitleRequest::GigaAm {
+                    input,
+                    model: model.to_owned(),
+                })
+            }
+            SubtitleSourceMode::File => {
+                let file = self.file.trim();
+                if file.is_empty() || !Path::new(file).is_file() || !input.is_file() {
+                    return None;
+                }
+                Some(SubtitleRequest::File {
+                    input,
+                    file: PathBuf::from(file),
+                })
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SubtitleRequest {
+    Whisper { input: PathBuf, model: String },
+    GigaAm { input: PathBuf, model: String },
+    File { input: PathBuf, file: PathBuf },
+}
+
+impl SubtitleRequest {
+    fn input(&self) -> &Path {
+        match self {
+            Self::Whisper { input, .. } | Self::GigaAm { input, .. } | Self::File { input, .. } => {
+                input
+            }
+        }
+    }
+
+    /// Файл с субтитрами этого источника: извлечённый SRT для модели или
+    /// выбранный пользователем файл.
+    fn output_path(&self) -> PathBuf {
+        match self {
+            Self::Whisper { input, model } => extracted_subtitle_path(input, model),
+            Self::GigaAm { input, model } => {
+                extracted_subtitle_path(input, &format!("gigaam-{model}"))
+            }
+            Self::File { file, .. } => file.clone(),
+        }
+    }
+}
+
+/// Удаляет извлечённые моделью SRT-файлы и очищает кэш субтитров сессии.
+/// Пользовательские файлы субтитров, выбранные вручную, не трогаем.
+fn remove_extracted_subtitles(states: &mut HashMap<u64, HashMap<SubtitleRequest, SubtitleState>>) {
+    for item_states in states.values() {
+        for request in item_states.keys() {
+            if matches!(
+                request,
+                SubtitleRequest::Whisper { .. } | SubtitleRequest::GigaAm { .. }
+            ) {
+                let _ = fs::remove_file(request.output_path());
+            }
+        }
+    }
+    states.clear();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct SubtitleFileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+fn subtitle_file_stamp(path: &Path) -> Option<SubtitleFileStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    Some(SubtitleFileStamp {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+    })
+}
+
+/// Постоянный файл субтитров, извлечённых моделью: лежит рядом с видео под
+/// именем `<видео>.<модель>.srt`. Его можно отредактировать вручную —
+/// приложение подхватит изменения.
+fn extracted_subtitle_path(input: &Path, model: &str) -> PathBuf {
+    let stem = input
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("video");
+    let safe_model = model
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    input.with_file_name(format!("{stem}.{safe_model}.srt"))
+}
+
+fn read_subtitle_file_state(path: &Path, file_stamp: Option<SubtitleFileStamp>) -> SubtitleState {
+    match read_subtitle_cues(path) {
+        Ok(cues) if cues.is_empty() => SubtitleState::Failed {
+            error: format!("Файл субтитров не содержит реплик: {}", path.display()),
+            file_stamp,
+        },
+        Ok(cues) => SubtitleState::Ready { cues, file_stamp },
+        Err(error) => SubtitleState::Failed { error, file_stamp },
+    }
+}
+
+#[derive(Clone)]
+enum SubtitleState {
+    Loading,
+    Ready {
+        cues: Vec<SubtitleCue>,
+        file_stamp: Option<SubtitleFileStamp>,
+    },
+    Failed {
+        error: String,
+        file_stamp: Option<SubtitleFileStamp>,
+    },
+}
+
+impl SubtitleState {
+    fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading)
     }
 }
 
@@ -338,6 +532,8 @@ struct VideoSettings {
     processing_expanded: bool,
     part_settings: Vec<PartSettings>,
     selected_part: usize,
+    /// Источник субтитров один на ролик: извлекается или загружается один раз.
+    subtitle_source: SubtitleSourceSettings,
 }
 
 impl Default for VideoSettings {
@@ -349,12 +545,15 @@ impl Default for VideoSettings {
             processing_expanded: false,
             part_settings: vec![PartSettings::default()],
             selected_part: 0,
+            subtitle_source: SubtitleSourceSettings::default(),
         }
     }
 }
 
 #[derive(Clone)]
 struct QueueItem {
+    /// Уникальный номер ролика в сессии — по нему хранятся его субтитры.
+    id: u64,
     path: String,
     status: QueueStatus,
     settings: VideoSettings,
@@ -363,6 +562,7 @@ struct QueueItem {
 impl Default for QueueItem {
     fn default() -> Self {
         Self {
+            id: QUEUE_ITEM_SEQ.fetch_add(1, Ordering::Relaxed),
             path: String::new(),
             status: QueueStatus::Idle,
             settings: VideoSettings::default(),
@@ -394,6 +594,10 @@ struct App {
     parts: usize,
     part_settings: Vec<PartSettings>,
     selected_part: usize,
+    subtitle_source: SubtitleSourceSettings,
+    /// Загруженные/извлечённые субтитры: для каждого ролика хранятся все
+    /// выбранные источники (модель/файл), чтобы повторно их не загружать.
+    subtitle_states: HashMap<u64, HashMap<SubtitleRequest, SubtitleState>>,
     running: bool,
     /// Индекс ролика очереди, который обрабатывается прямо сейчас.
     running_item: Option<usize>,
@@ -438,6 +642,12 @@ enum WorkerMessage {
     /// Началась обработка ролика с указанным индексом в очереди.
     ItemStarted(usize),
     ItemFinished(usize, Result<PathBuf, String>),
+    /// Фоновая загрузка/извлечение субтитров ролика завершилась.
+    SubtitlesReady {
+        item_id: u64,
+        request: SubtitleRequest,
+        result: Result<Vec<SubtitleCue>, String>,
+    },
     /// Очередь обработана полностью.
     QueueFinished {
         total: usize,
@@ -552,6 +762,8 @@ impl App {
             parts: 1,
             part_settings: vec![PartSettings::default()],
             selected_part: 0,
+            subtitle_source: SubtitleSourceSettings::default(),
+            subtitle_states: HashMap::new(),
             running: false,
             running_item: None,
             progress: 0.0,
@@ -626,18 +838,191 @@ impl App {
         !path.is_empty() && Path::new(path).is_file()
     }
 
-    fn normalize_source_dependent_settings(&mut self) {
-        if self.selected_source_file_exists() {
+    /// Если готовый файл субтитров отредактировали, перечитывает его. Возвращает
+    /// `Some(новое состояние)`, если файл изменился с прошлой загрузки.
+    fn reload_edited_subtitles(
+        &mut self,
+        item_id: u64,
+        request: &SubtitleRequest,
+    ) -> Option<SubtitleState> {
+        let states = self.subtitle_states.get_mut(&item_id)?;
+        let output_path = request.output_path();
+        let current_stamp = subtitle_file_stamp(&output_path);
+        match states.get(request)? {
+            SubtitleState::Loading => None,
+            SubtitleState::Ready { file_stamp, .. } | SubtitleState::Failed { file_stamp, .. } => {
+                if *file_stamp == current_stamp {
+                    return None;
+                }
+                let state = read_subtitle_file_state(&output_path, current_stamp);
+                states.insert(request.clone(), state.clone());
+                Some(state)
+            }
+        }
+    }
+
+    /// Запускает загрузку/извлечение субтитров выбранного ролика, как только
+    /// выбран источник (модель или файл). Каждый источник ролика грузится один
+    /// раз и кэшируется до конца сессии; при смене видео старый кэш ролика
+    /// очищается. Изменения файла субтитров подхватываются автоматически.
+    fn ensure_selected_subtitles(&mut self) {
+        let index = self.selected_video_index();
+        let Some(item) = self.queue.get(index) else {
+            return;
+        };
+        let item_id = item.id;
+        let video_path = item.path.trim().to_owned();
+        let Some(request) = self.subtitle_source.request(&video_path) else {
+            return;
+        };
+        if let Some(states) = self.subtitle_states.get_mut(&item_id) {
+            states.retain(|key, _| key.input() == request.input());
+        } else {
+            self.subtitle_states.insert(item_id, HashMap::new());
+        }
+
+        if let Some(state) = self.reload_edited_subtitles(item_id, &request) {
+            match state {
+                SubtitleState::Ready { cues, .. } => {
+                    self.set_log_message(format!(
+                        "Субтитры перечитаны из отредактированного файла: {} реплик.",
+                        cues.len()
+                    ));
+                }
+                SubtitleState::Failed { error, .. } => {
+                    self.set_log_message(format!("Не удалось перечитать субтитры: {error}"));
+                }
+                SubtitleState::Loading => {}
+            }
             return;
         }
-        self.processing_expanded = false;
-        for settings in &mut self.part_settings {
-            settings.use_subtitles = false;
-            settings.publication.enabled = false;
-            settings.zalipalki.enabled = false;
+
+        let states = self.subtitle_states.entry(item_id).or_default();
+        if states.contains_key(&request) {
+            return;
         }
-        self.zalipalka_paused = true;
-        self.zalipalka_built = None;
+        states.insert(request.clone(), SubtitleState::Loading);
+        let tx = self.sender.clone();
+        thread::spawn(move || {
+            let result = load_subtitles(&request, &tx);
+            let _ = tx.send(WorkerMessage::SubtitlesReady {
+                item_id,
+                request,
+                result,
+            });
+        });
+    }
+
+    /// Текущий запрос на загрузку субтитров, если источник выбран и видео есть.
+    fn current_subtitle_request(&self) -> Option<SubtitleRequest> {
+        let item = self.queue.get(self.selected_video_index())?;
+        self.subtitle_source.request(item.path.trim())
+    }
+
+    /// Состояние субтитров, соответствующее текущему источнику и видео.
+    fn current_subtitle_state(&self) -> Option<&SubtitleState> {
+        let item = self.queue.get(self.selected_video_index())?;
+        let request = self.current_subtitle_request()?;
+        self.subtitle_states.get(&item.id)?.get(&request)
+    }
+
+    /// Готовы ли субтитры для включения показа и цензуры.
+    fn selected_subtitles_ready(&self) -> bool {
+        matches!(
+            self.current_subtitle_state(),
+            Some(SubtitleState::Ready { .. })
+        )
+    }
+
+    /// Подпись под выбором источника субтитров в карточке «Медиафайлы».
+    fn subtitle_source_status(&self, source_available: bool) -> (String, Color32) {
+        if let Some(state) = self.current_subtitle_state() {
+            return match state {
+                SubtitleState::Loading => ("Субтитры загружаются…".to_owned(), MUTED),
+                SubtitleState::Ready { cues, .. } => {
+                    let path = self
+                        .current_subtitle_request()
+                        .map(|request| request.output_path())
+                        .unwrap_or_default();
+                    (
+                        format!(
+                            "Субтитры готовы: {} реплик. Файл: {} (можно отредактировать).",
+                            cues.len(),
+                            path.display()
+                        ),
+                        MUTED,
+                    )
+                }
+                SubtitleState::Failed { error, .. } => {
+                    (format!("Ошибка загрузки субтитров: {error}"), ERROR)
+                }
+            };
+        }
+        let has_request = self
+            .queue
+            .get(self.selected_video_index())
+            .and_then(|item| self.subtitle_source.request(item.path.trim()))
+            .is_some();
+        if has_request {
+            return ("Субтитры загружаются…".to_owned(), MUTED);
+        }
+        if !self.selected_source_file_exists() {
+            return (
+                "Выберите видео, затем модель или файл субтитров.".to_owned(),
+                MUTED,
+            );
+        }
+        match self.subtitle_source.mode {
+            SubtitleSourceMode::Whisper if self.subtitle_source.model.trim().is_empty() => (
+                "Модель Whisper не выбрана — субтитры и цензура недоступны.".to_owned(),
+                MUTED,
+            ),
+            SubtitleSourceMode::Whisper if !source_available => {
+                ("Дождитесь загрузки превью видео.".to_owned(), MUTED)
+            }
+            SubtitleSourceMode::Whisper => ("Выберите модель Whisper из списка.".to_owned(), MUTED),
+            SubtitleSourceMode::GigaAm if self.subtitle_source.gigaam_model.trim().is_empty() => (
+                "Модель GigaAM не выбрана — субтитры и цензура недоступны.".to_owned(),
+                MUTED,
+            ),
+            SubtitleSourceMode::GigaAm if !source_available => {
+                ("Дождитесь загрузки превью видео.".to_owned(), MUTED)
+            }
+            SubtitleSourceMode::GigaAm => {
+                ("Выберите модель GigaAM v2 из списка.".to_owned(), MUTED)
+            }
+            SubtitleSourceMode::File if self.subtitle_source.file.trim().is_empty() => (
+                "Файл субтитров не выбран — субтитры и цензура недоступны.".to_owned(),
+                MUTED,
+            ),
+            SubtitleSourceMode::File if !source_available => {
+                ("Дождитесь загрузки превью видео.".to_owned(), MUTED)
+            }
+            SubtitleSourceMode::File => (
+                "Укажите существующий файл субтитров .srt, .ass или .ssa.".to_owned(),
+                MUTED,
+            ),
+        }
+    }
+
+    fn normalize_source_dependent_settings(&mut self) {
+        if !self.selected_source_file_exists() {
+            self.processing_expanded = false;
+            for settings in &mut self.part_settings {
+                settings.use_subtitles = false;
+                settings.censor = false;
+                settings.publication.enabled = false;
+                settings.zalipalki.enabled = false;
+            }
+            self.zalipalka_paused = true;
+            self.zalipalka_built = None;
+        }
+        if !self.selected_subtitles_ready() {
+            for settings in &mut self.part_settings {
+                settings.use_subtitles = false;
+                settings.censor = false;
+            }
+        }
     }
 
     fn selected_video_index(&self) -> usize {
@@ -659,6 +1044,7 @@ impl App {
         settings.processing_expanded = self.processing_expanded;
         settings.selected_part = self.selected_part;
         settings.part_settings = self.part_settings.clone();
+        settings.subtitle_source = self.subtitle_source.clone();
     }
 
     /// Загружает настройки ролика очереди в интерфейс.
@@ -669,6 +1055,7 @@ impl App {
         self.parts = settings.parts.clamp(1, MAX_PARTS);
         self.processing_expanded = settings.processing_expanded;
         self.part_settings = settings.part_settings;
+        self.subtitle_source = settings.subtitle_source;
         self.sync_part_settings();
         self.selected_part = settings
             .selected_part
@@ -890,6 +1277,9 @@ impl App {
             "banner" => dialog
                 .add_filter("Медиафайлы", &["mov", "mp4", "gif", "png", "jpg", "jpeg"])
                 .pick_file(),
+            "subtitles" => dialog
+                .add_filter("Субтитры", &["srt", "ass", "ssa"])
+                .pick_file(),
             "tiktok_cookies" => dialog.add_filter("Cookies TikTok", &["txt"]).pick_file(),
             "youtube_cookies" => dialog.add_filter("Cookies YouTube", &["txt"]).pick_file(),
             _ => None,
@@ -905,6 +1295,10 @@ impl App {
                 "banner" => {
                     self.banner_path = path.to_string_lossy().into_owned();
                     self.load_banner_preview(path);
+                }
+                "subtitles" => {
+                    self.subtitle_source.mode = SubtitleSourceMode::File;
+                    self.subtitle_source.file = path.to_string_lossy().into_owned();
                 }
                 "tiktok_cookies" => {
                     let index = self
@@ -1007,6 +1401,42 @@ impl App {
         self.banner_source_size = None;
     }
 
+    /// После успешной обработки возвращает приложение к состоянию запуска:
+    /// очищает настройки, субтитры, предпросмотры и шкалу прогресса.
+    fn reset_after_processing(&mut self) {
+        remove_extracted_subtitles(&mut self.subtitle_states);
+        let default_kind = ZalipalkaKind::Dome;
+        let default_params = ZalipalkaParams::defaults(default_kind);
+        let default_palette = zalipalki::preset(default_kind).palette;
+
+        self.queue = vec![QueueItem::default()];
+        self.selected_video = 0;
+        self.banner_path.clear();
+        self.output_folder.clear();
+        self.parts = 1;
+        self.part_settings = vec![PartSettings::default()];
+        self.selected_part = 0;
+        self.subtitle_source = SubtitleSourceSettings::default();
+        self.running_item = None;
+        self.progress = 0.0;
+        self.failed = false;
+        self.processing_expanded = false;
+        self.color_picker_position = None;
+        self.clear_video_preview();
+        self.clear_banner_preview();
+        self.zalipalka_sim = ZalipalkaSim::new(default_kind, default_params, default_palette, None);
+        self.zalipalka_renderer = ZalipalkaRenderer::new_cropped(
+            ZALIPALKA_SIM_SIZE,
+            ZALIPALKA_SIM_SIZE,
+            background_tint(default_kind, default_palette),
+            SQUARE_VIEW_TOP,
+        );
+        self.zalipalka_rgba.fill(0);
+        self.zalipalka_texture = None;
+        self.zalipalka_paused = true;
+        self.zalipalka_built = None;
+    }
+
     fn start(&mut self) {
         if self.running {
             return;
@@ -1014,6 +1444,10 @@ impl App {
         self.sync_current_video_settings();
         if !tool_exists("ffmpeg") || !tool_exists("ffprobe") {
             self.set_log_message("Не найдены FFmpeg/FFprobe в PATH");
+            return;
+        }
+        if matches!(self.current_subtitle_state(), Some(SubtitleState::Loading)) {
+            self.set_log_message("Субтитры ещё загружаются — дождитесь окончания");
             return;
         }
 
@@ -1044,8 +1478,28 @@ impl App {
             self.set_log_message("Выберите существующую папку сохранения");
             return;
         }
-
-        let config = queue_job(&self.queue[index]);
+        let ready_cues = match self.current_subtitle_state() {
+            Some(SubtitleState::Ready { cues, .. }) => Some(cues.clone()),
+            _ => None,
+        };
+        let needs_subtitle_data = active_part(&settings)
+            .map(|part| part.use_subtitles || part.censor)
+            .unwrap_or(false);
+        if needs_subtitle_data && ready_cues.is_none() {
+            self.queue[index].status = QueueStatus::Failed;
+            let message = match self.current_subtitle_state() {
+                Some(SubtitleState::Failed { error, .. }) => {
+                    format!("Субтитры не загружены: {error}")
+                }
+                Some(SubtitleState::Loading) => {
+                    "Субтитры ещё загружаются — попробуйте запустить чуть позже".to_owned()
+                }
+                _ => "Субтитры ещё не загружены".to_owned(),
+            };
+            self.set_log_message(message);
+            return;
+        }
+        let config = queue_job(&self.queue[index], ready_cues.as_deref().unwrap_or(&[]));
         self.queue[index].status = QueueStatus::Idle;
 
         self.running = true;
@@ -1109,7 +1563,7 @@ impl App {
                     self.running_item = None;
                     self.failed = failed > 0;
                     if failed == 0 {
-                        self.progress = 1.0;
+                        self.reset_after_processing();
                         if total > 1 {
                             self.set_log_message(format!(
                                 "Очередь завершена: обработано роликов — {total}."
@@ -1120,6 +1574,40 @@ impl App {
                             "Очередь завершена: успешно {} из {total}.",
                             total - failed
                         ));
+                    }
+                }
+                WorkerMessage::SubtitlesReady {
+                    item_id,
+                    request,
+                    result,
+                } => {
+                    let still_loading = matches!(
+                        self.subtitle_states
+                            .get(&item_id)
+                            .and_then(|states| states.get(&request)),
+                        Some(SubtitleState::Loading)
+                    );
+                    if !still_loading {
+                        continue;
+                    }
+                    match result {
+                        Ok(cues) => {
+                            let count = cues.len();
+                            let file_stamp = subtitle_file_stamp(&request.output_path());
+                            self.subtitle_states
+                                .entry(item_id)
+                                .or_default()
+                                .insert(request, SubtitleState::Ready { cues, file_stamp });
+                            self.set_log_message(format!("Субтитры загружены: {count} реплик."));
+                        }
+                        Err(error) => {
+                            let file_stamp = subtitle_file_stamp(&request.output_path());
+                            self.set_log_message(format!("Не удалось загрузить субтитры: {error}"));
+                            self.subtitle_states
+                                .entry(item_id)
+                                .or_default()
+                                .insert(request, SubtitleState::Failed { error, file_stamp });
+                        }
                     }
                 }
                 WorkerMessage::PreviewReady(generation, result)
@@ -1206,6 +1694,7 @@ impl App {
         viewport_offset: Vec2,
         viewport_origin: egui::Pos2,
     ) {
+        self.ensure_selected_subtitles();
         self.normalize_source_dependent_settings();
         let viewport_delta = viewport_origin
             - self.last_viewport_origin
@@ -1296,7 +1785,12 @@ impl App {
     }
 
     fn draw_media_card(&mut self, ui: &mut egui::Ui) {
-        section_title(ui, "", "Медиафайлы", "Исходник, баннер и папка экспорта");
+        section_title(
+            ui,
+            "",
+            "Медиафайлы",
+            "Исходник, баннер, субтитры и папка экспорта",
+        );
         ui.add_space(10.0);
         let (choose_video, video_path_changed) = path_input(
             ui,
@@ -1309,6 +1803,8 @@ impl App {
         if video_path_changed {
             let index = self.selected_video_index();
             self.queue[index].status = QueueStatus::Idle;
+            let item_id = self.queue[index].id;
+            self.subtitle_states.remove(&item_id);
             if self.queue[index].path.trim().is_empty() {
                 self.clear_video_preview();
             } else if Path::new(self.queue[index].path.trim()).is_file() {
@@ -1356,6 +1852,71 @@ impl App {
                 self.clear_banner_preview();
             }
         }
+        ui.add_space(12.0);
+        let mut choose_subtitles = false;
+        ui.add_enabled_ui(source_available, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Субтитры").size(11.0).color(MUTED));
+                selectable_chip(
+                    ui,
+                    &mut self.subtitle_source.mode,
+                    SubtitleSourceMode::Whisper,
+                    "Модель Whisper",
+                );
+                selectable_chip(
+                    ui,
+                    &mut self.subtitle_source.mode,
+                    SubtitleSourceMode::GigaAm,
+                    "GigaAM v2",
+                );
+                selectable_chip(
+                    ui,
+                    &mut self.subtitle_source.mode,
+                    SubtitleSourceMode::File,
+                    "Загрузить файл",
+                );
+            });
+            match self.subtitle_source.mode {
+                SubtitleSourceMode::Whisper => {
+                    if !self.subtitle_source.model.is_empty()
+                        && !WHISPER_MODELS.contains(&self.subtitle_source.model.as_str())
+                    {
+                        self.subtitle_source.model.clear();
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Модель").size(11.0).color(MUTED));
+                        whisper_model_combo(ui, &mut self.subtitle_source.model);
+                    });
+                }
+                SubtitleSourceMode::GigaAm => {
+                    if !self.subtitle_source.gigaam_model.is_empty()
+                        && !GIGAAM_MODELS.contains(&self.subtitle_source.gigaam_model.as_str())
+                    {
+                        self.subtitle_source.gigaam_model.clear();
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Модель").size(11.0).color(MUTED));
+                        gigaam_model_combo(ui, &mut self.subtitle_source.gigaam_model);
+                    });
+                }
+                SubtitleSourceMode::File => {
+                    let (choose, _) = path_input(
+                        ui,
+                        "Файл",
+                        &mut self.subtitle_source.file,
+                        "Путь к .srt, .ass или .ssa…",
+                        "Загрузить…",
+                        true,
+                    );
+                    choose_subtitles = choose;
+                }
+            }
+        });
+        if choose_subtitles {
+            self.choose_file("subtitles");
+        }
+        let (status_text, status_color) = self.subtitle_source_status(source_available);
+        ui.label(RichText::new(status_text).size(10.0).color(status_color));
     }
 
     fn draw_publication_card(&mut self, ui: &mut egui::Ui) {
@@ -1533,6 +2094,9 @@ impl App {
         self.draw_part_selector(ui);
 
         let has_banner = Path::new(self.banner_path.trim()).is_file();
+        let subtitles_ready = source_available && self.selected_subtitles_ready();
+        let subtitles_loading =
+            matches!(self.current_subtitle_state(), Some(SubtitleState::Loading));
         let color_picker_position = self.color_picker_position;
         let part = self.current_part_mut();
         if has_banner {
@@ -1602,6 +2166,27 @@ impl App {
                 );
             });
         });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            toggle_chip_enabled(
+                ui,
+                &mut part.use_subtitles,
+                subtitles_ready,
+                "Добавить субтитры",
+            );
+            toggle_chip_enabled(ui, &mut part.censor, subtitles_ready, "Добавить цензуру");
+        });
+        if !subtitles_ready {
+            ui.label(
+                RichText::new(if subtitles_loading {
+                    "Дождитесь загрузки субтитров."
+                } else {
+                    "Сначала выберите модель или загрузите субтитры в карточке «Медиафайлы»."
+                })
+                .size(10.0)
+                .color(MUTED),
+            );
+        }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Заголовок").size(11.0).color(MUTED));
@@ -2071,111 +2656,30 @@ impl App {
 
     fn draw_subtitle_card(&mut self, ui: &mut egui::Ui) {
         let color_picker_position = self.color_picker_position;
-        let selected_part = self.selected_part;
-        let source_available = self.source_video_selected();
-        let use_subtitles = self.current_part().use_subtitles;
-        ui.horizontal(|ui| {
-            section_title(
-                ui,
-                "",
-                "Субтитры",
-                "Автоматическое распознавание речи",
+        section_title(ui, "", "Субтитры", "Оформление субтитров");
+        if !self.current_part().use_subtitles {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Включите «Добавить субтитры» в карточке «Обработка». Источник субтитров выбирается в карточке «Медиафайлы».",
+                )
+                .size(10.0)
+                .color(MUTED),
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let mut enabled = use_subtitles;
-                if ui
-                    .add_enabled(
-                        source_available,
-                        egui::Checkbox::new(&mut enabled, RichText::new("Добавить").color(TEXT)),
-                    )
-                    .changed()
-                {
-                    if let Some(settings) = self.part_settings.get_mut(selected_part) {
-                        settings.use_subtitles = enabled;
-                    }
-                }
-            });
-        });
-        if self.current_part().use_subtitles {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Модель Whisper").size(11.0).color(MUTED));
-                let part_index = selected_part.min(self.part_settings.len().saturating_sub(1));
-                let model = &mut self.part_settings[part_index].whisper_model;
-                if !WHISPER_MODELS.contains(&model.as_str()) {
-                    *model = RECOMMENDED_WHISPER_MODEL.to_owned();
-                }
-                ui.scope(|combo_ui| {
-                    let style = combo_ui.style_mut();
-                    style.visuals.override_text_color = Some(Color32::BLACK);
-                    style.visuals.extreme_bg_color = Color32::WHITE;
-                    style.visuals.faint_bg_color = Color32::WHITE;
-                    style.visuals.window_fill = Color32::WHITE;
-                    style.visuals.panel_fill = Color32::WHITE;
-                    style.visuals.widgets.inactive.bg_fill = Color32::WHITE;
-                    style.visuals.widgets.inactive.weak_bg_fill = Color32::WHITE;
-                    style.visuals.widgets.inactive.bg_stroke = Stroke::NONE;
-                    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::BLACK);
-                    style.visuals.widgets.hovered.bg_fill = Color32::WHITE;
-                    style.visuals.widgets.hovered.weak_bg_fill = Color32::WHITE;
-                    style.visuals.widgets.hovered.bg_stroke = Stroke::NONE;
-                    style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::BLACK);
-                    style.visuals.widgets.active.bg_fill = Color32::WHITE;
-                    style.visuals.widgets.active.weak_bg_fill = Color32::WHITE;
-                    style.visuals.widgets.active.bg_stroke = Stroke::NONE;
-                    style.visuals.widgets.open.bg_fill = Color32::WHITE;
-                    style.visuals.widgets.open.weak_bg_fill = Color32::WHITE;
-                    style.visuals.widgets.open.bg_stroke = Stroke::NONE;
-                    style.visuals.selection.bg_fill = Color32::from_rgb(225, 221, 255);
-
-                    egui::ComboBox::from_id_salt("whisper-model")
-                        .width(170.0)
-                        .selected_text(if model.as_str() == RECOMMENDED_WHISPER_MODEL {
-                            RichText::new(format!("{model} (рекомендуемая)"))
-                                .size(11.0)
-                                .color(Color32::BLACK)
-                        } else {
-                            RichText::new(model.clone())
-                                .size(11.0)
-                                .color(Color32::BLACK)
-                        })
-                        .show_ui(combo_ui, |popup_ui| {
-                            popup_ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
-                            popup_ui.style_mut().visuals.window_fill = Color32::WHITE;
-                            popup_ui.style_mut().visuals.panel_fill = Color32::WHITE;
-                            popup_ui.style_mut().visuals.widgets.inactive.bg_fill = Color32::WHITE;
-                            popup_ui.style_mut().visuals.widgets.hovered.bg_fill =
-                                Color32::from_rgb(225, 221, 255);
-                            popup_ui.style_mut().visuals.widgets.hovered.weak_bg_fill =
-                                Color32::from_rgb(225, 221, 255);
-                            popup_ui.style_mut().visuals.selection.bg_fill =
-                                Color32::from_rgb(225, 221, 255);
-                            for available_model in WHISPER_MODELS {
-                                let label = if available_model == RECOMMENDED_WHISPER_MODEL {
-                                    format!("{available_model} (рекомендуемая)")
-                                } else {
-                                    available_model.to_owned()
-                                };
-                                popup_ui.selectable_value(
-                                    model,
-                                    available_model.to_owned(),
-                                    RichText::new(label).size(12.0).color(Color32::BLACK),
-                                );
-                            }
-                        });
-                });
-            });
-            let part = self.current_part_mut();
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Цвет субтитров").size(11.0).color(MUTED));
-                color_field(ui, &mut part.subtitle_color, color_picker_position);
-                ui.checkbox(
-                    &mut part.subtitle_outline,
-                    RichText::new("Обводка").color(TEXT),
-                );
-                ui.label(RichText::new("Цвет обводки").size(11.0).color(MUTED));
-                color_field(ui, &mut part.subtitle_outline_color, color_picker_position);
-            });
+            return;
         }
+        ui.add_space(8.0);
+        let part = self.current_part_mut();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Цвет субтитров").size(11.0).color(MUTED));
+            color_field(ui, &mut part.subtitle_color, color_picker_position);
+            ui.checkbox(
+                &mut part.subtitle_outline,
+                RichText::new("Обводка").color(TEXT),
+            );
+            ui.label(RichText::new("Цвет обводки").size(11.0).color(MUTED));
+            color_field(ui, &mut part.subtitle_outline_color, color_picker_position);
+        });
     }
 
     fn draw_preview_card(&mut self, ui: &mut egui::Ui) {
@@ -2409,6 +2913,8 @@ impl App {
             Color32::BLACK,
         );
         ui.add_space(8.0);
+        let subtitles_loading =
+            matches!(self.current_subtitle_state(), Some(SubtitleState::Loading));
         let start_label = if self.running {
             "ОБРАБОТКА…".to_owned()
         } else {
@@ -2419,8 +2925,19 @@ impl App {
                 egui::Button::new(RichText::new(start_label).color(Color32::WHITE).strong())
                     .fill(ACCENT)
                     .min_size(Vec2::new(172.0, 36.0));
-            if ui.add_enabled(!self.running, button).clicked() {
+            if ui
+                .add_enabled(!self.running && !subtitles_loading, button)
+                .clicked()
+            {
                 self.start();
+            }
+            if subtitles_loading {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Дождитесь окончания загрузки субтитров.")
+                        .size(10.0)
+                        .color(MUTED),
+                );
             }
         });
     }
@@ -2521,7 +3038,8 @@ impl App {
         if remove_item {
             self.sync_current_video_settings();
             let index = self.selected_video_index();
-            self.queue.remove(index);
+            let removed = self.queue.remove(index);
+            self.subtitle_states.remove(&removed.id);
             self.selected_video = index.min(self.queue.len().saturating_sub(1));
             self.load_video_settings(self.selected_video);
             self.reload_selected_video_preview();
@@ -2600,20 +3118,10 @@ fn queue_progress(queue: &[QueueItem], selected: usize) -> (usize, usize) {
     (current, total)
 }
 
-/// Приводит выбранную модель Whisper к одной из поддерживаемых. Пустое или
-/// неизвестное значение заменяется рекомендованной моделью.
-fn normalized_whisper_model(model: &str) -> String {
-    let model = model.trim();
-    if model.is_empty() || !WHISPER_MODELS.contains(&model) {
-        RECOMMENDED_WHISPER_MODEL.to_owned()
-    } else {
-        model.to_owned()
-    }
-}
-
 /// Собирает задание обработки из одного ролика очереди. Настройки берутся
-/// только из этого ролика, поэтому у каждого видео они свои.
-fn queue_job(item: &QueueItem) -> JobConfig {
+/// только из этого ролика, поэтому у каждого видео они свои. Субтитры уже
+/// загружены/извлечены один раз при выборе источника в карточке «Медиафайлы».
+fn queue_job(item: &QueueItem, subtitle_cues: &[SubtitleCue]) -> JobConfig {
     let parts = item.settings.parts.clamp(1, MAX_PARTS);
     let selected_part = item.settings.selected_part.min(parts - 1);
     let part_settings: Vec<PartSettings> = (0..parts)
@@ -2628,7 +3136,6 @@ fn queue_job(item: &QueueItem) -> JobConfig {
         .map(|settings| PartSettings {
             header: settings.header.trim().to_owned(),
             footer: settings.footer.trim().to_owned(),
-            whisper_model: normalized_whisper_model(&settings.whisper_model),
             ..settings
         })
         .collect();
@@ -2660,6 +3167,7 @@ fn queue_job(item: &QueueItem) -> JobConfig {
         parts,
         selected_part,
         part_settings,
+        subtitle_cues: subtitle_cues.to_vec(),
         publish,
         temp_output,
     }
@@ -2719,6 +3227,14 @@ impl eframe::App for App {
         if self.running || self.preview_loading {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+        if self
+            .subtitle_states
+            .values()
+            .flat_map(|states| states.values())
+            .any(SubtitleState::is_loading)
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         if self.current_part().zalipalki.enabled && !self.zalipalka_paused {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
@@ -2739,7 +3255,7 @@ fn set_theme(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "Rubik".to_owned(),
-        egui::FontData::from_static(include_bytes!("../Rubik.ttf")).tweak(egui::FontTweak {
+        egui::FontData::from_static(include_bytes!("../assets/Rubik.ttf")).tweak(egui::FontTweak {
             scale: 1.1,
             ..Default::default()
         }),
@@ -2789,7 +3305,7 @@ fn set_theme(ctx: &egui::Context) {
 }
 
 fn load_icon() -> egui::IconData {
-    eframe::icon_data::from_png_bytes(include_bytes!("../icon.png"))
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
         .expect("The embedded icon.png must be a valid PNG")
 }
 
@@ -3241,16 +3757,138 @@ fn selectable_chip<T: PartialEq + Copy>(ui: &mut egui::Ui, selected: &mut T, val
     }
 }
 
+fn whisper_model_combo(ui: &mut egui::Ui, model: &mut String) {
+    model_combo(
+        ui,
+        "subtitle-whisper-model",
+        model,
+        &WHISPER_MODELS,
+        RECOMMENDED_WHISPER_MODEL,
+        Some(FAST_WHISPER_MODEL),
+    );
+}
+
+fn gigaam_model_combo(ui: &mut egui::Ui, model: &mut String) {
+    model_combo(
+        ui,
+        "subtitle-gigaam-model",
+        model,
+        &GIGAAM_MODELS,
+        RECOMMENDED_GIGAAM_MODEL,
+        Some(FAST_GIGAAM_MODEL),
+    );
+}
+
+fn model_combo(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    model: &mut String,
+    models: &[&str],
+    recommended: &str,
+    fast: Option<&str>,
+) {
+    ui.scope(|combo_ui| {
+        let style = combo_ui.style_mut();
+        style.visuals.override_text_color = Some(Color32::BLACK);
+        style.visuals.extreme_bg_color = Color32::WHITE;
+        style.visuals.faint_bg_color = Color32::WHITE;
+        style.visuals.window_fill = Color32::WHITE;
+        style.visuals.panel_fill = Color32::WHITE;
+        style.visuals.widgets.inactive.bg_fill = Color32::WHITE;
+        style.visuals.widgets.inactive.weak_bg_fill = Color32::WHITE;
+        style.visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+        style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::BLACK);
+        style.visuals.widgets.hovered.bg_fill = Color32::WHITE;
+        style.visuals.widgets.hovered.weak_bg_fill = Color32::WHITE;
+        style.visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+        style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::BLACK);
+        style.visuals.widgets.active.bg_fill = Color32::WHITE;
+        style.visuals.widgets.active.weak_bg_fill = Color32::WHITE;
+        style.visuals.widgets.active.bg_stroke = Stroke::NONE;
+        style.visuals.widgets.open.bg_fill = Color32::WHITE;
+        style.visuals.widgets.open.weak_bg_fill = Color32::WHITE;
+        style.visuals.widgets.open.bg_stroke = Stroke::NONE;
+        style.visuals.selection.bg_fill = Color32::from_rgb(225, 221, 255);
+
+        let selected_text = if model.is_empty() {
+            RichText::new("Не выбрана")
+                .size(11.0)
+                .color(Color32::from_rgb(95, 101, 112))
+        } else if model.as_str() == recommended {
+            RichText::new(format!("{model} (рекомендуемая)"))
+                .size(11.0)
+                .color(Color32::BLACK)
+        } else if fast == Some(model.as_str()) {
+            RichText::new(format!("{model} (быстрее)"))
+                .size(11.0)
+                .color(Color32::BLACK)
+        } else {
+            RichText::new(model.clone())
+                .size(11.0)
+                .color(Color32::BLACK)
+        };
+
+        egui::ComboBox::from_id_salt(id_salt)
+            .width(190.0)
+            .selected_text(selected_text)
+            .show_ui(combo_ui, |popup_ui| {
+                popup_ui.style_mut().visuals.override_text_color = Some(Color32::BLACK);
+                popup_ui.style_mut().visuals.window_fill = Color32::WHITE;
+                popup_ui.style_mut().visuals.panel_fill = Color32::WHITE;
+                popup_ui.style_mut().visuals.widgets.inactive.bg_fill = Color32::WHITE;
+                popup_ui.style_mut().visuals.widgets.hovered.bg_fill =
+                    Color32::from_rgb(225, 221, 255);
+                popup_ui.style_mut().visuals.widgets.hovered.weak_bg_fill =
+                    Color32::from_rgb(225, 221, 255);
+                popup_ui.style_mut().visuals.selection.bg_fill = Color32::from_rgb(225, 221, 255);
+                popup_ui.selectable_value(
+                    model,
+                    String::new(),
+                    RichText::new("Не выбрана")
+                        .size(12.0)
+                        .color(Color32::from_rgb(95, 101, 112)),
+                );
+                for available_model in models {
+                    let label = if *available_model == recommended {
+                        format!("{available_model} (рекомендуемая)")
+                    } else if fast == Some(*available_model) {
+                        format!("{available_model} (быстрее)")
+                    } else {
+                        (*available_model).to_owned()
+                    };
+                    popup_ui.selectable_value(
+                        model,
+                        (*available_model).to_owned(),
+                        RichText::new(label).size(12.0).color(Color32::BLACK),
+                    );
+                }
+            });
+    });
+}
+
 /// Переключаемая кнопка-чип: при нажатии меняет состояние на противоположное.
 fn toggle_chip(ui: &mut egui::Ui, active: &mut bool, text: &str) -> bool {
-    let button = egui::Button::new(RichText::new(text).size(11.0).color(INPUT_TEXT).strong())
-        .fill(if *active {
-            Color32::from_rgb(225, 221, 255)
-        } else {
-            Color32::WHITE
-        })
-        .rounding(7.0);
-    if ui.add(button).clicked() {
+    toggle_chip_enabled(ui, active, true, text)
+}
+
+fn toggle_chip_enabled(ui: &mut egui::Ui, active: &mut bool, enabled: bool, text: &str) -> bool {
+    let button = egui::Button::new(
+        RichText::new(text)
+            .size(11.0)
+            .color(if enabled {
+                INPUT_TEXT
+            } else {
+                Color32::from_rgb(150, 155, 165)
+            })
+            .strong(),
+    )
+    .fill(if *active {
+        Color32::from_rgb(225, 221, 255)
+    } else {
+        Color32::WHITE
+    })
+    .rounding(7.0);
+    if ui.add_enabled(enabled, button).clicked() {
         *active = !*active;
         true
     } else {
@@ -3690,7 +4328,6 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
         })
         .collect();
     let settings = &part_settings[selected_part];
-    let needs_subtitles = settings.use_subtitles;
     let part_plans: Vec<PartPublishPlan> = vec![config
         .publish
         .get(selected_part)
@@ -3753,62 +4390,16 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
 
     let mut progress = ProgressReporter::new(tx);
     let result = (|| {
-        fs::write(&font_path, include_bytes!("../Rubik.ttf"))
+        fs::write(&font_path, include_bytes!("../assets/Rubik.ttf"))
             .map_err(|e| format!("Не удалось подготовить шрифт Rubik: {e}"))?;
-        let subtitle_cues: HashMap<String, Vec<SubtitleCue>> = if needs_subtitles {
-            let models = vec![normalized_whisper_model(&settings.whisper_model)];
-            let total_models = models.len().max(1);
-            let mut cues_by_model = HashMap::new();
-            for (index, model) in models.iter().enumerate() {
-                log(
-                    tx,
-                    format!("Распознавание речи через Whisper: модель {model}…"),
-                );
-                let path = transcribe(
-                    &config.input,
-                    &workspace.join(format!("transcript-{index}.srt")),
-                    model,
-                    tx,
-                )?;
-                let cues = read_subtitle_cues(&path)?;
-                if cues.is_empty() {
-                    log(
-                        tx,
-                        "Распознавание речи не нашло реплик — субтитры будут пропущены.".into(),
-                    );
-                } else {
-                    log(
-                        tx,
-                        format!("Распознавание речи завершено: {} реплик.", cues.len()),
-                    );
-                }
-                cues_by_model.insert(model.clone(), cues);
-                progress.report(
-                    render_share * TRANSCRIBE_PROGRESS_SHARE * (index + 1) as f32
-                        / total_models as f32,
-                );
-            }
-            cues_by_model
-        } else {
-            HashMap::new()
-        };
-
-        let parts_share = 1.0
-            - if needs_subtitles {
-                TRANSCRIBE_PROGRESS_SHARE
-            } else {
-                0.0
-            };
-        let part_span = parts_share;
+        // Субтитры уже загружены или извлечены один раз при выборе источника
+        // в карточке «Медиафайлы» и пришли в задании готовым кэшем.
+        let part_span = 1.0;
         let mut rendered_paths: Vec<PathBuf> = Vec::new();
         {
             let index = selected_part;
             let part_number = index + 1;
-            let part_base = if needs_subtitles {
-                TRANSCRIBE_PROGRESS_SHARE
-            } else {
-                0.0
-            };
+            let part_base = 0.0;
             let start = if split {
                 index as f64 * segment_duration
             } else {
@@ -3822,13 +4413,37 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
             let has_speed = (settings.speed - 1.0).abs() > 0.01;
             let has_header = !settings.header.is_empty();
             let has_footer = !settings.footer.is_empty();
-            let clipped_cues = if settings.use_subtitles {
-                let model = normalized_whisper_model(&settings.whisper_model);
-                let cues = subtitle_cues.get(&model).map(Vec::as_slice).unwrap_or(&[]);
-                clip_cues(cues, start, part_duration)
+            // Whisper пишет SRT уже по словам с реальными метками времени.
+            // На видео показывается ровно одно слово, а те же пословные
+            // интервалы управляют цензурой звука.
+            let bad_words = if settings.censor {
+                Some(censor::BadWords::load().map_err(|error| format!("Цензура: {error}"))?)
+            } else {
+                None
+            };
+            let words = if settings.use_subtitles || settings.censor {
+                clip_cues(
+                    &word_level_cues(&config.subtitle_cues),
+                    start,
+                    part_duration,
+                )
             } else {
                 Vec::new()
             };
+            let censor_ranges = match (settings.censor && audio, bad_words.as_ref()) {
+                (true, Some(bad_words)) => profanity_ranges(&words, bad_words),
+                _ => Vec::new(),
+            };
+            let mut clipped_cues = if settings.use_subtitles {
+                words
+            } else {
+                Vec::new()
+            };
+            if let Some(bad_words) = bad_words.as_ref() {
+                for cue in &mut clipped_cues {
+                    cue.text = censor::censor_text(&cue.text, bad_words);
+                }
+            }
 
             log(
                 tx,
@@ -3866,6 +4481,29 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                         format!(
                             "Фрагмент {part_number}/{count}: субтитры, {} реплик…",
                             clipped_cues.len()
+                        ),
+                    );
+                }
+            }
+            if settings.censor {
+                if !audio {
+                    log(
+                        tx,
+                        format!(
+                            "Фрагмент {part_number}/{count}: цензура недоступна — в видео нет звука"
+                        ),
+                    );
+                } else if censor_ranges.is_empty() {
+                    log(
+                        tx,
+                        format!("Фрагмент {part_number}/{count}: мата в субтитрах не найдено"),
+                    );
+                } else {
+                    log(
+                        tx,
+                        format!(
+                            "Фрагмент {part_number}/{count}: цензура, слов под приглушение: {}…",
+                            censor_ranges.len()
                         ),
                     );
                 }
@@ -3982,6 +4620,7 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                 audio,
                 settings,
                 cues: &clipped_cues,
+                censor_ranges: &censor_ranges,
                 font_path: &font_path,
                 footer_bottom,
                 banner,
@@ -4065,6 +4704,8 @@ struct PartRenderJob<'a> {
     audio: bool,
     settings: &'a PartSettings,
     cues: &'a [SubtitleCue],
+    /// Интервалы (в секундах от начала части), где звук приглушается.
+    censor_ranges: &'a [(f64, f64)],
     font_path: &'a Path,
     footer_bottom: f64,
     banner: Option<&'a Path>,
@@ -4155,6 +4796,7 @@ fn render_part(job: &PartRenderJob<'_>, on_progress: &mut dyn FnMut(f32)) -> Res
     let subtitle_color = color_to_ffmpeg(settings.subtitle_color);
     let subtitle_outline_color = color_to_ffmpeg(settings.subtitle_outline_color);
     let subtitle_outline_width = if settings.subtitle_outline { "3" } else { "0" };
+    let censor_filter = censor_volume_filter(job.censor_ranges);
 
     let (source_width, source_height) = job.source_size;
     let source_width = source_width.max(2);
@@ -4289,9 +4931,9 @@ fn render_part(job: &PartRenderJob<'_>, on_progress: &mut dyn FnMut(f32)) -> Res
     if job.audio {
         if let Some((start, shown)) = banner_pause {
             if has_speed {
-                graph.push_str(&format!("[0:a]atempo={speed}[abase];"));
+                graph.push_str(&format!("[0:a]{censor_filter}atempo={speed}[abase];"));
             } else {
-                graph.push_str("[0:a]anull[abase];");
+                graph.push_str(&format!("[0:a]{censor_filter}anull[abase];"));
             }
             graph.push_str(&format!(
                 "[abase]asplit=2[audio_a][audio_b];\
@@ -4301,9 +4943,11 @@ fn render_part(job: &PartRenderJob<'_>, on_progress: &mut dyn FnMut(f32)) -> Res
                  [audio_hold][audio_rest]concat=n=2:v=0:a=1[{main_audio_label}];"
             ));
         } else if has_speed {
-            graph.push_str(&format!("[0:a]atempo={speed}[{main_audio_label}];"));
+            graph.push_str(&format!(
+                "[0:a]{censor_filter}atempo={speed}[{main_audio_label}];"
+            ));
         } else {
-            graph.push_str(&format!("[0:a]anull[{main_audio_label}];"));
+            graph.push_str(&format!("[0:a]{censor_filter}anull[{main_audio_label}];"));
         }
     } else if banner_audio_input.is_some() {
         graph.push_str(&format!(
@@ -4461,6 +5105,81 @@ fn clip_cues(cues: &[SubtitleCue], offset: f64, duration: f64) -> Vec<SubtitleCu
         })
         .collect()
 }
+
+/// Разбивает реплику на слова. Если в реплике несколько слов (SRT без
+/// пословных меток), делит её время пропорционально длине слов.
+fn cue_words(cue: &SubtitleCue) -> Vec<SubtitleCue> {
+    let words: Vec<&str> = cue.text.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let weights: Vec<f64> = words
+        .iter()
+        .map(|word| word.chars().count().max(1) as f64)
+        .collect();
+    let total: f64 = weights.iter().sum();
+    let span = (cue.end - cue.start).max(0.0);
+    let mut elapsed = 0.0;
+    let mut result = Vec::with_capacity(words.len());
+    for (word, weight) in words.into_iter().zip(weights) {
+        let start = cue.start + span * (elapsed / total);
+        elapsed += weight;
+        let end = cue.start + span * (elapsed / total);
+        if end > start {
+            result.push(SubtitleCue {
+                start,
+                end,
+                text: word.to_owned(),
+            });
+        }
+    }
+    result
+}
+
+/// Все слова субтитров отдельными репликами — для показа и цензуры.
+fn word_level_cues(cues: &[SubtitleCue]) -> Vec<SubtitleCue> {
+    cues.iter().flat_map(cue_words).collect()
+}
+
+/// Интервалы мата (с объединением соседних), чтобы приглушить звук.
+fn profanity_ranges(cues: &[SubtitleCue], bad_words: &censor::BadWords) -> Vec<(f64, f64)> {
+    // Слова приходят с реальными метками Whisper, но небольшой запас нужен,
+    // чтобы мат не проскочил на границе интервала.
+    const PADDING: f64 = 0.06;
+    let mut ranges: Vec<(f64, f64)> = cues
+        .iter()
+        .filter(|cue| bad_words.is_profane(&cue.text))
+        .map(|cue| ((cue.start - PADDING).max(0.0), cue.end + PADDING))
+        .collect();
+    ranges.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 + 0.05 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+/// Фильтр FFmpeg, который держит громкость на нуле в заданных интервалах.
+/// Интервалы заданы в секундах от начала части до ускорения, поэтому фильтр
+/// ставится перед `atempo`.
+fn censor_volume_filter(ranges: &[(f64, f64)]) -> String {
+    if ranges.is_empty() {
+        return String::new();
+    }
+    let expression = ranges
+        .iter()
+        .map(|(start, end)| format!("between(t,{start:.3},{end:.3})"))
+        .collect::<Vec<_>>()
+        .join("+");
+    format!("volume=volume=0:enable='{expression}',")
+}
+
 fn probe_duration(input: &Path) -> Result<f64, String> {
     let output = hidden_command("ffprobe")
         .args([
@@ -4506,6 +5225,118 @@ fn has_audio(input: &Path) -> Result<bool, String> {
 
 fn subtitle_line_baseline(subtitle_top: f64, line_index: usize) -> f64 {
     subtitle_top + SUBTITLE_BASELINE_OFFSET + line_index as f64 * SUBTITLE_LINE_HEIGHT
+}
+
+/// Загружает субтитры ролика из выбранного источника: извлекает их моделью
+/// Whisper или GigaAM v2 либо читает пользовательский файл `.srt`/`.ass`/`.ssa`.
+/// Вызывается один раз в фоне при выборе источника в карточке «Медиафайлы»;
+/// результат кэшируется до конца сессии.
+fn load_subtitles(
+    request: &SubtitleRequest,
+    tx: &Sender<WorkerMessage>,
+) -> Result<Vec<SubtitleCue>, String> {
+    match request {
+        SubtitleRequest::Whisper { model, .. } => load_extracted_subtitles(
+            request,
+            tx,
+            format!("Распознавание речи через Whisper: модель {model}…"),
+            |input, transcript, tx| transcribe(input, transcript, model, tx),
+        ),
+        SubtitleRequest::GigaAm { model, .. } => load_extracted_subtitles(
+            request,
+            tx,
+            format!("Распознавание речи через GigaAM: модель {model}…"),
+            |input, transcript, tx| transcribe_gigaam(input, transcript, model, tx),
+        ),
+        SubtitleRequest::File { input, file } => {
+            if !input.is_file() {
+                return Err(format!("Видео не найдено: {}", input.display()));
+            }
+            let cues = read_subtitle_cues(file)?;
+            if cues.is_empty() {
+                return Err(format!(
+                    "Файл субтитров не содержит реплик: {}",
+                    file.display()
+                ));
+            }
+            Ok(cues)
+        }
+    }
+}
+
+/// Извлекает субтитры выбранной моделью во временную папку и сохраняет
+/// результат рядом с видео. Готовый файл переиспользуется, в том числе
+/// после ручного редактирования.
+fn load_extracted_subtitles(
+    request: &SubtitleRequest,
+    tx: &Sender<WorkerMessage>,
+    start_message: String,
+    transcribe: impl FnOnce(&Path, &Path, &Sender<WorkerMessage>) -> Result<PathBuf, String>,
+) -> Result<Vec<SubtitleCue>, String> {
+    let input = request.input();
+    if !input.is_file() {
+        return Err(format!("Видео не найдено: {}", input.display()));
+    }
+    let output = request.output_path();
+    if output.is_file() {
+        if let Ok(cues) = read_subtitle_cues(&output) {
+            if !cues.is_empty() {
+                log(
+                    tx,
+                    format!(
+                        "Использую сохранённые субтитры: {} ({} реплик).",
+                        output.display(),
+                        cues.len()
+                    ),
+                );
+                return Ok(cues);
+            }
+        }
+    }
+    log(tx, start_message);
+    let workspace = std::env::temp_dir().join(format!(
+        "frame-studio-subtitles-{}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+        WORKSPACE_JOB_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&workspace)
+        .map_err(|error| format!("Не удалось создать временную папку: {error}"))?;
+    let transcript = workspace.join("transcript.srt");
+    let result = transcribe(input, &transcript, tx)
+        .and_then(|transcript_path| {
+            fs::copy(&transcript_path, &output).map_err(|error| {
+                format!(
+                    "Не удалось сохранить субтитры {}: {error}",
+                    output.display()
+                )
+            })?;
+            Ok(())
+        })
+        .and_then(|()| read_subtitle_cues(&output))
+        .and_then(|cues| {
+            if cues.is_empty() {
+                Err(
+                    "Распознавание речи не нашло реплик — субтитры и цензура недоступны."
+                        .to_owned(),
+                )
+            } else {
+                log(
+                    tx,
+                    format!(
+                        "Субтитры сохранены: {} ({} реплик).",
+                        output.display(),
+                        cues.len()
+                    ),
+                );
+                Ok(cues)
+            }
+        });
+    let _ = fs::remove_dir_all(&workspace);
+    result
 }
 
 fn read_subtitle_cues(subtitle: &Path) -> Result<Vec<SubtitleCue>, String> {
@@ -4642,11 +5473,8 @@ fn transcribe(
     whisper_model: &str,
     tx: &Sender<WorkerMessage>,
 ) -> Result<PathBuf, String> {
-    let script = transcription_script_path()?;
-    let models_dir = script
-        .parent()
-        .ok_or_else(|| "Не удалось определить папку моделей Whisper".to_owned())?
-        .join("models");
+    let script = transcription_script_path("transcribe.py")?;
+    let models_dir = models_directory()?;
     let mut command = hidden_command("python");
     command
         .arg(script)
@@ -4655,16 +5483,54 @@ fn transcribe(
         .arg("--model")
         .arg(whisper_model)
         .arg("--download-root")
-        .arg(&models_dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|error| {
-        format!("Распознавание речи Whisper через Python: не удалось запустить команду: {error}")
-    })?;
+        .arg(&models_dir);
+    run_transcription_command(
+        command,
+        output,
+        "Распознавание речи Whisper через Python",
+        tx,
+    )
+}
+
+fn transcribe_gigaam(
+    input: &Path,
+    output: &Path,
+    gigaam_model: &str,
+    tx: &Sender<WorkerMessage>,
+) -> Result<PathBuf, String> {
+    let script = transcription_script_path("transcribe_gigaam.py")?;
+    let models_dir = models_directory()?;
+    let mut command = hidden_command("python");
+    command
+        .arg(script)
+        .arg(input)
+        .arg(output)
+        .arg("--model")
+        .arg(gigaam_model)
+        .arg("--download-root")
+        .arg(&models_dir);
+    run_transcription_command(
+        command,
+        output,
+        "Распознавание речи GigaAM через Python",
+        tx,
+    )
+}
+
+fn run_transcription_command(
+    mut command: std::process::Command,
+    output: &Path,
+    label: &str,
+    tx: &Sender<WorkerMessage>,
+) -> Result<PathBuf, String> {
+    command.stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("{label}: не удалось запустить команду: {error}"))?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| "Распознавание речи: не удалось читать ошибки Python".to_owned())?;
+        .ok_or_else(|| format!("{label}: не удалось читать ошибки Python"))?;
     let stderr_thread = thread::spawn(move || {
         let mut buffer = String::new();
         let mut reader = BufReader::new(stderr);
@@ -4688,42 +5554,62 @@ fn transcribe(
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("Распознавание речи Whisper через Python: {error}"));
+                return Err(format!("{label}: {error}"));
             }
         }
     };
     let stderr = stderr_thread.join().unwrap_or_default();
     if !status.success() {
-        return Err(format!(
-            "Распознавание речи Whisper через Python: {}",
-            tail(&stderr, 1800)
-        ));
+        return Err(format!("{label}: {}", tail(&stderr, 1800)));
     }
     if !output.is_file() {
         return Err(format!(
-            "Python-скрипт Whisper не создал файл субтитров: {}",
+            "Python-скрипт не создал файл субтитров: {}",
             output.display()
         ));
     }
     Ok(output.to_path_buf())
 }
 
-fn transcription_script_path() -> Result<PathBuf, String> {
+fn transcription_script_path(script_name: &str) -> Result<PathBuf, String> {
     let executable = std::env::current_exe()
         .map_err(|error| format!("Не удалось определить путь приложения: {error}"))?;
     let executable_script = executable
         .parent()
         .ok_or_else(|| "Не удалось определить папку приложения".to_owned())?
-        .join("transcribe.py");
+        .join("scripts")
+        .join(script_name);
     if executable_script.is_file() {
         return Ok(executable_script);
     }
 
-    let source_script = Path::new(env!("CARGO_MANIFEST_DIR")).join("transcribe.py");
+    let source_script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("scripts")
+        .join(script_name);
     if source_script.is_file() {
         return Ok(source_script);
     }
-    Err("Не найден transcribe.py (положите его рядом с приложением)".to_owned())
+    Err(format!(
+        "Не найден scripts\\{script_name} (положите папку scripts рядом с приложением)"
+    ))
+}
+
+/// Папка для моделей Whisper: `models` в корне проекта, а у собранного
+/// приложения — рядом с исполняемым файлом.
+fn models_directory() -> Result<PathBuf, String> {
+    let mut base = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    if let Some(project) = base
+        .ancestors()
+        .find(|path| path.join("Cargo.toml").is_file())
+        .map(Path::to_path_buf)
+    {
+        base = project;
+    }
+    Ok(base.join("models"))
 }
 
 fn parse_srt_range(line: &str) -> Option<(f64, f64)> {
@@ -4893,44 +5779,76 @@ fn run_command_with_progress(
     }
 }
 
-/// Запускает встроенный загрузчик без окна консоли и транслирует его вывод
-/// в журнал. Скрипты распаковываются из бинарника во внутреннюю папку.
-fn run_uploader(
-    platform: UploadPlatform,
-    video: &Path,
-    target: &PublishTarget,
-    tx: &Sender<WorkerMessage>,
-) -> Result<(), String> {
-    let directory = uploaders::prepare(platform.folder())?;
-    let python = uploaders::python(platform.folder());
-    let mut command = hidden_command(python.to_string_lossy().as_ref());
-    command
-        .env("PYTHONIOENCODING", "utf-8")
-        .env("PYTHONUTF8", "1")
-        .current_dir(&directory)
-        .arg("-u")
-        .arg(directory.join("main.py"))
-        .arg("--video")
-        .arg(video)
-        .arg("--description")
-        .arg(&target.description)
-        .arg("--visibility")
-        .arg(match target.visibility {
-            PublishVisibility::Public => "public",
-            PublishVisibility::Private => "private",
-        });
+/// Экранирует строку для JSON-задания публикатору.
+fn json_string(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len() + 2);
+    escaped.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            character if character < ' ' => {
+                escaped.push_str(&format!("\\u{:04x}", character as u32));
+            }
+            character => escaped.push(character),
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+/// Собирает JSON-задание для встроенного публикатора.
+fn uploader_payload(platform: UploadPlatform, video: &Path, target: &PublishTarget) -> String {
+    let mut fields = vec![
+        format!("\"video\": {}", json_string(&video.to_string_lossy())),
+        format!("\"description\": {}", json_string(&target.description)),
+        format!(
+            "\"visibility\": {}",
+            json_string(match target.visibility {
+                PublishVisibility::Public => "public",
+                PublishVisibility::Private => "private",
+            })
+        ),
+    ];
     if let Some(cookies) = &target.cookies {
-        command.arg("--cookies").arg(cookies);
+        fields.push(format!(
+            "\"cookies_path\": {}",
+            json_string(&cookies.to_string_lossy())
+        ));
     }
     if platform == UploadPlatform::YouTube {
         let title = video
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("video");
-        command.arg("--title").arg(title);
+        fields.push(format!("\"title\": {}", json_string(title)));
     }
+    format!("{{{}}}", fields.join(", "))
+}
+
+/// Запускает встроенный публикатор без окна консоли и транслирует его вывод
+/// в журнал. Скрипт распаковывается из бинарника во внутреннюю папку, а
+/// задание передаётся JSON-ом в stdin — снаружи скрипт ничего не сделает.
+fn run_uploader(
+    platform: UploadPlatform,
+    video: &Path,
+    target: &PublishTarget,
+    tx: &Sender<WorkerMessage>,
+) -> Result<(), String> {
+    let script = uploaders::prepare(platform.key())?;
+    let python = uploaders::python(platform.key());
+    let payload = uploader_payload(platform, video, target);
+    let mut command = hidden_command(python.to_string_lossy().as_ref());
     command
-        .stdin(Stdio::null())
+        .env("VIDEO_STUDIO_INTERNAL", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .arg("-u")
+        .arg(&script)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| {
@@ -4940,6 +5858,21 @@ fn run_uploader(
             python.display()
         )
     })?;
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        format!(
+            "{}: не удалось передать задание публикатору",
+            platform.label()
+        )
+    })?;
+    if let Err(error) = stdin.write_all(payload.as_bytes()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "{}: не удалось передать задание публикатору: {error}",
+            platform.label()
+        ));
+    }
+    drop(stdin);
     let stdout = child
         .stdout
         .take()
@@ -5039,14 +5972,16 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::{
         centered_banner_preview_rect, clip_cues, color_to_ffmpeg, compact_log_message,
-        fitted_banner_output_size, fitted_banner_preview_rect, footer_bottom_y, is_still_image,
-        lowercase_first_character, parse_ass_cues, parse_srt_cues, plan_zalipalka_runs, queue_job,
-        queue_progress, retain_recent_log_lines, subtitle_line_baseline, wrap_preview_text,
-        wrap_subtitle_text, zalipalka_preview_rect, BackgroundMode, JobConfig, PartSettings,
-        PublishVisibility, QueueItem, QueueStatus, SubtitleCue, UploadPlatform, VideoSettings,
-        WorkerMessage, ZalipalkaRun, ZalipalkiSettings, MAX_PARTS, MAX_QUEUE_ITEMS,
-        MAX_ZALIPALKA_RUNS, QUEUE_TAB_HEIGHT, QUEUE_TAB_WIDTH, RECOMMENDED_WHISPER_MODEL,
-        SUBTITLE_BASELINE_OFFSET, SUBTITLE_LINE_HEIGHT, SUBTITLE_TOP_Y,
+        extracted_subtitle_path, fitted_banner_output_size, fitted_banner_preview_rect,
+        footer_bottom_y, is_still_image, lowercase_first_character, parse_ass_cues, parse_srt_cues,
+        plan_zalipalka_runs, queue_job, queue_progress, read_subtitle_file_state,
+        remove_extracted_subtitles, retain_recent_log_lines, subtitle_file_stamp,
+        subtitle_line_baseline, wrap_preview_text, wrap_subtitle_text, zalipalka_preview_rect,
+        BackgroundMode, JobConfig, PartSettings, PublishVisibility, QueueItem, SubtitleCue,
+        SubtitleRequest, SubtitleSourceMode, SubtitleSourceSettings, SubtitleState, UploadPlatform,
+        VideoSettings, WorkerMessage, ZalipalkaRun, ZalipalkiSettings, MAX_PARTS, MAX_QUEUE_ITEMS,
+        MAX_ZALIPALKA_RUNS, QUEUE_TAB_HEIGHT, QUEUE_TAB_WIDTH, RECOMMENDED_GIGAAM_MODEL,
+        RECOMMENDED_WHISPER_MODEL, SUBTITLE_BASELINE_OFFSET, SUBTITLE_LINE_HEIGHT, SUBTITLE_TOP_Y,
         ZALIPALKA_BOTTOM_MARGIN_SHARE,
     };
     use eframe::egui::{pos2, Color32, Rect, Vec2};
@@ -5091,32 +6026,30 @@ mod tests {
         first.settings.part_settings = vec![
             PartSettings {
                 header: "  Заголовок  ".to_owned(),
-                whisper_model: "tiny".to_owned(),
                 ..PartSettings::default()
             },
-            PartSettings {
-                whisper_model: "unsupported".to_owned(),
-                ..PartSettings::default()
-            },
+            PartSettings::default(),
         ];
         let mut second = QueueItem::default();
         second.path = "second.mp4".to_owned();
         second.settings.banner_path = "banner.mp4".to_owned();
         second.settings.output_folder = "C:/export-two".to_owned();
 
-        let first_job = queue_job(&first);
-        let second_job = queue_job(&second);
+        let cues = vec![SubtitleCue {
+            start: 0.1,
+            end: 0.4,
+            text: "привет".to_owned(),
+        }];
+        let first_job = queue_job(&first, &cues);
+        let second_job = queue_job(&second, &[]);
 
         assert_eq!(first_job.input, std::path::PathBuf::from("first.mp4"));
         assert_eq!(first_job.output, std::path::PathBuf::from("C:/export-one"));
         assert_eq!(first_job.parts, 2);
         assert_eq!(first_job.part_settings.len(), 2);
         assert_eq!(first_job.part_settings[0].header, "Заголовок");
-        assert_eq!(first_job.part_settings[0].whisper_model, "tiny");
-        assert_eq!(
-            first_job.part_settings[1].whisper_model,
-            RECOMMENDED_WHISPER_MODEL
-        );
+        assert_eq!(first_job.subtitle_cues, cues);
+        assert!(second_job.subtitle_cues.is_empty());
         assert!(first_job.banner.is_none());
 
         assert_eq!(second_job.parts, 1);
@@ -5125,6 +6058,178 @@ mod tests {
             second_job.banner,
             Some(std::path::PathBuf::from("banner.mp4"))
         );
+    }
+
+    #[test]
+    fn subtitle_source_is_ready_only_with_a_selected_model_or_existing_file() {
+        let video = std::env::temp_dir().join(format!(
+            "vs-subtitle-source-video-{}.mp4",
+            std::process::id()
+        ));
+        std::fs::write(&video, b"").unwrap();
+        let video_text = video.to_string_lossy().into_owned();
+
+        let mut source = SubtitleSourceSettings::default();
+        assert_eq!(source.mode, SubtitleSourceMode::Whisper);
+        assert!(source.gigaam_model.is_empty());
+        assert!(source.request(&video_text).is_none());
+
+        source.model = "unknown-model".to_owned();
+        assert!(source.request(&video_text).is_none());
+
+        source.model = RECOMMENDED_WHISPER_MODEL.to_owned();
+        assert_eq!(
+            source.request(&video_text),
+            Some(SubtitleRequest::Whisper {
+                input: video.clone(),
+                model: RECOMMENDED_WHISPER_MODEL.to_owned(),
+            })
+        );
+        assert!(source.request("").is_none());
+
+        source.mode = SubtitleSourceMode::GigaAm;
+        assert!(source.request(&video_text).is_none());
+        source.gigaam_model = RECOMMENDED_GIGAAM_MODEL.to_owned();
+        let gigaam_request = SubtitleRequest::GigaAm {
+            input: video.clone(),
+            model: RECOMMENDED_GIGAAM_MODEL.to_owned(),
+        };
+        assert_eq!(source.request(&video_text), Some(gigaam_request.clone()));
+        assert_eq!(
+            gigaam_request.output_path(),
+            extracted_subtitle_path(&video, &format!("gigaam-{RECOMMENDED_GIGAAM_MODEL}"))
+        );
+        source.gigaam_model = super::FAST_GIGAAM_MODEL.to_owned();
+        assert_eq!(
+            source.request(&video_text),
+            Some(SubtitleRequest::GigaAm {
+                input: video.clone(),
+                model: super::FAST_GIGAAM_MODEL.to_owned(),
+            })
+        );
+        source.gigaam_model.clear();
+        assert!(source.request(&video_text).is_none());
+        source.gigaam_model = "unknown-model".to_owned();
+        assert!(source.request(&video_text).is_none());
+        source.gigaam_model = RECOMMENDED_GIGAAM_MODEL.to_owned();
+        assert!(source.request("").is_none());
+
+        let subtitles = std::env::temp_dir().join(format!(
+            "vs-subtitle-source-file-{}.srt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&subtitles);
+        source.mode = SubtitleSourceMode::File;
+        source.file = subtitles.to_string_lossy().into_owned();
+        assert!(source.request(&video_text).is_none());
+
+        std::fs::write(&subtitles, "1\n00:00:00,000 --> 00:00:01,000\nпривет\n").unwrap();
+        assert_eq!(
+            source.request(&video_text),
+            Some(SubtitleRequest::File {
+                input: video.clone(),
+                file: subtitles.clone(),
+            })
+        );
+        assert!(source.request("").is_none());
+
+        let _ = std::fs::remove_file(&video);
+        let _ = std::fs::remove_file(&subtitles);
+    }
+
+    #[test]
+    fn stores_extracted_subtitles_next_to_video_and_rereads_edited_file() {
+        let video =
+            std::env::temp_dir().join(format!("vs-extracted-subtitles-{}.mp4", std::process::id()));
+        let output = extracted_subtitle_path(&video, RECOMMENDED_WHISPER_MODEL);
+        assert_eq!(
+            output,
+            video.with_file_name(format!(
+                "vs-extracted-subtitles-{}.{}.srt",
+                std::process::id(),
+                RECOMMENDED_WHISPER_MODEL
+            ))
+        );
+        let _ = std::fs::remove_file(&output);
+        std::fs::write(&output, "1\n00:00:00,000 --> 00:00:01,000\nпривет\n").unwrap();
+        let stamp = subtitle_file_stamp(&output);
+        assert!(stamp.is_some());
+        assert!(matches!(
+            read_subtitle_file_state(&output, stamp),
+            SubtitleState::Ready { ref cues, .. } if cues.len() == 1
+        ));
+
+        std::fs::write(&output, "").unwrap();
+        assert!(matches!(
+            read_subtitle_file_state(&output, subtitle_file_stamp(&output)),
+            SubtitleState::Failed { .. }
+        ));
+        let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
+    fn removes_extracted_subtitles_but_keeps_user_subtitle_file() {
+        use std::collections::HashMap;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vs-remove-extracted-subtitles-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("video.mp4");
+        std::fs::write(&video, b"").unwrap();
+        let whisper_file = extracted_subtitle_path(&video, RECOMMENDED_WHISPER_MODEL);
+        let gigaam_file = extracted_subtitle_path(&video, "gigaam-v2_rnnt");
+        let user_file = dir.join("my-subtitles.srt");
+        for path in [&whisper_file, &gigaam_file, &user_file] {
+            std::fs::write(path, "1\n00:00:00,000 --> 00:00:01,000\nпривет\n").unwrap();
+        }
+
+        let mut states = HashMap::new();
+        states.insert(
+            1,
+            HashMap::from([
+                (
+                    SubtitleRequest::Whisper {
+                        input: video.clone(),
+                        model: RECOMMENDED_WHISPER_MODEL.to_owned(),
+                    },
+                    SubtitleState::Ready {
+                        cues: Vec::new(),
+                        file_stamp: None,
+                    },
+                ),
+                (
+                    SubtitleRequest::GigaAm {
+                        input: video.clone(),
+                        model: RECOMMENDED_GIGAAM_MODEL.to_owned(),
+                    },
+                    SubtitleState::Failed {
+                        error: "тест".to_owned(),
+                        file_stamp: None,
+                    },
+                ),
+                (
+                    SubtitleRequest::File {
+                        input: video.clone(),
+                        file: user_file.clone(),
+                    },
+                    SubtitleState::Ready {
+                        cues: Vec::new(),
+                        file_stamp: None,
+                    },
+                ),
+            ]),
+        );
+
+        remove_extracted_subtitles(&mut states);
+
+        assert!(states.is_empty());
+        assert!(!whisper_file.exists());
+        assert!(!gigaam_file.exists());
+        assert!(user_file.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5151,7 +6256,7 @@ mod tests {
             publication.youtube.description = "  Описание YouTube  ".to_owned();
         }
 
-        let temp_job = queue_job(&item);
+        let temp_job = queue_job(&item, &[]);
         assert!(temp_job.temp_output);
         assert!(temp_job.output.starts_with(super::publish_temp_root()));
         assert_eq!(temp_job.publish.len(), 1);
@@ -5165,13 +6270,13 @@ mod tests {
         assert_eq!(targets[1].visibility, PublishVisibility::Public);
 
         item.settings.output_folder = "C:/export".to_owned();
-        let saved_job = queue_job(&item);
+        let saved_job = queue_job(&item, &[]);
         assert!(!saved_job.temp_output);
         assert_eq!(saved_job.output, std::path::PathBuf::from("C:/export"));
 
         item.settings.output_folder.clear();
         item.settings.part_settings[0].publication.enabled = false;
-        let idle_job = queue_job(&item);
+        let idle_job = queue_job(&item, &[]);
         assert!(!idle_job.temp_output);
         assert!(idle_job.publish[0].targets.is_empty());
     }
@@ -5192,7 +6297,7 @@ mod tests {
         first.publication.tiktok.cookies = "tiktok-cookies.txt".to_owned();
         item.settings.part_settings = vec![first, second];
 
-        let job = queue_job(&item);
+        let job = queue_job(&item, &[]);
         assert_eq!(job.publish.len(), 2);
         assert_eq!(job.publish[0].targets.len(), 1);
         assert_eq!(job.publish[0].targets[0].platform, UploadPlatform::TikTok);
@@ -5218,7 +6323,7 @@ mod tests {
         item.settings.part_settings[0].publication.enabled = true;
         item.settings.part_settings[0].publication.tiktok.enabled = true;
 
-        let job = queue_job(&item);
+        let job = queue_job(&item, &[]);
         assert_eq!(job.selected_part, 1);
         assert_eq!(job.parts, 2);
         // Первая нарезка публикуется, но выбрана вторая — временная папка
@@ -5229,7 +6334,7 @@ mod tests {
 
         item.settings.part_settings[1].publication.enabled = true;
         item.settings.part_settings[1].publication.youtube.enabled = true;
-        let job = queue_job(&item);
+        let job = queue_job(&item, &[]);
         assert!(job.temp_output);
         assert_eq!(job.publish[1].targets.len(), 1);
         assert_eq!(job.publish[1].targets[0].platform, UploadPlatform::YouTube);
@@ -5259,46 +6364,6 @@ mod tests {
         settings.part_settings[1].publication.youtube.enabled = true;
         assert!(super::video_publication_error(&settings).is_none());
         assert!(super::video_publishes(&settings));
-    }
-
-    #[test]
-    fn copies_current_video_settings_to_all_queue_items_keeping_paths_and_statuses() {
-        let mut first = QueueItem {
-            path: "first.mp4".to_owned(),
-            status: QueueStatus::Done,
-            ..QueueItem::default()
-        };
-        first.settings.banner_path = "banner.png".to_owned();
-        first.settings.output_folder = "C:/export".to_owned();
-        first.settings.parts = 2;
-        first.settings.part_settings[0].background = BackgroundMode::Fullscreen;
-        first.settings.part_settings[0].banner_remove_green = true;
-        first.settings.part_settings[0]
-            .publication
-            .tiktok
-            .description = "Текст".to_owned();
-        let second = QueueItem {
-            path: "second.mp4".to_owned(),
-            status: QueueStatus::Running,
-            ..QueueItem::default()
-        };
-        let third = QueueItem {
-            path: "third.mp4".to_owned(),
-            status: QueueStatus::Idle,
-            ..QueueItem::default()
-        };
-        let mut queue = vec![first.clone(), second, third];
-
-        super::copy_video_settings_to_all(&mut queue, 0);
-
-        assert_eq!(queue[0].path, "first.mp4");
-        assert!(queue[0].status == QueueStatus::Done);
-        assert_eq!(queue[1].path, "second.mp4");
-        assert!(queue[1].status == QueueStatus::Running);
-        assert_eq!(queue[2].path, "third.mp4");
-        assert!(queue[2].status == QueueStatus::Idle);
-        assert!(queue[1].settings == first.settings);
-        assert!(queue[2].settings == first.settings);
     }
 
     #[test]
@@ -5438,6 +6503,7 @@ mod tests {
             parts: 2,
             selected_part: 0,
             part_settings: vec![settings.clone(), settings],
+            subtitle_cues: Vec::new(),
             publish: Vec::new(),
             temp_output: false,
         };
@@ -5773,6 +6839,7 @@ mod tests {
             parts: 1,
             selected_part: 0,
             part_settings: vec![settings],
+            subtitle_cues: Vec::new(),
             publish: Vec::new(),
             temp_output: false,
         };
@@ -5892,6 +6959,7 @@ mod tests {
             parts: 1,
             selected_part: 0,
             part_settings: vec![settings],
+            subtitle_cues: Vec::new(),
             publish: Vec::new(),
             temp_output: false,
         };
@@ -6030,6 +7098,7 @@ mod tests {
             parts: 1,
             selected_part: 0,
             part_settings: vec![settings],
+            subtitle_cues: Vec::new(),
             publish: Vec::new(),
             temp_output: false,
         };
@@ -6153,6 +7222,7 @@ mod tests {
             parts: 1,
             selected_part: 0,
             part_settings: vec![settings],
+            subtitle_cues: Vec::new(),
             publish: Vec::new(),
             temp_output: false,
         };
@@ -6264,6 +7334,7 @@ mod tests {
             parts: 1,
             selected_part: 0,
             part_settings: vec![settings],
+            subtitle_cues: Vec::new(),
             publish: Vec::new(),
             temp_output: false,
         };

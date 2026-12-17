@@ -1,50 +1,34 @@
-//! Встроенные загрузчики TikTok и YouTube Shorts.
+//! Встроенные публикаторы TikTok и YouTube Shorts.
 //!
-//! Скрипты собраны в бинарник и при первом запуске публикации распаковываются
-//! в служебную папку приложения. Благодаря этому Video Studio не зависит от
-//! отдельных папок «TikTok Uploader» и «YouTube Shorts Uploader», а процессы
-//! Python запускаются через `pythonw.exe` — без окна командной строки.
+//! Python-скрипты лежат в `scripts/` и собираются в бинарник. При публикации
+//! они распаковываются в `%LOCALAPPDATA%\VideoStudio\uploaders` и запускаются
+//! через `pythonw.exe` без окна консоли. Снаружи скрипты отказываются
+//! работать: им нужен `VIDEO_STUDIO_INTERNAL=1` и JSON-задание в stdin,
+//! поэтому запустить их отдельно от приложения и что-то опубликовать нельзя.
 
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 
-const TIKTOK_FOLDER: &str = "TikTok Uploader";
-const YOUTUBE_FOLDER: &str = "YouTube Shorts Uploader";
+const TIKTOK: &str = "tiktok";
+const YOUTUBE: &str = "youtube";
 
-const TIKTOK_FILES: &[(&str, &str)] = &[
-    ("main.py", include_str!("../TikTok Uploader/main.py")),
-    (
-        "studio_uploader.py",
-        include_str!("../TikTok Uploader/studio_uploader.py"),
-    ),
-    (
-        "tiktok_login.py",
-        include_str!("../TikTok Uploader/tiktok_login.py"),
-    ),
-];
-
-const YOUTUBE_FILES: &[(&str, &str)] = &[
-    (
-        "main.py",
-        include_str!("../YouTube Shorts Uploader/main.py"),
-    ),
-    (
-        "youtube_uploader.py",
-        include_str!("../YouTube Shorts Uploader/youtube_uploader.py"),
-    ),
-];
-
-fn files_for(folder: &str) -> Option<&'static [(&'static str, &'static str)]> {
-    match folder {
-        TIKTOK_FOLDER => Some(TIKTOK_FILES),
-        YOUTUBE_FOLDER => Some(YOUTUBE_FILES),
+fn script_for(platform: &str) -> Option<(&'static str, &'static str)> {
+    match platform {
+        TIKTOK => Some((
+            "publish_tiktok.py",
+            include_str!("../scripts/publish_tiktok.py"),
+        )),
+        YOUTUBE => Some((
+            "publish_youtube.py",
+            include_str!("../scripts/publish_youtube.py"),
+        )),
         _ => None,
     }
 }
 
-/// Папка со встроенными загрузчиками: `%LOCALAPPDATA%\VideoStudio\uploaders`.
+/// Папка с распакованными публикаторами: `%LOCALAPPDATA%\VideoStudio\uploaders`.
 fn root() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -53,73 +37,36 @@ fn root() -> PathBuf {
         .join("uploaders")
 }
 
-/// Распаковывает скрипты загрузчика и возвращает папку для запуска.
-/// Содержимое обновляется, если встроенная версия отличается от файла на
-/// диске, поэтому обновление приложения подхватывает новые скрипты.
-pub fn prepare(folder: &str) -> Result<PathBuf, String> {
-    prepare_in(&root(), folder)
+/// Распаковывает встроенный скрипт публикатора и возвращает путь к нему.
+/// Файл обновляется, если встроенная версия отличается от версии на диске.
+pub fn prepare(platform: &str) -> Result<PathBuf, String> {
+    prepare_in(&root(), platform)
 }
 
-fn prepare_in(base: &Path, folder: &str) -> Result<PathBuf, String> {
-    let files =
-        files_for(folder).ok_or_else(|| format!("Неизвестный встроенный загрузчик: «{folder}»"))?;
-    let directory = base.join(folder);
-    fs::create_dir_all(&directory).map_err(|error| {
+fn prepare_in(base: &Path, platform: &str) -> Result<PathBuf, String> {
+    let (name, contents) =
+        script_for(platform).ok_or_else(|| format!("Неизвестный публикатор: «{platform}»"))?;
+    fs::create_dir_all(base).map_err(|error| {
         format!(
-            "Не удалось подготовить встроенный загрузчик «{folder}» ({}): {error}",
-            directory.display()
+            "Не удалось подготовить папку публикаторов ({}): {error}",
+            base.display()
         )
     })?;
-    for (name, contents) in files {
-        let path = directory.join(name);
-        let current = fs::read(&path).ok();
-        if current.as_deref() != Some(contents.as_bytes()) {
-            fs::write(&path, contents).map_err(|error| {
-                format!(
-                    "Не удалось записать встроенный загрузчик «{folder}» ({}): {error}",
-                    path.display()
-                )
-            })?;
-        }
+    let path = base.join(name);
+    if fs::read(&path).ok().as_deref() != Some(contents.as_bytes()) {
+        fs::write(&path, contents).map_err(|error| {
+            format!(
+                "Не удалось записать скрипт публикатора ({}): {error}",
+                path.display()
+            )
+        })?;
     }
-    if folder == TIKTOK_FOLDER {
-        copy_legacy_cookies(&directory);
-    }
-    Ok(directory)
+    Ok(path)
 }
 
-/// Переносит сохранённый вход TikTok из прежней папки загрузчика, чтобы
-/// после встраивания не пришлось входить в аккаунт заново.
-fn copy_legacy_cookies(destination: &Path) {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(executable) = std::env::current_exe() {
-        if let Some(parent) = executable.parent() {
-            roots.extend(parent.ancestors().map(Path::to_path_buf));
-        }
-    }
-    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        roots.push(PathBuf::from(local_app_data).join("TikTokUploader"));
-    }
-    for root in roots {
-        for source_dir in [
-            root.join(TIKTOK_FOLDER),
-            root.join("uploaders").join(TIKTOK_FOLDER),
-        ] {
-            for name in ["cookies.json", "cookies.txt"] {
-                let source = source_dir.join(name);
-                let target = destination.join(name);
-                if source.is_file() && !target.exists() {
-                    let _ = fs::copy(&source, &target);
-                }
-            }
-        }
-    }
-}
-
-/// Ищет `pythonw.exe` с установленным Playwright. Сначала используются
-/// виртуальные окружения прежних загрузчиков, затем системный Python.
-pub fn python(folder: &str) -> PathBuf {
+/// Ищет `pythonw.exe` с установленным Playwright: сначала окружения прежних
+/// загрузчиков, затем системный Python из `PATH`.
+pub fn python(platform: &str) -> PathBuf {
     if let Some(override_path) = std::env::var_os("VIDEO_STUDIO_PYTHONW") {
         let path = PathBuf::from(override_path);
         if path.is_file() {
@@ -129,9 +76,9 @@ pub fn python(folder: &str) -> PathBuf {
 
     let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     if let Some(base) = &local_app_data {
-        let app = match folder {
-            TIKTOK_FOLDER => "TikTokUploader",
-            YOUTUBE_FOLDER => "YouTubeShortsUploader",
+        let app = match platform {
+            TIKTOK => "TikTokUploader",
+            YOUTUBE => "YouTubeShortsUploader",
             _ => "VideoStudio",
         };
         for candidate in [
@@ -150,46 +97,23 @@ pub fn python(folder: &str) -> PathBuf {
         }
     }
 
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(executable) = std::env::current_exe() {
-        if let Some(parent) = executable.parent() {
-            roots.extend(parent.ancestors().map(Path::to_path_buf));
-        }
-    }
-    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    for root in roots {
-        for directory in [
-            root.join(folder),
-            root.join("uploaders").join(folder),
-            root.join("venv"),
-            root.join(".venv"),
-        ] {
-            let candidate = directory.join("Scripts").join("pythonw.exe");
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-
     PathBuf::from("pythonw")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{files_for, prepare_in, TIKTOK_FILES, YOUTUBE_FILES};
+    use super::{prepare_in, script_for, TIKTOK, YOUTUBE};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn bundles_both_uploaders_with_entry_points() {
-        assert!(TIKTOK_FILES
-            .iter()
-            .any(|(name, contents)| *name == "main.py" && !contents.is_empty()));
-        assert!(YOUTUBE_FILES
-            .iter()
-            .any(|(name, contents)| *name == "main.py" && !contents.is_empty()));
-        assert!(files_for("TikTok Uploader").is_some());
-        assert!(files_for("YouTube Shorts Uploader").is_some());
-        assert!(files_for("unknown").is_none());
+    fn bundles_both_publishers_as_single_files() {
+        let (tiktok_name, tiktok) = script_for(TIKTOK).unwrap();
+        let (youtube_name, youtube) = script_for(YOUTUBE).unwrap();
+        assert_eq!(tiktok_name, "publish_tiktok.py");
+        assert_eq!(youtube_name, "publish_youtube.py");
+        assert!(tiktok.contains("VIDEO_STUDIO_INTERNAL"));
+        assert!(youtube.contains("VIDEO_STUDIO_INTERNAL"));
+        assert!(script_for("unknown").is_none());
     }
 
     #[test]
@@ -200,15 +124,13 @@ mod tests {
             .as_nanos();
         let base =
             std::env::temp_dir().join(format!("vs-uploaders-{}-{stamp}", std::process::id()));
-        let directory = prepare_in(&base, "YouTube Shorts Uploader").unwrap();
-        assert!(directory.join("main.py").is_file());
-        assert!(directory.join("youtube_uploader.py").is_file());
+        let script = prepare_in(&base, YOUTUBE).unwrap();
+        assert_eq!(script.file_name().unwrap(), "publish_youtube.py");
 
-        let main = directory.join("main.py");
-        std::fs::write(&main, "broken").unwrap();
-        prepare_in(&base, "YouTube Shorts Uploader").unwrap();
-        let contents = std::fs::read_to_string(&main).unwrap();
-        assert!(contents.contains("def main"));
+        std::fs::write(&script, "broken").unwrap();
+        prepare_in(&base, YOUTUBE).unwrap();
+        let contents = std::fs::read_to_string(&script).unwrap();
+        assert!(contents.contains("def run_request"));
 
         let _ = std::fs::remove_dir_all(&base);
     }
