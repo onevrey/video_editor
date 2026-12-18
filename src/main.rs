@@ -160,6 +160,9 @@ struct PublicationSettings {
     enabled: bool,
     /// Общее превью для TikTok и YouTube Shorts (своё у каждой нарезки).
     preview: String,
+    /// Фон превью: как заполняется вертикальный кадр, если картинка
+    /// горизонтальная. Работает так же, как фон видео в «Обработке».
+    preview_background: BackgroundMode,
     tiktok: PlatformPublication,
     youtube: PlatformPublication,
 }
@@ -169,6 +172,7 @@ impl Default for PublicationSettings {
         Self {
             enabled: false,
             preview: String::new(),
+            preview_background: BackgroundMode::Blur,
             tiktok: PlatformPublication::default(),
             youtube: PlatformPublication::default(),
         }
@@ -196,6 +200,7 @@ impl PublicationSettings {
                 cookies: optional_path(&self.tiktok.cookies),
                 add_music: self.tiktok.add_music,
                 preview: preview.clone(),
+                preview_background: self.preview_background,
             });
         }
         if self.youtube.enabled {
@@ -206,6 +211,7 @@ impl PublicationSettings {
                 cookies: optional_path(&self.youtube.cookies),
                 add_music: false,
                 preview,
+                preview_background: self.preview_background,
             });
         }
         targets
@@ -250,6 +256,8 @@ struct PublishTarget {
     cookies: Option<PathBuf>,
     add_music: bool,
     preview: Option<PathBuf>,
+    /// Как собрать вертикальную обложку из горизонтальной картинки превью.
+    preview_background: BackgroundMode,
 }
 
 #[derive(Clone, Default)]
@@ -703,6 +711,8 @@ struct App {
     preview_request_id: u64,
     preview_menu_open: bool,
     preview_image_texture: Option<egui::TextureHandle>,
+    /// Горизонтальное превью с размытыми полосами сверху и снизу.
+    preview_image_blur_texture: Option<egui::TextureHandle>,
     preview_image_path: Option<PathBuf>,
 }
 
@@ -891,6 +901,7 @@ impl App {
             preview_request_id: 0,
             preview_menu_open: false,
             preview_image_texture: None,
+            preview_image_blur_texture: None,
             preview_image_path: None,
         };
         app.set_log_message(initial_message);
@@ -951,6 +962,7 @@ impl App {
         }
         self.preview_image_path = target.clone();
         self.preview_image_texture = None;
+        self.preview_image_blur_texture = None;
         let Some(path) = target else {
             return;
         };
@@ -966,6 +978,13 @@ impl App {
                     color_image,
                     egui::TextureOptions::LINEAR,
                 ));
+                if rgba.width() >= rgba.height() {
+                    self.preview_image_blur_texture = Some(ctx.load_texture(
+                        "publication-preview-blur",
+                        blurred_cover_image(&rgba),
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
             }
             Err(error) => {
                 self.set_log_message(format!(
@@ -3212,10 +3231,20 @@ impl App {
         section_title(ui, "", "Предпросмотр", "Вертикальный формат");
         let ctx = ui.ctx().clone();
         self.sync_preview_image_texture(&ctx);
+        ui.add_space(10.0);
+        ui.label(RichText::new("Цвет фона превью").size(11.0).color(MUTED));
+        ui.horizontal_wrapped(|ui| {
+            let background = &mut self.current_part_mut().publication.preview_background;
+            selectable_chip(ui, background, BackgroundMode::Blur, "Размытие");
+            selectable_chip(ui, background, BackgroundMode::Black, "Чёрный");
+            selectable_chip(ui, background, BackgroundMode::Fullscreen, "Во весь экран");
+        });
         let part = self.current_part();
         ui.add_space(10.0);
         let content_width = ui.available_width();
-        let label_height = 16.0;
+        // Подписи над телефонами стоят выше самого поля: между ними и полем
+        // оставлен заметный отступ.
+        let label_height = 30.0;
         let preview_scale = 204.0 / 224.0;
         let phone_size = Vec2::new(128.0 * preview_scale, 224.0 * preview_scale);
         // Отступ телефонов от краёв тёмного поля одинаковый со всех сторон:
@@ -3242,7 +3271,7 @@ impl App {
             egui::Rect::from_center_size(egui::pos2(right_center_x, phone_center_y), phone_size);
         // Подписи центрируются по горизонтали: центр каждой находится ровно
         // над центром своего телефона.
-        let label_y = block.top() + label_height * 0.5;
+        let label_y = block.top() + 8.0;
         for (center_x, label) in [(left_center_x, "Вид видео"), (right_center_x, "Превью")]
         {
             ui.painter().text(
@@ -3447,11 +3476,15 @@ impl App {
             Color32::from_rgb(70, 75, 85),
         );
         // Правый телефон показывает выбранное превью или исходную заглушку.
+        // Фон превью работает так же, как фон видео: у горизонтальной
+        // картинки он размытый, чёрный или картинка обрезается во весь экран.
+        let cover_background = part.publication.preview_background;
         if let Some(texture) = self.preview_image_texture.as_ref() {
             let image_size = texture.size_vec2();
             let image_aspect = image_size.x / image_size.y;
             let preview_aspect = right_preview.width() / right_preview.height();
-            let uv = if image_aspect > preview_aspect {
+            let full_uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+            let fill_uv = if image_aspect > preview_aspect {
                 let visible_width = preview_aspect / image_aspect;
                 egui::Rect::from_min_max(
                     egui::pos2((1.0 - visible_width) * 0.5, 0.0),
@@ -3464,7 +3497,33 @@ impl App {
                     egui::pos2(1.0, (1.0 + visible_height) * 0.5),
                 )
             };
-            paint_clipped_texture(ui, texture, right_preview, uv, right_screen, 0.0);
+            let horizontal = image_size.x >= image_size.y;
+            match (horizontal, cover_background) {
+                (true, BackgroundMode::Blur) if self.preview_image_blur_texture.is_some() => {
+                    if let Some(blurred) = self.preview_image_blur_texture.as_ref() {
+                        paint_clipped_texture(
+                            ui,
+                            blurred,
+                            right_preview,
+                            full_uv,
+                            right_screen,
+                            0.0,
+                        );
+                    }
+                }
+                (true, BackgroundMode::Black) => {
+                    let fit_scale = (right_preview.width() / image_size.x)
+                        .min(right_preview.height() / image_size.y);
+                    let fitted = egui::Rect::from_center_size(
+                        right_preview.center(),
+                        image_size * fit_scale,
+                    );
+                    paint_clipped_texture(ui, texture, fitted, full_uv, right_screen, 0.0);
+                }
+                _ => {
+                    paint_clipped_texture(ui, texture, right_preview, fill_uv, right_screen, 0.0);
+                }
+            }
         } else {
             paint_phone_placeholder(ui, right_screen, preview_scale);
         }
@@ -4825,13 +4884,13 @@ fn run_qwen_preview_selection(
 /// Собирает вертикальное превью 1080×1920 из кадра исходного видео: эффект
 /// цвета фона нарезки во весь экран, без пользовательских надписей и других
 /// добавленных слоёв.
-fn build_generated_preview(
+fn compose_cover(
     source_frame: &Path,
-    settings: &PartSettings,
+    background: BackgroundMode,
     output: &Path,
 ) -> Result<(), String> {
     let (source_width, source_height) = probe_video_dimensions(source_frame)?;
-    let mut graph = background_filter(settings.background, source_width, source_height);
+    let mut graph = background_filter(background, source_width, source_height);
     graph.push_str("[v0]null[v];");
 
     let mut command = hidden_command("ffmpeg");
@@ -4990,7 +5049,11 @@ fn generate_qwen_preview(
             stamp,
             seq
         ));
-        build_generated_preview(source_frame, settings, &preview_path)?;
+        // Сохраняем сам кадр: фон (размытие, чёрный, во весь экран) применяется
+        // при показе и при публикации, поэтому его можно менять после
+        // генерации.
+        fs::copy(source_frame, &preview_path)
+            .map_err(|error| format!("Не удалось сохранить превью: {error}"))?;
         Ok(preview_path)
     })();
 
@@ -5835,7 +5898,24 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                     tx,
                     format!("Встраиваю превью в ролик: {}…", preview_path.display()),
                 );
-                match embed_preview_in_video(&final_path, &preview_path) {
+                // Горизонтальная картинка превью получает выбранный фон и
+                // становится вертикальной обложкой.
+                let cover_path = std::env::temp_dir().join(format!(
+                    "frame-studio-embed-cover-{}-{}.jpg",
+                    std::process::id(),
+                    PREVIEW_JOB_SEQ.fetch_add(1, Ordering::Relaxed)
+                ));
+                let cover_source = match compose_cover(
+                    &preview_path,
+                    settings.publication.preview_background,
+                    &cover_path,
+                ) {
+                    Ok(()) => cover_path.clone(),
+                    Err(_) => preview_path.clone(),
+                };
+                let embedded = embed_preview_in_video(&final_path, &cover_source);
+                let _ = fs::remove_file(&cover_path);
+                match embedded {
                     Ok(()) => log(tx, "Превью встроено в файл видео.".to_owned()),
                     Err(error) => log(
                         tx,
@@ -7134,6 +7214,87 @@ fn run_qwen_description(subtitles: &str, keywords: &str) -> Result<String, Strin
     Ok(trimmed)
 }
 
+/// Вертикальный кадр для показа в карточке: горизонтальная картинка по
+/// центру, сверху и снизу — её же размытые отражения (как фон «Размытие»).
+fn blurred_cover_image(source: &image::RgbaImage) -> egui::ColorImage {
+    use image::imageops::{self, FilterType};
+    let width = PREVIEW_FRAME_WIDTH as u32;
+    let height = PREVIEW_FRAME_HEIGHT as u32;
+    let small = if source.width() > width * 2 {
+        let scale = (width * 2) as f64 / source.width() as f64;
+        let target_height = ((source.height() as f64 * scale).round() as u32).max(1);
+        imageops::resize(source, width * 2, target_height, FilterType::Triangle)
+    } else {
+        source.clone()
+    };
+    let main_height = ((width as f64 * small.height() as f64 / small.width() as f64).round()
+        as u32)
+        .clamp(1, height - 1);
+    let main = imageops::resize(&small, width, main_height, FilterType::Triangle);
+    let top_height = (height - main_height) / 2;
+    let bottom_height = height - main_height - top_height;
+    let band = |band_height: u32| {
+        let scale =
+            (width as f64 / small.width() as f64).max(band_height as f64 / small.height() as f64);
+        let scaled_width = ((small.width() as f64 * scale).ceil() as u32).max(width);
+        let scaled_height = ((small.height() as f64 * scale).ceil() as u32).max(band_height);
+        let scaled = imageops::resize(&small, scaled_width, scaled_height, FilterType::Triangle);
+        let x = (scaled_width - width) / 2;
+        let y = (scaled_height - band_height) / 2;
+        let cropped = imageops::crop_imm(&scaled, x, y, width, band_height).to_image();
+        imageops::blur(&imageops::flip_vertical(&cropped), 6.0)
+    };
+    let mut canvas = image::RgbaImage::new(width, height);
+    if top_height > 0 {
+        imageops::overlay(&mut canvas, &band(top_height), 0, 0);
+    }
+    imageops::overlay(&mut canvas, &main, 0, top_height as i64);
+    if bottom_height > 0 {
+        imageops::overlay(
+            &mut canvas,
+            &band(bottom_height),
+            0,
+            (top_height + main_height) as i64,
+        );
+    }
+    egui::ColorImage::from_rgba_unmultiplied(
+        [PREVIEW_FRAME_WIDTH, PREVIEW_FRAME_HEIGHT],
+        canvas.as_raw(),
+    )
+}
+
+/// Временная вертикальная обложка, собранная из превью; удаляется сама.
+struct TempCover {
+    path: PathBuf,
+}
+
+impl TempCover {
+    fn prepare(target: &PublishTarget, tx: &Sender<WorkerMessage>) -> Option<Self> {
+        let source = target.preview.as_ref().filter(|path| path.is_file())?;
+        let seq = PREVIEW_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "frame-studio-cover-{}-{seq}.jpg",
+            std::process::id()
+        ));
+        match compose_cover(source, target.preview_background, &path) {
+            Ok(()) => Some(Self { path }),
+            Err(error) => {
+                log(
+                    tx,
+                    format!("Превью: не удалось собрать обложку ({error}), использую исходную картинку."),
+                );
+                None
+            }
+        }
+    }
+}
+
+impl Drop for TempCover {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 /// Собирает JSON-задание для встроенного публикатора.
 fn uploader_payload(platform: UploadPlatform, video: &Path, target: &PublishTarget) -> String {
     let mut fields = vec![
@@ -7185,6 +7346,19 @@ fn run_uploader(
 ) -> Result<(), String> {
     let script = uploaders::prepare(platform.key())?;
     let python = uploaders::python(platform.key());
+    // Картинка превью превращается в вертикальную обложку с выбранным фоном.
+    let cover = TempCover::prepare(target, tx);
+    let prepared_target;
+    let target = match &cover {
+        Some(cover) => {
+            prepared_target = PublishTarget {
+                preview: Some(cover.path.clone()),
+                ..target.clone()
+            };
+            &prepared_target
+        }
+        None => target,
+    };
     let payload = uploader_payload(platform, video, target);
     let mut command = hidden_command(python.to_string_lossy().as_ref());
     command
@@ -7819,6 +7993,52 @@ mod tests {
     }
 
     #[test]
+    fn blurred_cover_is_vertical_with_the_picture_in_the_middle() {
+        let source = image::RgbaImage::from_pixel(320, 180, image::Rgba([200, 30, 30, 255]));
+        let cover = super::blurred_cover_image(&source);
+        assert_eq!(
+            cover.size,
+            [super::PREVIEW_FRAME_WIDTH, super::PREVIEW_FRAME_HEIGHT]
+        );
+        let middle = cover.pixels[(super::PREVIEW_FRAME_HEIGHT / 2) * super::PREVIEW_FRAME_WIDTH
+            + super::PREVIEW_FRAME_WIDTH / 2];
+        assert_eq!(middle.to_array(), [200, 30, 30, 255]);
+        // Сверху и снизу — размытое продолжение той же картинки, не пустота.
+        let top = cover.pixels[super::PREVIEW_FRAME_WIDTH * 5 + 100];
+        assert!(top.a() == 255 && top.r() > 100);
+    }
+
+    #[test]
+    #[ignore = "требует установленный FFmpeg"]
+    fn composes_vertical_cover_for_every_background() {
+        let dir = std::env::temp_dir().join(format!("vs-cover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("wide.jpg");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=640x360:rate=1:duration=1")
+            .args(["-frames:v", "1"])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        for mode in [
+            BackgroundMode::Blur,
+            BackgroundMode::Black,
+            BackgroundMode::Fullscreen,
+        ] {
+            let output = dir.join(format!("{}.jpg", super::background_label(mode)));
+            super::compose_cover(&source, mode, &output).unwrap();
+            assert_eq!(
+                super::probe_video_dimensions(&output).unwrap(),
+                (1080, 1920)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn selects_the_shared_preview_only_when_the_file_exists() {
         let dir = std::env::temp_dir().join(format!("vs-preview-selection-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -7872,6 +8092,7 @@ mod tests {
             cookies: None,
             add_music: false,
             preview: Some(preview.clone()),
+            preview_background: BackgroundMode::Blur,
         };
         let json = super::uploader_payload(UploadPlatform::TikTok, video, &target);
         let expected = format!(
