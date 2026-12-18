@@ -4794,73 +4794,17 @@ fn run_qwen_preview_selection(
     }
 }
 
-/// Собирает вертикальное превью 1080×1920 из выбранного кадра: фон по
-/// настройкам нарезки и пользовательские надписи (заголовок, подвал, центр).
+/// Собирает вертикальное превью 1080×1920 из кадра исходного видео: эффект
+/// цвета фона нарезки во весь экран, без пользовательских надписей и других
+/// добавленных слоёв.
 fn build_generated_preview(
     source_frame: &Path,
     settings: &PartSettings,
-    workspace: &Path,
     output: &Path,
 ) -> Result<(), String> {
     let (source_width, source_height) = probe_video_dimensions(source_frame)?;
     let mut graph = background_filter(settings.background, source_width, source_height);
-    let mut current = "v0";
-    let mut text_filters = Vec::new();
-
-    let header = settings.header.trim();
-    let footer = settings.footer.trim();
-    let center = settings.center.trim();
-    if !header.is_empty() || !footer.is_empty() || !center.is_empty() {
-        let font_file = workspace.join("Rubik.ttf");
-        fs::write(&font_file, include_bytes!("../assets/Rubik.ttf"))
-            .map_err(|error| format!("Не удалось подготовить шрифт Rubik для превью: {error}"))?;
-        let font_path = escape_filter_path(&font_file);
-        let color = color_to_ffmpeg(settings.text_color);
-        let border_color = color_to_ffmpeg(settings.text_outline_color);
-        let border_width = if settings.text_outline { "3" } else { "0" };
-        if !header.is_empty() {
-            push_header_filters(
-                &mut text_filters,
-                header,
-                &font_path,
-                &color,
-                &border_color,
-                border_width,
-                workspace,
-            )?;
-        }
-        if !footer.is_empty() {
-            push_footer_filters(
-                &mut text_filters,
-                footer,
-                &font_path,
-                &color,
-                &border_color,
-                border_width,
-                1922.0,
-                workspace,
-            )?;
-        }
-        if !center.is_empty() {
-            push_center_filters(
-                &mut text_filters,
-                center,
-                &font_path,
-                &color,
-                &border_color,
-                border_width,
-                workspace,
-            )?;
-        }
-    }
-
-    if !text_filters.is_empty() {
-        graph.push_str(&format!("[{current}]{}[v1];", text_filters.join(",")));
-        current = "v1";
-    }
-    if current != "v" {
-        graph.push_str(&format!("[{current}]null[v];"));
-    }
+    graph.push_str("[v0]null[v];");
 
     let mut command = hidden_command("ffmpeg");
     command
@@ -4885,11 +4829,13 @@ fn build_generated_preview(
     Ok(())
 }
 
-/// Генерирует превью локально: 10 случайных кадров исходного видео, выбор
-/// лучшего через Qwen3-VL, затем сборка вертикального превью с надписями.
+/// Генерирует превью локально: 10 случайных кадров из открытой нарезки
+/// исходного видео, выбор лучшего через Qwen3-VL, затем сборка вертикального
+/// превью без пользовательских надписей.
 fn generate_qwen_preview(
     input: &Path,
     settings: &PartSettings,
+    segments_total: usize,
     tx: &Sender<WorkerMessage>,
 ) -> Result<PathBuf, String> {
     if !input.is_file() {
@@ -4899,6 +4845,9 @@ fn generate_qwen_preview(
     if !duration.is_finite() || duration < 0.0 {
         return Err("FFprobe вернул некорректную длительность исходного видео".to_owned());
     }
+    // Отрезок исходного видео, который занимает открытая нарезка: кадры для
+    // превью берём только из него, и готовое превью принадлежит этой нарезке.
+    let (range_start, range_length) = segment_range(duration, settings.slot, segments_total);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -4918,10 +4867,12 @@ fn generate_qwen_preview(
         log(
             tx,
             format!(
-                "Превью: извлекаю {PREVIEW_CANDIDATE_COUNT} случайных кадров из исходного видео…"
+                "Превью: извлекаю {PREVIEW_CANDIDATE_COUNT} случайных кадров из нарезки {} исходного видео…",
+                settings.slot + 1
             ),
         );
-        let max_timestamp = (duration - 0.05).max(0.0);
+        // Кадры-кандидаты берём только внутри отрезка открытой нарезки.
+        let slice_span = (range_length - 0.05).max(0.0);
         let now_nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -4932,18 +4883,18 @@ fn generate_qwen_preview(
 
         let mut candidates: Vec<(f64, PathBuf)> = Vec::with_capacity(PREVIEW_CANDIDATE_COUNT);
         for index in 0..PREVIEW_CANDIDATE_COUNT {
-            let timestamp = if max_timestamp > 0.0 {
-                preview_random_fraction(&mut rng_state) * max_timestamp
+            let timestamp = if slice_span > 0.0 {
+                range_start + preview_random_fraction(&mut rng_state) * slice_span
             } else {
-                0.0
+                range_start
             };
             let candidate_path = workspace.join(format!("candidate_{:02}.jpg", index + 1));
             let extracted = match extract_preview_candidate_frame(input, timestamp, &candidate_path)
             {
                 Ok(()) => Ok(timestamp),
-                Err(first_error) if timestamp > 0.0 => {
-                    match extract_preview_candidate_frame(input, 0.0, &candidate_path) {
-                        Ok(()) => Ok(0.0),
+                Err(first_error) if timestamp > range_start => {
+                    match extract_preview_candidate_frame(input, range_start, &candidate_path) {
+                        Ok(()) => Ok(range_start),
                         Err(_) => Err(first_error),
                     }
                 }
@@ -5011,7 +4962,7 @@ fn generate_qwen_preview(
             stamp,
             seq
         ));
-        build_generated_preview(source_frame, settings, &workspace, &preview_path)?;
+        build_generated_preview(source_frame, settings, &preview_path)?;
         Ok(preview_path)
     })();
 
