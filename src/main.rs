@@ -3221,6 +3221,8 @@ impl App {
             egui::Rect::from_center_size(egui::pos2(left_center_x, phone_center_y), phone_size);
         let right_preview =
             egui::Rect::from_center_size(egui::pos2(right_center_x, phone_center_y), phone_size);
+        // Подписи центрируются по горизонтали: центр каждой находится ровно
+        // над центром своего телефона.
         let label_y = block.top() + label_height * 0.5;
         for (center_x, label) in [(left_center_x, "Вид видео"), (right_center_x, "Превью")]
         {
@@ -3893,7 +3895,14 @@ impl eframe::App for App {
                         );
                     });
             });
-        if self.running || self.preview_loading || self.description_generating.is_some() {
+        // Во время фоновой генерации превью продолжаем перерисовываться: без
+        // этого готовое превью и строки журнала появятся на экране только
+        // после следующего события ввода, например движения мыши.
+        if self.running
+            || self.preview_loading
+            || self.preview_generating
+            || self.description_generating.is_some()
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         if self
