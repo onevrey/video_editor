@@ -309,11 +309,10 @@ struct PartSettings {
     /// отрезков. Он закреплён за нарезкой и не меняется, когда соседние
     /// нарезки обработаны и убраны из списка.
     slot: usize,
-    /// Медиафайлы нарезки (кроме исходного видео, он общий для ролика).
+    /// Медиафайлы нарезки. Исходное видео и источник субтитров общие для
+    /// всех нарезок ролика и хранятся в настройках ролика.
     banner_path: String,
     output_folder: String,
-    /// Источник субтитров нарезки: извлекается или загружается один раз.
-    subtitle_source: SubtitleSourceSettings,
     background: BackgroundMode,
     banner_mode: BannerMode,
     banner_remove_green: bool,
@@ -340,7 +339,6 @@ impl Default for PartSettings {
             slot: 0,
             banner_path: String::new(),
             output_folder: String::new(),
-            subtitle_source: SubtitleSourceSettings::default(),
             background: BackgroundMode::Blur,
             banner_mode: BannerMode::LoopBottom,
             banner_remove_green: false,
@@ -573,6 +571,9 @@ struct VideoSettings {
     processing_expanded: bool,
     part_settings: Vec<PartSettings>,
     selected_part: usize,
+    /// Источник субтитров общий для всех нарезок ролика: извлекается или
+    /// загружается один раз, и изменение действует на все нарезки.
+    subtitle_source: SubtitleSourceSettings,
 }
 
 impl Default for VideoSettings {
@@ -583,6 +584,7 @@ impl Default for VideoSettings {
             processing_expanded: false,
             part_settings: vec![PartSettings::default()],
             selected_part: 0,
+            subtitle_source: SubtitleSourceSettings::default(),
         }
     }
 }
@@ -631,6 +633,7 @@ struct App {
     segments_total: usize,
     part_settings: Vec<PartSettings>,
     selected_part: usize,
+    subtitle_source: SubtitleSourceSettings,
     /// Загруженные/извлечённые субтитры: для каждого ролика хранятся все
     /// выбранные источники (модель/файл), чтобы повторно их не загружать.
     subtitle_states: HashMap<u64, HashMap<SubtitleRequest, SubtitleState>>,
@@ -810,6 +813,7 @@ impl App {
             segments_total: 1,
             part_settings: vec![PartSettings::default()],
             selected_part: 0,
+            subtitle_source: SubtitleSourceSettings::default(),
             subtitle_states: HashMap::new(),
             running: false,
             running_item: None,
@@ -922,7 +926,7 @@ impl App {
         };
         let item_id = item.id;
         let video_path = item.path.trim().to_owned();
-        let Some(request) = self.current_part().subtitle_source.request(&video_path) else {
+        let Some(request) = self.subtitle_source.request(&video_path) else {
             return;
         };
         if let Some(states) = self.subtitle_states.get_mut(&item_id) {
@@ -966,9 +970,7 @@ impl App {
     /// Текущий запрос на загрузку субтитров, если источник выбран и видео есть.
     fn current_subtitle_request(&self) -> Option<SubtitleRequest> {
         let item = self.queue.get(self.selected_video_index())?;
-        self.current_part()
-            .subtitle_source
-            .request(item.path.trim())
+        self.subtitle_source.request(item.path.trim())
     }
 
     /// Состояние субтитров, соответствующее текущему источнику и видео.
@@ -999,11 +1001,11 @@ impl App {
             self.zalipalka_built = None;
         }
         if !self.selected_subtitles_ready() {
-            // Источник субтитров у каждой нарезки свой, поэтому сбрасываем
-            // только показ субтитров и цензуру выбранной нарезки.
-            let part = self.current_part_mut();
-            part.use_subtitles = false;
-            part.censor = false;
+            // Источник субтитров общий для всех нарезок ролика.
+            for settings in &mut self.part_settings {
+                settings.use_subtitles = false;
+                settings.censor = false;
+            }
         }
     }
 
@@ -1025,6 +1027,7 @@ impl App {
         settings.processing_expanded = self.processing_expanded;
         settings.selected_part = self.selected_part;
         settings.part_settings = self.part_settings.clone();
+        settings.subtitle_source = self.subtitle_source.clone();
     }
 
     /// Загружает настройки ролика очереди в интерфейс.
@@ -1034,6 +1037,7 @@ impl App {
         self.segments_total = settings.segments_total.max(self.parts);
         self.processing_expanded = settings.processing_expanded;
         self.part_settings = settings.part_settings;
+        self.subtitle_source = settings.subtitle_source;
         self.sync_part_settings();
         self.selected_part = settings
             .selected_part
@@ -1080,15 +1084,12 @@ impl App {
         if self.part_settings.is_empty() {
             self.part_settings.push(PartSettings::default());
         }
-        let template = self.part_settings[self.part_settings.len() - 1].clone();
         while self.part_settings.len() < self.parts {
+            // Новая нарезка начинается с нулевых настроек, а не копирует
+            // предыдущую. Общими остаются только исходное видео и источник
+            // субтитров ролика (они хранятся в настройках ролика).
             let part_index = self.part_settings.len();
-            let mut settings = template.clone();
-            settings.slot = part_index;
-            settings.zalipalki.selected_run = 0;
-            for (run_index, run) in settings.zalipalki.runs.iter_mut().enumerate() {
-                run.seed = zalipalki::run_seed(run.kind, part_index, run_index);
-            }
+            let settings = new_part_settings(part_index);
             self.part_settings.push(settings);
         }
         self.selected_part = self.selected_part.min(self.parts - 1);
@@ -1299,7 +1300,7 @@ impl App {
                     self.load_banner_preview(path);
                 }
                 "subtitles" => {
-                    let source = &mut self.current_part_mut().subtitle_source;
+                    let source = &mut self.subtitle_source;
                     source.mode = SubtitleSourceMode::File;
                     source.file = path.to_string_lossy().into_owned();
                 }
@@ -1961,7 +1962,7 @@ impl App {
             ui,
             "",
             "Медиафайлы",
-            "Исходник, баннер, субтитры и папка экспорта",
+            "Исходник, субтитры, нарезки, папка экспорта и баннер",
         );
         ui.add_space(10.0);
         let (choose_video, video_path_changed) = path_input(
@@ -1991,55 +1992,8 @@ impl App {
         }
         ui.add_space(12.0);
         let source_available = self.source_video_selected();
-        if self.parts > 1 {
-            let part = self.current_part();
-            ui.label(
-                RichText::new(format!(
-                    "Нарезка {} из {}: папка экспорта, баннер и субтитры настраиваются для неё отдельно.",
-                    part.slot + 1,
-                    self.segments_total
-                ))
-                .size(10.0)
-                .color(MUTED),
-            );
-            ui.add_space(8.0);
-        }
-        if path_input(
-            ui,
-            "Папка экспорта",
-            &mut self.current_part_mut().output_folder,
-            "Выбрать папку…",
-            "Обзор",
-            source_available,
-        )
-        .0
-        {
-            self.choose_folder();
-        }
-        ui.add_space(12.0);
-        let (choose_banner, banner_path_changed) = path_input(
-            ui,
-            "Баннер",
-            &mut self.current_part_mut().banner_path,
-            "Добавить баннер…",
-            "Обзор",
-            source_available,
-        );
-        if choose_banner {
-            self.choose_file("banner");
-        } else if banner_path_changed {
-            let path = self.current_part().banner_path.trim().to_owned();
-            if path.is_empty() {
-                self.clear_banner_preview();
-            } else if Path::new(&path).is_file() {
-                self.load_banner_preview(PathBuf::from(path));
-            } else {
-                self.clear_banner_preview();
-            }
-        }
-        ui.add_space(12.0);
         let mut choose_subtitles = false;
-        let source = &mut self.current_part_mut().subtitle_source;
+        let source = &mut self.subtitle_source;
         ui.add_enabled_ui(source_available, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Субтитры").size(11.0).color(MUTED));
@@ -2099,6 +2053,42 @@ impl App {
         });
         if choose_subtitles {
             self.choose_file("subtitles");
+        }
+        ui.add_space(4.0);
+        self.draw_part_selector(ui);
+        ui.add_space(8.0);
+        if path_input(
+            ui,
+            "Папка экспорта",
+            &mut self.current_part_mut().output_folder,
+            "Выбрать папку…",
+            "Обзор",
+            source_available,
+        )
+        .0
+        {
+            self.choose_folder();
+        }
+        ui.add_space(12.0);
+        let (choose_banner, banner_path_changed) = path_input(
+            ui,
+            "Баннер",
+            &mut self.current_part_mut().banner_path,
+            "Добавить баннер…",
+            "Обзор",
+            source_available,
+        );
+        if choose_banner {
+            self.choose_file("banner");
+        } else if banner_path_changed {
+            let path = self.current_part().banner_path.trim().to_owned();
+            if path.is_empty() {
+                self.clear_banner_preview();
+            } else if Path::new(&path).is_file() {
+                self.load_banner_preview(PathBuf::from(path));
+            } else {
+                self.clear_banner_preview();
+            }
         }
     }
 
@@ -2346,7 +2336,6 @@ impl App {
         }
 
         ui.add_space(8.0);
-        self.draw_part_selector(ui);
 
         let has_banner = Path::new(self.current_part().banner_path.trim()).is_file();
         let subtitles_ready = source_available && self.selected_subtitles_ready();
@@ -2477,7 +2466,7 @@ impl App {
             );
         });
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Надпись").size(11.0).color(MUTED));
+            ui.label(RichText::new("Середина").size(11.0).color(MUTED));
             ui.add(
                 egui::TextEdit::singleline(&mut part.center)
                     .char_limit(CENTER_TEXT_LIMIT)
@@ -2904,7 +2893,7 @@ impl App {
             }
             if ui
                 .add_enabled(
-                    self.parts < MAX_PARTS,
+                    self.parts < MAX_PARTS && self.source_video_selected(),
                     egui::Button::new(RichText::new("+").size(11.0).color(INPUT_TEXT).strong())
                         .fill(Color32::WHITE)
                         .min_size(Vec2::new(QUEUE_TAB_WIDTH, QUEUE_TAB_HEIGHT))
@@ -3351,6 +3340,16 @@ impl App {
             self.log_message = compact_log_message(&format!("Ошибка записи app.log: {error}"));
         }
     }
+}
+
+/// Настройки новой нарезки: все нулевые, отрезок — по её номеру.
+fn new_part_settings(part_index: usize) -> PartSettings {
+    let mut settings = PartSettings::default();
+    settings.slot = part_index;
+    for (run_index, run) in settings.zalipalki.runs.iter_mut().enumerate() {
+        run.seed = zalipalki::run_seed(run.kind, part_index, run_index);
+    }
+    settings
 }
 
 /// Что убрано из очереди после успешной обработки.
@@ -6487,9 +6486,9 @@ mod tests {
     use super::{
         centered_banner_preview_rect, clip_cues, color_to_ffmpeg, compact_log_message,
         extracted_subtitle_path, fitted_banner_output_size, fitted_banner_preview_rect,
-        footer_bottom_y, is_still_image, lowercase_first_character, parse_ass_cues, parse_srt_cues,
-        plan_zalipalka_runs, push_center_filters, queue_job, queue_progress,
-        read_subtitle_file_state, remove_extracted_subtitles, remove_processed,
+        footer_bottom_y, is_still_image, lowercase_first_character, new_part_settings,
+        parse_ass_cues, parse_srt_cues, plan_zalipalka_runs, push_center_filters, queue_job,
+        queue_progress, read_subtitle_file_state, remove_extracted_subtitles, remove_processed,
         retain_recent_log_lines, segment_range, subtitle_file_stamp, subtitle_line_baseline,
         wrap_preview_text, wrap_subtitle_text, zalipalka_preview_rect, BackgroundMode, JobConfig,
         PartSettings, ProcessedRemoval, PublishVisibility, QueueItem, SubtitleCue, SubtitleRequest,
@@ -6515,6 +6514,53 @@ mod tests {
             })
             .collect();
         item
+    }
+
+    #[test]
+    fn new_parts_start_with_default_settings() {
+        let mut used = PartSettings {
+            header: "заголовок".to_owned(),
+            banner_path: "banner.mp4".to_owned(),
+            output_folder: "C:/export".to_owned(),
+            speed: 3.0,
+            use_subtitles: true,
+            ..PartSettings::default()
+        };
+        used.publication.enabled = true;
+        let fresh = new_part_settings(2);
+        assert_eq!(fresh.slot, 2);
+        assert!(fresh.header.is_empty());
+        assert!(fresh.banner_path.is_empty());
+        assert!(fresh.output_folder.is_empty());
+        assert!(!fresh.use_subtitles);
+        assert!(!fresh.publication.enabled);
+        assert_eq!(fresh.speed, PartSettings::default().speed);
+        let same_but_slot = PartSettings {
+            slot: 2,
+            ..PartSettings::default()
+        };
+        assert!(fresh.banner_mode == same_but_slot.banner_mode);
+        assert!(used != fresh);
+    }
+
+    #[test]
+    fn subtitle_source_is_shared_by_all_parts_of_a_video() {
+        let mut item = item_with_parts(&[0, 1, 2], 3);
+        item.settings.subtitle_source.mode = SubtitleSourceMode::GigaAm;
+        item.settings.subtitle_source.gigaam_model = RECOMMENDED_GIGAAM_MODEL.to_owned();
+        // Источник хранится в настройках ролика, а не нарезки, поэтому
+        // убирание нарезки его не затрагивает.
+        let id = item.id;
+        let mut queue = vec![item];
+        remove_processed(&mut queue, id, 0);
+        assert_eq!(
+            queue[0].settings.subtitle_source.mode,
+            SubtitleSourceMode::GigaAm
+        );
+        assert_eq!(
+            queue[0].settings.subtitle_source.gigaam_model,
+            RECOMMENDED_GIGAAM_MODEL
+        );
     }
 
     #[test]
