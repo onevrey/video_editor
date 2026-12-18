@@ -643,6 +643,9 @@ struct ZalipalkaGif {
 }
 
 struct App {
+    /// Контекст egui: фоновые потоки будят им интерфейс сразу после отправки
+    /// результата, иначе он появится на экране только при следующем вводе.
+    egui_ctx: egui::Context,
     /// Очередь роликов: каждый элемент обрабатывается по порядку.
     queue: Vec<QueueItem>,
     selected_video: usize,
@@ -820,10 +823,12 @@ impl App {
         let (zalipalka_gif_sender, zalipalka_gif_receiver) = mpsc::channel();
         for (index, preset) in zalipalki::PRESETS.iter().enumerate() {
             let sender = zalipalka_gif_sender.clone();
+            let repaint = cc.egui_ctx.clone();
             let kind = preset.kind;
             thread::spawn(move || {
                 let frames = zalipalki::decode_gif(kind, ZALIPALKA_GIF_SIZE).unwrap_or_default();
                 let _ = sender.send((index, frames));
+                repaint.request_repaint();
             });
         }
         let default_kind = ZalipalkaKind::Dome;
@@ -865,6 +870,7 @@ impl App {
             last_viewport_offset: Vec2::ZERO,
             last_viewport_origin: egui::Pos2::ZERO,
             receiver: Some(receiver),
+            egui_ctx: cc.egui_ctx.clone(),
             sender,
             zalipalka_sim,
             zalipalka_renderer,
@@ -1049,6 +1055,7 @@ impl App {
             "Генерирую превью: беру 10 случайных кадров из выбранной нарезки исходного видео, Qwen3-VL выбирает лучший…".to_owned(),
         );
         let tx = self.sender.clone();
+        let repaint = self.egui_ctx.clone();
         thread::spawn(move || {
             let result = generate_qwen_preview(&input, &part, segments_total, &tx);
             let _ = tx.send(WorkerMessage::PreviewImageReady {
@@ -1057,6 +1064,7 @@ impl App {
                 part_index,
                 result,
             });
+            repaint.request_repaint();
         });
     }
 
@@ -1125,6 +1133,7 @@ impl App {
         }
         states.insert(request.clone(), SubtitleState::Loading);
         let tx = self.sender.clone();
+        let repaint = self.egui_ctx.clone();
         thread::spawn(move || {
             let result = load_subtitles(&request, &tx);
             let _ = tx.send(WorkerMessage::SubtitlesReady {
@@ -1132,6 +1141,7 @@ impl App {
                 request,
                 result,
             });
+            repaint.request_repaint();
         });
     }
 
@@ -1509,9 +1519,11 @@ impl App {
         self.begin_preview_loading();
         let generation = self.preview_generation;
         let tx = self.sender.clone();
+        let repaint = self.egui_ctx.clone();
         thread::spawn(move || {
             let result = extract_preview_frame(&path);
             let _ = tx.send(WorkerMessage::PreviewReady(generation, result));
+            repaint.request_repaint();
         });
     }
 
@@ -1565,9 +1577,11 @@ impl App {
         self.banner_source_size = None;
         let generation = self.banner_preview_generation;
         let tx = self.sender.clone();
+        let repaint = self.egui_ctx.clone();
         thread::spawn(move || {
             let result = extract_banner_preview_frame(&path);
             let _ = tx.send(WorkerMessage::BannerPreviewReady(generation, result));
+            repaint.request_repaint();
         });
     }
 
@@ -1715,6 +1729,7 @@ impl App {
             platform.label()
         ));
         let tx = self.sender.clone();
+        let repaint = self.egui_ctx.clone();
         thread::spawn(move || {
             let result = run_qwen_description(&subtitles, &keywords);
             let _ = tx.send(WorkerMessage::DescriptionReady {
@@ -1724,6 +1739,7 @@ impl App {
                 platform,
                 result,
             });
+            repaint.request_repaint();
         });
     }
 
@@ -1801,6 +1817,7 @@ impl App {
         self.progress = 0.0;
         self.set_log_message("Начинаю обработку выбранной нарезки.".to_owned());
         let tx = self.sender.clone();
+        let repaint = self.egui_ctx.clone();
         thread::spawn(move || {
             let _ = tx.send(WorkerMessage::ItemStarted(index));
             log(&tx, format!("Запуск: {}", config.input.display()));
@@ -1808,6 +1825,7 @@ impl App {
             let failed = usize::from(result.is_err());
             let _ = tx.send(WorkerMessage::ItemFinished(index, result));
             let _ = tx.send(WorkerMessage::QueueFinished { total: 1, failed });
+            repaint.request_repaint();
         });
     }
 
@@ -3198,7 +3216,12 @@ impl App {
         ui.add_space(10.0);
         let content_width = ui.available_width();
         let label_height = 16.0;
-        let panel_height = 218.0;
+        let preview_scale = 204.0 / 224.0;
+        let phone_size = Vec2::new(128.0 * preview_scale, 224.0 * preview_scale);
+        // Отступ телефонов от краёв тёмного поля одинаковый со всех сторон:
+        // сверху, снизу и по бокам. Высота поля подстраивается под него.
+        let inset = 10.0_f32.min(((content_width - phone_size.x * 2.0) * 0.5).max(0.0));
+        let panel_height = phone_size.y + inset * 2.0;
         let (block, _) = ui.allocate_exact_size(
             Vec2::new(content_width, label_height + panel_height),
             egui::Sense::hover(),
@@ -3209,11 +3232,7 @@ impl App {
         );
         ui.painter()
             .rect_filled(panel, 14.0, Color32::from_rgb(12, 14, 19));
-        let preview_scale = 204.0 / 224.0;
-        let phone_size = Vec2::new(128.0 * preview_scale, 224.0 * preview_scale);
-        // Два телефона прижаты к бокам тёмного поля с одинаковым отступом;
-        // ширина карточки при этом не меняется.
-        let side_inset = 10.0_f32.min(((content_width - phone_size.x * 2.0) * 0.5).max(0.0));
+        let side_inset = inset;
         let left_center_x = panel.left() + side_inset + phone_size.x * 0.5;
         let right_center_x = panel.right() - side_inset - phone_size.x * 0.5;
         let phone_center_y = panel.center().y;
@@ -7800,73 +7819,40 @@ mod tests {
     }
 
     #[test]
-    fn selects_existing_preview_by_enabled_platform_priority() {
+    fn selects_the_shared_preview_only_when_the_file_exists() {
         let dir = std::env::temp_dir().join(format!("vs-preview-selection-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let tiktok_file = dir.join("tiktok-preview.jpg");
-        let youtube_file = dir.join("youtube-preview.png");
+        let file = dir.join("preview.jpg");
         let missing = dir.join("missing-preview.jpg");
-        std::fs::write(&tiktok_file, b"tiktok").unwrap();
-        std::fs::write(&youtube_file, b"youtube").unwrap();
+        std::fs::write(&file, b"preview").unwrap();
 
         let mut settings = super::PublicationSettings::default();
-        settings.tiktok.preview = tiktok_file.to_string_lossy().into_owned();
-        settings.youtube.preview = youtube_file.to_string_lossy().into_owned();
-        // Включённых площадок нет — берётся первое существующее превью.
-        assert_eq!(
-            super::selected_preview_path(&settings),
-            Some(tiktok_file.clone())
-        );
-
-        // Включённый YouTube важнее выключенного TikTok.
-        settings.youtube.enabled = true;
-        assert_eq!(
-            super::selected_preview_path(&settings),
-            Some(youtube_file.clone())
-        );
-
-        // Включённый TikTok важнее YouTube.
-        settings.tiktok.enabled = true;
-        assert_eq!(
-            super::selected_preview_path(&settings),
-            Some(tiktok_file.clone())
-        );
-
-        // Несуществующий файл пропускается, затем срабатывает запасной вариант.
-        settings.youtube.enabled = true;
-        settings.youtube.preview = missing.to_string_lossy().into_owned();
-        settings.tiktok.enabled = false;
-        assert_eq!(
-            super::selected_preview_path(&settings),
-            Some(tiktok_file.clone())
-        );
-
-        settings.tiktok.preview = missing.to_string_lossy().into_owned();
+        assert_eq!(super::selected_preview_path(&settings), None);
+        settings.preview = file.to_string_lossy().into_owned();
+        assert_eq!(super::selected_preview_path(&settings), Some(file.clone()));
+        settings.preview = missing.to_string_lossy().into_owned();
         assert_eq!(super::selected_preview_path(&settings), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn publication_targets_carry_their_platform_preview() {
+    fn publication_targets_share_the_part_preview() {
         let mut settings = super::PublicationSettings::default();
         settings.enabled = true;
+        settings.preview = "C:/previews/shared.jpg".to_owned();
         settings.tiktok.enabled = true;
-        settings.tiktok.preview = "C:/previews/tiktok.jpg".to_owned();
         settings.youtube.enabled = true;
-        settings.youtube.preview = "C:/previews/youtube.png".to_owned();
 
         let targets = settings.targets();
         assert_eq!(targets.len(), 2);
-        assert_eq!(
-            targets[0].preview,
-            Some(std::path::PathBuf::from("C:/previews/tiktok.jpg"))
-        );
-        assert_eq!(
-            targets[1].preview,
-            Some(std::path::PathBuf::from("C:/previews/youtube.png"))
-        );
+        for target in &targets {
+            assert_eq!(
+                target.preview,
+                Some(std::path::PathBuf::from("C:/previews/shared.jpg"))
+            );
+        }
     }
 
     #[test]

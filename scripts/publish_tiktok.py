@@ -582,9 +582,9 @@ class TikTokPublisher:
         page.wait_for_timeout(500)
         page.keyboard.press("Escape")
 
-    def _find_cover_input(self):
+    def _find_cover_input(self, page=None):
         """Ищет скрытое поле выбора изображения обложки в редакторе TikTok."""
-        page = self._require_page()
+        page = page or self._require_page()
         selectors = (
             "[class*='CoverPicker'] input[type='file']",
             "[class*='ImageUpload'] input[type='file']",
@@ -636,6 +636,17 @@ class TikTokPublisher:
                             return element
                     except Exception:
                         continue
+                # «Изменить обложку» в TikTok Studio — подпись поверх миниатюры
+                # (обычный div, а не button), поэтому ищем и по тексту любого
+                # элемента.
+                texted = page.get_by_text(regex)
+                for index in range(min(texted.count(), 10)):
+                    element = texted.nth(index)
+                    try:
+                        if element.is_visible():
+                            return element
+                    except Exception:
+                        continue
             page.wait_for_timeout(300)
         return None
 
@@ -668,11 +679,11 @@ class TikTokPublisher:
             if file_input is None:
                 editor = self._find_visible_cover_control(
                     (
-                        r"^Edit cover$",
-                        r"^Change cover$",
-                        r"^Edit cover image$",
-                        r"^Изменить обложку$",
-                        r"^Изменить превью$",
+                        r"^\s*Edit cover",
+                        r"^\s*Change cover",
+                        r"^\s*Изменить обложк",
+                        r"^\s*Изменить превью",
+                        r"^\s*Выбрать обложк",
                     )
                 )
                 if editor is not None:
@@ -687,10 +698,11 @@ class TikTokPublisher:
             if file_input is None:
                 upload = self._find_visible_cover_control(
                     (
-                        r"^Upload cover$",
-                        r"^Upload cover image$",
-                        r"^Загрузить обложку$",
-                        r"^Загрузить превью$",
+                        r"^\s*Upload cover",
+                        r"^\s*Загрузить обложк",
+                        r"^\s*Загрузить превью",
+                        r"^\s*Upload\s*$",
+                        r"^\s*Загрузить\s*$",
                     )
                 )
                 if upload is not None:
