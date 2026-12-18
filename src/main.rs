@@ -2638,7 +2638,7 @@ impl App {
             toggle_chip(ui, &mut part.banner_remove_green, "Удалить зелёный фон");
         }
         ui.add_space(8.0);
-        ui.label(RichText::new("Цвет фона").size(11.0).color(MUTED));
+        ui.label(RichText::new("Цвет фона видео").size(11.0).color(MUTED));
         ui.horizontal_wrapped(|ui| {
             selectable_chip(ui, &mut part.background, BackgroundMode::Blur, "Размытие");
             selectable_chip(ui, &mut part.background, BackgroundMode::Black, "Чёрный");
@@ -3232,19 +3232,22 @@ impl App {
         let ctx = ui.ctx().clone();
         self.sync_preview_image_texture(&ctx);
         ui.add_space(10.0);
-        ui.label(RichText::new("Цвет фона превью").size(11.0).color(MUTED));
-        ui.horizontal_wrapped(|ui| {
-            let background = &mut self.current_part_mut().publication.preview_background;
-            selectable_chip(ui, background, BackgroundMode::Blur, "Размытие");
-            selectable_chip(ui, background, BackgroundMode::Black, "Чёрный");
-            selectable_chip(ui, background, BackgroundMode::Fullscreen, "Во весь экран");
+        // Фон превью можно выбрать, только когда превью загружено.
+        let preview_loaded = self.preview_image_texture.is_some();
+        ui.add_enabled_ui(preview_loaded, |ui| {
+            ui.label(RichText::new("Цвет фона превью").size(11.0).color(MUTED));
+            ui.horizontal_wrapped(|ui| {
+                let background = &mut self.current_part_mut().publication.preview_background;
+                selectable_chip(ui, background, BackgroundMode::Blur, "Размытие");
+                selectable_chip(ui, background, BackgroundMode::Black, "Чёрный");
+                selectable_chip(ui, background, BackgroundMode::Fullscreen, "Во весь экран");
+            });
         });
         let part = self.current_part();
         ui.add_space(10.0);
         let content_width = ui.available_width();
-        // Подписи над телефонами стоят выше самого поля: между ними и полем
-        // оставлен заметный отступ.
-        let label_height = 30.0;
+        // Подписи над телефонами стоят чуть выше самого поля.
+        let label_height = 22.0;
         let preview_scale = 204.0 / 224.0;
         let phone_size = Vec2::new(128.0 * preview_scale, 224.0 * preview_scale);
         // Отступ телефонов от краёв тёмного поля одинаковый со всех сторон:
