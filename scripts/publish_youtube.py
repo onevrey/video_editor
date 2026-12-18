@@ -521,6 +521,7 @@ class YouTubePublisher:
         title: str,
         description: str = "",
         visibility: str = "private",
+        preview_path: Path | None = None,
     ) -> str:
         if self._context is None:
             self.ensure_login()
@@ -548,6 +549,8 @@ class YouTubePublisher:
             self._wait_details(page)
 
             self._fill_details(page, title, description)
+            if preview_path is not None:
+                self._try_upload_thumbnail(page, preview_path)
             self._answer_questions(page)
             self._go_to_visibility(page)
             self._answer_questions(page)
@@ -820,6 +823,169 @@ class YouTubePublisher:
 
         page.keyboard.press("Tab")
         page.wait_for_timeout(500)
+
+    @staticmethod
+    def _find_thumbnail_input(page):
+        selectors = (
+            "input[type='file'][id*='thumb' i]",
+            "input[type='file'][name*='thumb' i]",
+            "ytcp-thumbnail-upload input[type='file']",
+            "[class*='thumbnail' i] input[type='file']",
+            "[id*='thumbnail' i] input[type='file']",
+            "input[type='file'][accept*='image']",
+        )
+        for selector in selectors:
+            locator = page.locator(selector)
+            for index in range(min(locator.count(), 8)):
+                element = locator.nth(index)
+                try:
+                    accept = (element.get_attribute("accept") or "").lower()
+                    if "video" in accept and "image" not in accept:
+                        continue
+                    return element
+                except Exception:
+                    continue
+        return None
+
+    def _find_thumbnail_control(self, page, timeout_ms: int = 3500):
+        patterns = (
+            r"^Upload thumbnail$",
+            r"^Change thumbnail$",
+            r"^Edit thumbnail$",
+            r"^Загрузить миниатюру$",
+            r"^Изменить миниатюру$",
+            r"^Загрузить обложку$",
+        )
+        selectors = (
+            "#select-thumbnail-button",
+            "ytcp-button#select-thumbnail-button",
+            "button[aria-label*='thumbnail' i]",
+            "button[aria-label*='миниатюр' i]",
+            "[class*='thumbnail' i] button",
+            "[id*='thumbnail' i] button",
+        )
+        deadline = time.time() + timeout_ms / 1000.0
+        while time.time() < deadline:
+            for selector in selectors:
+                locator = page.locator(selector)
+                for index in range(min(locator.count(), 6)):
+                    element = locator.nth(index)
+                    try:
+                        if element.is_visible() and element.is_enabled():
+                            return element
+                    except Exception:
+                        continue
+            for pattern in patterns:
+                regex = re.compile(pattern, re.I)
+                for selector in ("button", "[role='button']", "[aria-label]"):
+                    locator = page.locator(selector).filter(has_text=regex)
+                    for index in range(min(locator.count(), 8)):
+                        element = locator.nth(index)
+                        try:
+                            if element.is_visible() and element.is_enabled():
+                                return element
+                        except Exception:
+                            continue
+                    if selector == "[aria-label]":
+                        break
+                labelled = page.locator("button[aria-label], [role='button'][aria-label]")
+                for index in range(min(labelled.count(), 50)):
+                    element = labelled.nth(index)
+                    try:
+                        if not element.is_visible():
+                            continue
+                        label = element.get_attribute("aria-label") or ""
+                        if regex.search(label):
+                            return element
+                    except Exception:
+                        continue
+            page.wait_for_timeout(300)
+        return None
+
+    @staticmethod
+    def _confirm_thumbnail_dialog(page) -> None:
+        try:
+            dialogs = page.get_by_role("dialog")
+        except Exception:
+            return
+        for index in range(min(dialogs.count(), 4)):
+            dialog = dialogs.nth(index)
+            try:
+                if not dialog.is_visible():
+                    continue
+                text = dialog.inner_text(timeout=1000) or ""
+            except Exception:
+                continue
+            if not re.search(
+                r"thumbnail|миниатюр|обложк", text, re.I
+            ):
+                continue
+            for label in ("Done", "Save", "Apply", "Готово", "Сохранить", "Применить"):
+                try:
+                    button = dialog.get_by_role(
+                        "button", name=re.compile(rf"^{re.escape(label)}$", re.I)
+                    )
+                    for btn_index in range(min(button.count(), 4)):
+                        candidate = button.nth(btn_index)
+                        if candidate.is_visible() and candidate.is_enabled():
+                            candidate.click(timeout=5000)
+                            page.wait_for_timeout(1500)
+                            return
+                except Exception:
+                    continue
+
+    def _try_upload_thumbnail(self, page, preview_path: Path) -> None:
+        """Пытается загрузить превью-картинку; ошибка не должна валить публикацию."""
+        _log("[>] Загружаю превью (миниатюру) в YouTube Shorts...")
+        try:
+            file_input = self._find_thumbnail_input(page)
+            if file_input is None:
+                control = self._first_visible(
+                    page,
+                    (
+                        "#select-thumbnail-button",
+                        "ytcp-button#select-thumbnail-button",
+                    ),
+                )
+                if control is None:
+                    control = self._find_thumbnail_control(page)
+                if control is not None:
+                    try:
+                        control.scroll_into_view_if_needed(timeout=3000)
+                    except Exception:
+                        pass
+                    try:
+                        self._safe_click(control)
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(1500)
+                    file_input = self._find_thumbnail_input(page)
+                    if file_input is None and control is not None:
+                        # Некоторые версии Studio сразу открывают системный выбор файла.
+                        try:
+                            with page.expect_file_chooser(timeout=3500) as chooser_info:
+                                self._safe_click(control)
+                            chooser_info.value.set_files(str(preview_path))
+                            page.wait_for_timeout(2800)
+                            self._confirm_thumbnail_dialog(page)
+                            _log("[OK] Превью загружено в YouTube Shorts.")
+                            return
+                        except Exception:
+                            if page.is_closed():
+                                raise
+
+            if file_input is None:
+                _log(
+                    "[!] Не нашёл поле загрузки миниатюры в YouTube Studio — пропускаю превью."
+                )
+                return
+
+            file_input.set_input_files(str(preview_path))
+            page.wait_for_timeout(2800)
+            self._confirm_thumbnail_dialog(page)
+            _log("[OK] Превью загружено в YouTube Shorts.")
+        except Exception as error:
+            _log(f"[!] Не удалось загрузить превью в YouTube Shorts: {error}")
 
     def _go_to_visibility(self, page, timeout: int = 600) -> None:
         deadline = time.time() + timeout
@@ -1329,6 +1495,16 @@ def run_request(payload: dict) -> int:
     if visibility not in VISIBILITY_NAMES:
         visibility = "private"
 
+    preview_path: Path | None = None
+    raw_preview = str(payload.get("preview_image") or "").strip()
+    if raw_preview:
+        candidate = Path(raw_preview)
+        if candidate.is_file():
+            preview_path = candidate
+            _log(f"[i] Превью: {candidate}")
+        else:
+            _log(f"[!] Файл превью не найден, пропускаю: {candidate}")
+
     publisher = YouTubePublisher(
         data_dir=data_dir,
         logs_dir=logs_dir,
@@ -1342,6 +1518,7 @@ def run_request(payload: dict) -> int:
             title=title,
             description=description,
             visibility=visibility,
+            preview_path=preview_path,
         )
     except AuthError as error:
         print(str(error), file=sys.stderr, flush=True)

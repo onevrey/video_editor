@@ -286,6 +286,7 @@ class TikTokPublisher:
         description: str = "",
         visibility: str = "everyone",
         add_music: bool = False,
+        preview_path: Path | None = None,
     ) -> bool:
         if self._page is None:
             self._start()
@@ -331,6 +332,9 @@ class TikTokPublisher:
 
             if visibility != "everyone":
                 self._set_visibility(visibility)
+
+            if preview_path is not None:
+                self._try_upload_cover(preview_path)
 
             self._dismiss_onboarding()
 
@@ -577,6 +581,147 @@ class TikTokPublisher:
             page.keyboard.insert_text(description)
         page.wait_for_timeout(500)
         page.keyboard.press("Escape")
+
+    def _find_cover_input(self):
+        """Ищет скрытое поле выбора изображения обложки в редакторе TikTok."""
+        page = self._require_page()
+        selectors = (
+            "[class*='CoverPicker'] input[type='file']",
+            "[class*='ImageUpload'] input[type='file']",
+            "[data-e2e*='cover' i] input[type='file']",
+            "[aria-label*='cover' i] input[type='file']",
+            "input[type='file'][accept*='image']",
+        )
+        for selector in selectors:
+            locator = page.locator(selector)
+            for index in range(min(locator.count(), 8)):
+                element = locator.nth(index)
+                try:
+                    accept = (element.get_attribute("accept") or "").lower()
+                    if "video" in accept and "image" not in accept:
+                        continue
+                    return element
+                except Exception:
+                    continue
+        return None
+
+    def _find_visible_cover_control(self, patterns: tuple[str, ...], timeout_ms: int = 3500):
+        """Ищет видимую кнопку обложки по тексту или aria-label."""
+        page = self._require_page()
+        deadline = time.time() + timeout_ms / 1000.0
+        while time.time() < deadline:
+            for pattern in patterns:
+                regex = re.compile(pattern, re.I)
+                for selector in (
+                    "button",
+                    "[role='button']",
+                    "[data-e2e*='cover' i]",
+                ):
+                    locator = page.locator(selector).filter(has_text=regex)
+                    for index in range(min(locator.count(), 10)):
+                        element = locator.nth(index)
+                        try:
+                            if element.is_visible() and element.is_enabled():
+                                return element
+                        except Exception:
+                            continue
+                labelled = page.locator("[aria-label]")
+                for index in range(min(labelled.count(), 80)):
+                    element = labelled.nth(index)
+                    try:
+                        if not element.is_visible():
+                            continue
+                        label = element.get_attribute("aria-label") or ""
+                        if regex.search(label):
+                            return element
+                    except Exception:
+                        continue
+            page.wait_for_timeout(300)
+        return None
+
+    def _confirm_cover_editor(self, page) -> None:
+        """Подтверждает выбор обложки, если редактор показывает кнопку сохранения."""
+        for label in (
+            "Save",
+            "Done",
+            "Apply",
+            "Set cover",
+            "Confirm",
+            "Сохранить",
+            "Готово",
+            "Применить",
+        ):
+            try:
+                if self._click_visible_button((label,)):
+                    page.wait_for_timeout(1200)
+                    return
+            except Exception:
+                continue
+
+    def _try_upload_cover(self, preview_path: Path) -> None:
+        """Пытается загрузить превью как обложку; ошибка не должна валить публикацию."""
+        page = self._require_page()
+        _log("[>] Загружаю превью (обложку) в TikTok...")
+        try:
+            file_input = self._find_cover_input(page)
+            editor = None
+            if file_input is None:
+                editor = self._find_visible_cover_control(
+                    (
+                        r"^Edit cover$",
+                        r"^Change cover$",
+                        r"^Edit cover image$",
+                        r"^Изменить обложку$",
+                        r"^Изменить превью$",
+                    )
+                )
+                if editor is not None:
+                    try:
+                        editor.scroll_into_view_if_needed(timeout=3000)
+                    except Exception:
+                        pass
+                    editor.click(timeout=5000)
+                    page.wait_for_timeout(1500)
+                    file_input = self._find_cover_input(page)
+
+            if file_input is None:
+                upload = self._find_visible_cover_control(
+                    (
+                        r"^Upload cover$",
+                        r"^Upload cover image$",
+                        r"^Загрузить обложку$",
+                        r"^Загрузить превью$",
+                    )
+                )
+                if upload is not None:
+                    try:
+                        upload.scroll_into_view_if_needed(timeout=3000)
+                    except Exception:
+                        pass
+                    try:
+                        with page.expect_file_chooser(timeout=4500) as chooser_info:
+                            upload.click(timeout=5000)
+                        chooser_info.value.set_files(str(preview_path))
+                        page.wait_for_timeout(2200)
+                        self._confirm_cover_editor(page)
+                        _log("[OK] Превью загружено в TikTok.")
+                        return
+                    except Exception:
+                        if page.is_closed():
+                            raise
+                        page.wait_for_timeout(1000)
+                        file_input = self._find_cover_input(page)
+
+            if file_input is None:
+                _log("[!] Не нашёл поле загрузки обложки в TikTok — пропускаю превью.")
+                return
+
+            file_input.set_input_files(str(preview_path))
+            page.wait_for_timeout(2200)
+            self._confirm_cover_editor(page)
+            _log("[OK] Превью загружено в TikTok.")
+        except Exception as error:
+            _log(f"[!] Не удалось загрузить превью в TikTok: {error}")
 
     def _set_visibility(self, visibility: str) -> None:
         page = self._require_page()
@@ -944,6 +1089,16 @@ def run_request(payload: dict) -> int:
     if add_music:
         _log("[i] Музыка: рекомендованная TikTok")
 
+    preview_path: Path | None = None
+    raw_preview = str(payload.get("preview_image") or "").strip()
+    if raw_preview:
+        candidate = Path(raw_preview)
+        if candidate.is_file():
+            preview_path = candidate
+            _log(f"[i] Превью: {candidate}")
+        else:
+            _log(f"[!] Файл превью не найден, пропускаю: {candidate}")
+
     publisher = TikTokPublisher(
         cookies=cookies,
         logs_dir=logs_dir,
@@ -956,6 +1111,7 @@ def run_request(payload: dict) -> int:
             description=description,
             visibility=visibility,
             add_music=add_music,
+            preview_path=preview_path,
         )
     except AuthError as error:
         print(str(error), file=sys.stderr, flush=True)

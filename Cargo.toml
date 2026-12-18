@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 eframe = "0.29"
 rfd = "0.15"
-image = { version = "0.25", default-features = false, features = ["png", "gif"] }
+image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg", "webp", "bmp"] }
 
 [build-dependencies]
 winres = "0.1"

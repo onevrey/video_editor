@@ -70,6 +70,8 @@ const COLOR_PICKER_GAP: f32 = 17.0;
 const COLOR_PICKER_HEIGHT: f32 = 160.0;
 const PUBLICATION_DESCRIPTION_LIMIT: usize = 1000;
 const PUBLICATION_KEYWORDS_LIMIT: usize = 120;
+const PREVIEW_CANDIDATE_COUNT: usize = 10;
+const PREVIEW_CANDIDATE_WIDTH: u32 = 320;
 const BANNER_IMAGE_DISPLAY_SECS: f64 = 3.0;
 const BANNER_PAUSE_MAX_SECS: f64 = 30.0;
 const WHISPER_MODELS: [&str; 8] = [
@@ -89,6 +91,7 @@ const RECOMMENDED_GIGAAM_MODEL: &str = "v2_rnnt";
 const FAST_GIGAAM_MODEL: &str = "v2_ctc";
 static PUBLISH_JOB_SEQ: AtomicU64 = AtomicU64::new(0);
 static WORKSPACE_JOB_SEQ: AtomicU64 = AtomicU64::new(0);
+static PREVIEW_JOB_SEQ: AtomicU64 = AtomicU64::new(0);
 static QUEUE_ITEM_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct AppLogger {
@@ -137,6 +140,8 @@ struct PlatformPublication {
     keywords: String,
     /// Только для TikTok: добавить при публикации рекомендованную музыку.
     add_music: bool,
+    /// Путь к изображению превью (своё фото или сгенерированное локально).
+    preview: String,
 }
 
 impl Default for PlatformPublication {
@@ -148,6 +153,7 @@ impl Default for PlatformPublication {
             description: String::new(),
             keywords: String::new(),
             add_music: false,
+            preview: String::new(),
         }
     }
 }
@@ -188,6 +194,7 @@ impl PublicationSettings {
                 description: self.tiktok.description.trim().to_owned(),
                 cookies: optional_path(&self.tiktok.cookies),
                 add_music: self.tiktok.add_music,
+                preview: optional_path(&self.tiktok.preview),
             });
         }
         if self.youtube.enabled {
@@ -197,6 +204,7 @@ impl PublicationSettings {
                 description: self.youtube.description.trim().to_owned(),
                 cookies: optional_path(&self.youtube.cookies),
                 add_music: false,
+                preview: optional_path(&self.youtube.preview),
             });
         }
         targets
@@ -207,6 +215,14 @@ impl PublicationSettings {
 enum UploadPlatform {
     TikTok,
     YouTube,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PreviewUiAction {
+    ToggleMenu,
+    ChoosePhoto,
+    Generate,
+    Clear,
 }
 
 impl UploadPlatform {
@@ -232,6 +248,7 @@ struct PublishTarget {
     description: String,
     cookies: Option<PathBuf>,
     add_music: bool,
+    preview: Option<PathBuf>,
 }
 
 #[derive(Clone, Default)]
@@ -678,6 +695,11 @@ struct App {
     video_duration_secs: Option<f64>,
     description_generating: Option<UploadPlatform>,
     description_request_id: u64,
+    preview_generating: Option<UploadPlatform>,
+    preview_request_id: u64,
+    preview_menu: Option<UploadPlatform>,
+    preview_image_texture: Option<egui::TextureHandle>,
+    preview_image_path: Option<PathBuf>,
 }
 
 enum WorkerMessage {
@@ -699,6 +721,14 @@ enum WorkerMessage {
         part_index: usize,
         platform: UploadPlatform,
         result: Result<String, String>,
+    },
+    /// Фоновая генерация превью через Qwen завершилась.
+    PreviewImageReady {
+        request_id: u64,
+        item_id: u64,
+        part_index: usize,
+        platform: UploadPlatform,
+        result: Result<PathBuf, String>,
     },
     /// Очередь обработана полностью.
     QueueFinished {
@@ -851,6 +881,11 @@ impl App {
             video_duration_secs: None,
             description_generating: None,
             description_request_id: 0,
+            preview_generating: None,
+            preview_request_id: 0,
+            preview_menu: None,
+            preview_image_texture: None,
+            preview_image_path: None,
         };
         app.set_log_message(initial_message);
         app
@@ -890,6 +925,152 @@ impl App {
             .map(|item| item.path.trim())
             .unwrap_or("");
         !path.is_empty() && Path::new(path).is_file()
+    }
+
+    /// Путь превью, который сейчас показывается на правом телефоне и
+    /// встраивается в ролик: своя настройка выбранной нарезки.
+    fn current_publication_preview_path(&self) -> Option<PathBuf> {
+        selected_preview_path(&self.current_part().publication)
+    }
+
+    fn cancel_preview_generation(&mut self) {
+        self.preview_request_id = self.preview_request_id.wrapping_add(1);
+        self.preview_generating = None;
+    }
+
+    fn sync_preview_image_texture(&mut self, ctx: &egui::Context) {
+        let target = self.current_publication_preview_path();
+        if self.preview_image_path == target {
+            return;
+        }
+        self.preview_image_path = target.clone();
+        self.preview_image_texture = None;
+        let Some(path) = target else {
+            return;
+        };
+        match image::open(&path) {
+            Ok(image) => {
+                let rgba = image.to_rgba8();
+                let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                    [rgba.width() as usize, rgba.height() as usize],
+                    rgba.as_raw(),
+                );
+                self.preview_image_texture = Some(ctx.load_texture(
+                    "publication-preview",
+                    color_image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+            Err(error) => {
+                self.set_log_message(format!(
+                    "Не удалось открыть превью {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    fn toggle_preview_menu(&mut self, platform: UploadPlatform) {
+        if self.preview_menu == Some(platform) {
+            self.preview_menu = None;
+        } else {
+            self.preview_menu = Some(platform);
+        }
+    }
+
+    fn choose_preview_photo(&mut self, platform: UploadPlatform) {
+        self.preview_menu = None;
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Изображения", &["png", "jpg", "jpeg", "webp", "bmp"])
+            .pick_file()
+        else {
+            return;
+        };
+        let part_index = self
+            .selected_part
+            .min(self.part_settings.len().saturating_sub(1));
+        let Some(part) = self.part_settings.get_mut(part_index) else {
+            return;
+        };
+        set_platform_preview(
+            &mut part.publication,
+            platform,
+            path.to_string_lossy().into_owned(),
+        );
+        if self.preview_generating == Some(platform) {
+            self.cancel_preview_generation();
+        }
+        self.sync_current_video_settings();
+        self.set_log_message(format!(
+            "Превью для {} выбрано: {}",
+            platform.label(),
+            path.display()
+        ));
+    }
+
+    fn clear_preview(&mut self, platform: UploadPlatform) {
+        let part_index = self
+            .selected_part
+            .min(self.part_settings.len().saturating_sub(1));
+        if let Some(part) = self.part_settings.get_mut(part_index) {
+            set_platform_preview(&mut part.publication, platform, String::new());
+        }
+        if self.preview_generating == Some(platform) {
+            self.cancel_preview_generation();
+        }
+        self.preview_menu = None;
+        self.sync_current_video_settings();
+        self.set_log_message(format!("Превью для {} удалено.", platform.label()));
+    }
+
+    fn start_preview_generation(&mut self, platform: UploadPlatform) {
+        if self.preview_generating.is_some() {
+            self.set_log_message("Генерация превью уже идёт — дождитесь её окончания.".to_owned());
+            return;
+        }
+        let item_index = self.selected_video_index();
+        let Some(item) = self.queue.get(item_index) else {
+            return;
+        };
+        let raw_input = item.path.trim();
+        if raw_input.is_empty() {
+            self.set_log_message(
+                "Сначала выберите исходное видео для генерации превью.".to_owned(),
+            );
+            return;
+        }
+        let input = PathBuf::from(raw_input);
+        if !input.is_file() {
+            self.set_log_message("Исходное видео не найдено — превью не сгенерировать.".to_owned());
+            return;
+        }
+        let item_id = item.id;
+        let part_index = self
+            .selected_part
+            .min(self.part_settings.len().saturating_sub(1));
+        let Some(part) = self.part_settings.get(part_index).cloned() else {
+            return;
+        };
+
+        self.preview_request_id = self.preview_request_id.wrapping_add(1);
+        let request_id = self.preview_request_id;
+        self.preview_generating = Some(platform);
+        self.preview_menu = None;
+        self.set_log_message(format!(
+            "Генерирую превью для {}: беру 10 случайных кадров исходного видео, Qwen3-VL выбирает лучший…",
+            platform.label()
+        ));
+        let tx = self.sender.clone();
+        thread::spawn(move || {
+            let result = generate_qwen_preview(&input, &part, &tx);
+            let _ = tx.send(WorkerMessage::PreviewImageReady {
+                request_id,
+                item_id,
+                part_index,
+                platform,
+                result,
+            });
+        });
     }
 
     /// Если готовый файл субтитров отредактировали, перечитывает его. Возвращает
@@ -1043,6 +1224,7 @@ impl App {
             .selected_part
             .min(self.part_settings.len().saturating_sub(1));
         self.zalipalka_built = None;
+        self.preview_menu = None;
     }
 
     /// Переключает выбранный ролик очереди и подгружает его настройки
@@ -1114,6 +1296,7 @@ impl App {
         }
         let old_banner = self.current_part().banner_path.trim().to_owned();
         self.selected_part = index;
+        self.preview_menu = None;
         let new_banner = self.current_part().banner_path.trim().to_owned();
         if old_banner != new_banner {
             self.reload_selected_banner_preview();
@@ -1290,6 +1473,9 @@ impl App {
         if let Some(path) = selected {
             match kind {
                 "video" => {
+                    if self.preview_generating.is_some() {
+                        self.cancel_preview_generation();
+                    }
                     let index = self.selected_video_index();
                     self.queue[index].path = path.to_string_lossy().into_owned();
                     self.queue[index].status = QueueStatus::Idle;
@@ -1416,6 +1602,8 @@ impl App {
         self.color_picker_position = None;
         self.description_generating = None;
         self.description_request_id = self.description_request_id.wrapping_add(1);
+        self.cancel_preview_generation();
+        self.preview_menu = None;
         self.sync_current_video_settings();
         let selected_id = self.queue[self.selected_video_index()].id;
         match remove_processed(&mut self.queue, item_id, slot) {
@@ -1785,6 +1973,60 @@ impl App {
                         }
                     }
                 }
+                WorkerMessage::PreviewImageReady {
+                    request_id,
+                    item_id,
+                    part_index,
+                    platform,
+                    result,
+                } => {
+                    if request_id != self.preview_request_id {
+                        continue;
+                    }
+                    self.preview_generating = None;
+                    match result {
+                        Ok(path) => {
+                            let preview_path = path.to_string_lossy().into_owned();
+                            if self
+                                .queue
+                                .get(self.selected_video_index())
+                                .map(|item| item.id == item_id)
+                                .unwrap_or(false)
+                            {
+                                if let Some(part) = self.part_settings.get_mut(part_index) {
+                                    set_platform_preview(
+                                        &mut part.publication,
+                                        platform,
+                                        preview_path.clone(),
+                                    );
+                                }
+                            }
+                            if let Some(item) =
+                                self.queue.iter_mut().find(|item| item.id == item_id)
+                            {
+                                if let Some(part) = item.settings.part_settings.get_mut(part_index)
+                                {
+                                    set_platform_preview(
+                                        &mut part.publication,
+                                        platform,
+                                        preview_path,
+                                    );
+                                }
+                            }
+                            self.set_log_message(format!(
+                                "Превью для {} готово: {}",
+                                platform.label(),
+                                path.display()
+                            ));
+                        }
+                        Err(error) => {
+                            self.set_log_message(format!(
+                                "Не удалось сгенерировать превью для {}: {error}",
+                                platform.label()
+                            ));
+                        }
+                    }
+                }
                 WorkerMessage::PreviewReady(generation, result)
                     if generation == self.preview_generation =>
                 {
@@ -1974,6 +2216,9 @@ impl App {
             true,
         );
         if video_path_changed {
+            if self.preview_generating.is_some() {
+                self.cancel_preview_generation();
+            }
             let index = self.selected_video_index();
             self.queue[index].status = QueueStatus::Idle;
             let item_id = self.queue[index].id;
@@ -2096,6 +2341,9 @@ impl App {
         let source_available = self.selected_source_file_exists();
         let subtitles_ready = self.selected_subtitles_ready();
         let description_generating = self.description_generating;
+        let preview_generating = self.preview_generating;
+        let preview_menu = self.preview_menu;
+        let mut preview_action: Option<(UploadPlatform, PreviewUiAction)> = None;
         let part_index = self
             .selected_part
             .min(self.part_settings.len().saturating_sub(1));
@@ -2208,6 +2456,16 @@ impl App {
                 }
                 ui.add_space(6.0);
                 toggle_chip(ui, &mut publication.tiktok.add_music, "Добавить музыку");
+                if let Some(action) = draw_publication_preview_controls(
+                    ui,
+                    &publication.tiktok.preview,
+                    preview_menu == Some(UploadPlatform::TikTok),
+                    preview_generating == Some(UploadPlatform::TikTok),
+                    preview_generating.is_some(),
+                    source_available,
+                ) {
+                    preview_action = Some((UploadPlatform::TikTok, action));
+                }
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -2291,6 +2549,16 @@ impl App {
                 {
                     generate_platform = Some(UploadPlatform::YouTube);
                 }
+                if let Some(action) = draw_publication_preview_controls(
+                    ui,
+                    &publication.youtube.preview,
+                    preview_menu == Some(UploadPlatform::YouTube),
+                    preview_generating == Some(UploadPlatform::YouTube),
+                    preview_generating.is_some(),
+                    source_available,
+                ) {
+                    preview_action = Some((UploadPlatform::YouTube, action));
+                }
             }
         }
         if let Some(platform) = generate_platform {
@@ -2298,6 +2566,14 @@ impl App {
         }
         if let Some(kind) = choose_cookies {
             self.choose_file(kind);
+        }
+        if let Some((platform, action)) = preview_action {
+            match action {
+                PreviewUiAction::ToggleMenu => self.toggle_preview_menu(platform),
+                PreviewUiAction::ChoosePhoto => self.choose_preview_photo(platform),
+                PreviewUiAction::Generate => self.start_preview_generation(platform),
+                PreviewUiAction::Clear => self.clear_preview(platform),
+            }
         }
         ui.add_space(8.0);
         if self.current_part().output_folder.trim().is_empty() {
@@ -2940,6 +3216,8 @@ impl App {
                 self.part_settings.remove(index);
                 self.parts = self.parts.saturating_sub(1);
                 self.part_settings.truncate(self.parts);
+                self.cancel_preview_generation();
+                self.preview_menu = None;
                 self.sync_part_settings();
                 self.reset_slots();
                 self.selected_part = self.selected_part.min(self.parts.saturating_sub(1));
@@ -2951,24 +3229,46 @@ impl App {
 
     fn draw_preview_card(&mut self, ui: &mut egui::Ui) {
         section_title(ui, "", "Предпросмотр", "Вертикальный формат");
+        let ctx = ui.ctx().clone();
+        self.sync_preview_image_texture(&ctx);
         let part = self.current_part();
         ui.add_space(10.0);
-        let (rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 218.0), egui::Sense::hover());
+        let content_width = ui.available_width();
+        // Блок остаётся прежней высоты: подписи и оба телефона помещаются в
+        // него, поэтому карточка предпросмотра не расширяется.
+        let (panel, _) =
+            ui.allocate_exact_size(Vec2::new(content_width, 218.0), egui::Sense::hover());
         ui.painter()
-            .rect_filled(rect, 14.0, Color32::from_rgb(12, 14, 19));
-        let preview_scale = 204.0 / 224.0;
-        let preview = egui::Rect::from_center_size(
-            rect.center(),
-            Vec2::new(128.0 * preview_scale, 224.0 * preview_scale),
-        );
-        ui.painter()
-            .rect_filled(preview, 13.0, Color32::from_rgb(70, 75, 85));
-        let frame_width = 5.0 * preview_scale;
-        let screen = preview.shrink(frame_width);
-        let screen_rounding = 9.0 * preview_scale;
-        ui.painter()
-            .rect_filled(screen, screen_rounding, Color32::BLACK);
+            .rect_filled(panel, 14.0, Color32::from_rgb(12, 14, 19));
+        let label_height = 18.0;
+        let phone_bottom_padding = 4.0;
+        let phone_height = panel.height() - label_height - phone_bottom_padding;
+        let preview_scale = phone_height / 224.0;
+        let phone_size = Vec2::new(128.0 * preview_scale, 224.0 * preview_scale);
+        // Два телефона прижаты к бокам блока с одинаковым отступом; ширина
+        // карточки при этом не меняется.
+        let side_inset = 10.0_f32.min(((content_width - phone_size.x * 2.0) * 0.5).max(0.0));
+        let left_center_x = panel.left() + side_inset + phone_size.x * 0.5;
+        let right_center_x = panel.right() - side_inset - phone_size.x * 0.5;
+        let phone_center_y = panel.top() + label_height + phone_height * 0.5;
+        let preview =
+            egui::Rect::from_center_size(egui::pos2(left_center_x, phone_center_y), phone_size);
+        let right_preview =
+            egui::Rect::from_center_size(egui::pos2(right_center_x, phone_center_y), phone_size);
+        let label_y = panel.top() + label_height * 0.5;
+        for (center_x, label) in [(left_center_x, "Вид видео"), (right_center_x, "Превью")]
+        {
+            ui.painter().text(
+                egui::pos2(center_x, label_y),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(11.0),
+                MUTED,
+            );
+        }
+        let (screen, screen_rounding) = paint_phone_body(ui, preview, preview_scale);
+        let (right_screen, right_screen_rounding) =
+            paint_phone_body(ui, right_preview, preview_scale);
         let blur_preview = if part.background == BackgroundMode::Blur {
             self.preview_blur_texture.as_ref()
         } else {
@@ -3037,20 +3337,7 @@ impl App {
         if let Some((texture, image_rect, uv)) = preview_content {
             paint_clipped_texture(ui, texture, image_rect, uv, screen, 0.0);
         } else {
-            let icon_color = Color32::from_rgb(122, 132, 151);
-            ui.painter().circle_filled(
-                egui::pos2(screen.center().x, screen.center().y - 14.0 * preview_scale),
-                12.0 * preview_scale,
-                icon_color,
-            );
-            ui.painter().rect_filled(
-                egui::Rect::from_center_size(
-                    egui::pos2(screen.center().x, screen.center().y + 20.0 * preview_scale),
-                    Vec2::new(44.0 * preview_scale, 32.0 * preview_scale),
-                ),
-                16.0 * preview_scale,
-                icon_color,
-            );
+            paint_phone_placeholder(ui, screen, preview_scale);
         }
         if part.zalipalki.enabled {
             let preset_index = zalipalki::preset_index(self.current_run().kind);
@@ -3170,6 +3457,36 @@ impl App {
             screen,
             13.0,
             screen_rounding,
+            Color32::from_rgb(70, 75, 85),
+        );
+        // Правый телефон показывает выбранное превью или исходную заглушку.
+        if let Some(texture) = self.preview_image_texture.as_ref() {
+            let image_size = texture.size_vec2();
+            let image_aspect = image_size.x / image_size.y;
+            let preview_aspect = right_preview.width() / right_preview.height();
+            let uv = if image_aspect > preview_aspect {
+                let visible_width = preview_aspect / image_aspect;
+                egui::Rect::from_min_max(
+                    egui::pos2((1.0 - visible_width) * 0.5, 0.0),
+                    egui::pos2((1.0 + visible_width) * 0.5, 1.0),
+                )
+            } else {
+                let visible_height = image_aspect / preview_aspect;
+                egui::Rect::from_min_max(
+                    egui::pos2(0.0, (1.0 - visible_height) * 0.5),
+                    egui::pos2(1.0, (1.0 + visible_height) * 0.5),
+                )
+            };
+            paint_clipped_texture(ui, texture, right_preview, uv, right_screen, 0.0);
+        } else {
+            paint_phone_placeholder(ui, right_screen, preview_scale);
+        }
+        paint_phone_frame_overlay(
+            ui,
+            right_preview,
+            right_screen,
+            13.0,
+            right_screen_rounding,
             Color32::from_rgb(70, 75, 85),
         );
     }
@@ -3318,6 +3635,8 @@ impl App {
             ));
         }
         if remove_item {
+            self.cancel_preview_generation();
+            self.preview_menu = None;
             self.sync_current_video_settings();
             let index = self.selected_video_index();
             let removed = self.queue.remove(index);
@@ -3547,6 +3866,52 @@ fn optional_path(value: &str) -> Option<PathBuf> {
     } else {
         Some(PathBuf::from(value))
     }
+}
+
+/// Выбирает превью для встраивания в итоговый ролик: сначала включённые
+/// площадки (TikTok, затем YouTube Shorts), затем любая площадка с готовым
+/// файлом превью.
+fn selected_preview_path(publication: &PublicationSettings) -> Option<PathBuf> {
+    let preview_file = |platform: &PlatformPublication| -> Option<PathBuf> {
+        let path = platform.preview.trim();
+        if path.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(path);
+        path.is_file().then_some(path)
+    };
+    let candidates = [
+        (publication.tiktok.enabled, &publication.tiktok),
+        (publication.youtube.enabled, &publication.youtube),
+        (true, &publication.tiktok),
+        (true, &publication.youtube),
+    ];
+    for (preferred, platform) in candidates {
+        if !preferred {
+            continue;
+        }
+        if let Some(path) = preview_file(platform) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn set_platform_preview(
+    publication: &mut PublicationSettings,
+    platform: UploadPlatform,
+    preview: String,
+) {
+    match platform {
+        UploadPlatform::TikTok => publication.tiktok.preview = preview,
+        UploadPlatform::YouTube => publication.youtube.preview = preview,
+    }
+}
+
+/// Сгенерированные превью храним отдельно от пользовательских файлов, во
+/// временной папке процесса; имена уникальные, чтобы не перезаписывать старые.
+fn previews_directory() -> PathBuf {
+    std::env::temp_dir().join(format!("frame-studio-previews-{}", std::process::id()))
 }
 
 /// Папка для временных результатов публикации: в корне проекта, а у
@@ -3897,6 +4262,104 @@ fn cookie_path_input(ui: &mut egui::Ui, label: &str, value: &mut String) -> bool
         });
     });
     clicked
+}
+
+/// Секция превью площадки в карточке публикации: выбранный файл, кнопка
+/// «Загрузить превью» с выбором своего фото или генерацией через Qwen и
+/// удаление превью.
+fn draw_publication_preview_controls(
+    ui: &mut egui::Ui,
+    preview: &str,
+    menu_open: bool,
+    generating: bool,
+    any_generating: bool,
+    source_available: bool,
+) -> Option<PreviewUiAction> {
+    let mut action = None;
+    let trimmed = preview.trim();
+    ui.add_space(8.0);
+    ui.label(RichText::new("Превью").size(11.0).color(MUTED));
+    let file_name = Path::new(trimmed)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let (file_label, file_color) = if trimmed.is_empty() {
+        ("Файл не выбран", MUTED)
+    } else if file_name.is_empty() {
+        (trimmed, TEXT)
+    } else {
+        (file_name, TEXT)
+    };
+    ui.add(egui::Label::new(RichText::new(file_label).size(10.0).color(file_color)).truncate());
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        let load_label = if generating {
+            "Генерация превью…"
+        } else {
+            "Загрузить превью"
+        };
+        let load_enabled = source_available && !any_generating;
+        let load_button = egui::Button::new(
+            RichText::new(load_label)
+                .size(11.0)
+                .color(INPUT_TEXT)
+                .strong(),
+        )
+        .fill(Color32::WHITE)
+        .rounding(7.0);
+        if ui.add_enabled(load_enabled, load_button).clicked() {
+            action = Some(PreviewUiAction::ToggleMenu);
+        }
+        if !trimmed.is_empty() {
+            let clear_button =
+                egui::Button::new(RichText::new("Удалить").size(11.0).color(INPUT_TEXT))
+                    .fill(Color32::WHITE)
+                    .rounding(7.0);
+            if ui.add(clear_button).clicked() {
+                action = Some(PreviewUiAction::Clear);
+            }
+        }
+    });
+    if menu_open && !any_generating {
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            let width = ui.available_width();
+            let choose_button = egui::Button::new(
+                RichText::new("Выбрать фото")
+                    .size(11.0)
+                    .color(INPUT_TEXT)
+                    .strong(),
+            )
+            .fill(Color32::WHITE)
+            .rounding(7.0)
+            .min_size(Vec2::new(width, 28.0));
+            if ui.add(choose_button).clicked() {
+                action = Some(PreviewUiAction::ChoosePhoto);
+            }
+            ui.add_space(4.0);
+            let generate_button = egui::Button::new(
+                RichText::new("Сгенерировать Qwen")
+                    .size(11.0)
+                    .color(INPUT_TEXT)
+                    .strong(),
+            )
+            .fill(Color32::WHITE)
+            .rounding(7.0)
+            .min_size(Vec2::new(width, 28.0));
+            if ui.add_enabled(source_available, generate_button).clicked() {
+                action = Some(PreviewUiAction::Generate);
+            }
+            ui.add_space(4.0);
+            let cancel_button = egui::Button::new(RichText::new("Отмена").size(11.0).color(MUTED))
+                .fill(Color32::from_rgb(24, 28, 37))
+                .rounding(7.0)
+                .min_size(Vec2::new(width, 26.0));
+            if ui.add(cancel_button).clicked() {
+                action = Some(PreviewUiAction::ToggleMenu);
+            }
+        });
+    }
+    action
 }
 
 fn button_text_width(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 {
@@ -4275,6 +4738,352 @@ fn toggle_chip_enabled(ui: &mut egui::Ui, active: &mut bool, enabled: bool, text
     }
 }
 
+fn preview_random_fraction(state: &mut u64) -> f64 {
+    let mut value = *state;
+    if value == 0 {
+        value = 0x9E37_79B9_7F4A_7C15;
+    }
+    value ^= value << 13;
+    value ^= value >> 7;
+    value ^= value << 17;
+    *state = value;
+    (value >> 11) as f64 / ((1_u64 << 53) as f64)
+}
+
+fn extract_preview_candidate_frame(
+    input: &Path,
+    timestamp: f64,
+    output: &Path,
+) -> Result<(), String> {
+    let mut command = hidden_command("ffmpeg");
+    command.args(["-y", "-v", "error"]);
+    if timestamp > 0.0 {
+        command.args(["-ss", &format!("{timestamp:.3}")]);
+    }
+    command
+        .arg("-i")
+        .arg(input)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            &format!("scale={PREVIEW_CANDIDATE_WIDTH}:-2:flags=lanczos"),
+            "-q:v",
+            "3",
+        ])
+        .arg(output);
+    run_command(&mut command, "Извлечение кадра для превью")?;
+    if fs::metadata(output).map(|meta| meta.len()).unwrap_or(0) == 0 {
+        let _ = fs::remove_file(output);
+        return Err("FFmpeg не создал кадр для превью".to_owned());
+    }
+    Ok(())
+}
+
+fn extract_preview_full_frame(input: &Path, timestamp: f64, output: &Path) -> Result<(), String> {
+    let mut command = hidden_command("ffmpeg");
+    command.args(["-y", "-v", "error"]);
+    if timestamp > 0.0 {
+        command.args(["-ss", &format!("{timestamp:.3}")]);
+    }
+    command
+        .arg("-i")
+        .arg(input)
+        .args(["-frames:v", "1", "-q:v", "2"])
+        .arg(output);
+    run_command(&mut command, "Извлечение лучшего кадра превью")?;
+    if fs::metadata(output).map(|meta| meta.len()).unwrap_or(0) == 0 {
+        let _ = fs::remove_file(output);
+        return Err("FFmpeg не создал лучший кадр превью".to_owned());
+    }
+    Ok(())
+}
+
+/// Запускает Python-скрипт с Qwen3-VL для выбора лучшего из подготовленных
+/// кадров. Возвращает индекс кадра с нуля; при нераспознанном номере берёт
+/// первый кадр.
+fn run_qwen_preview_selection(
+    frames: &[PathBuf],
+    choice_file: &Path,
+    tx: &Sender<WorkerMessage>,
+) -> Result<usize, String> {
+    let script = transcription_script_path("select_preview_frame.py")?;
+    let models_dir = models_directory()?;
+    let mut command = hidden_command("python");
+    command
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .arg(script)
+        .arg("--frames")
+        .args(frames)
+        .arg("--models-dir")
+        .arg(&models_dir)
+        .arg("--output")
+        .arg(choice_file);
+    let output = command
+        .output()
+        .map_err(|error| format!("Не удалось запустить Python для выбора превью: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let details = if !stderr.trim().is_empty() {
+            tail(&stderr, 1500)
+        } else {
+            tail(&stdout, 1500)
+        };
+        return Err(format!("Qwen не смог выбрать лучший кадр: {details}"));
+    }
+
+    let raw = match fs::read_to_string(choice_file) {
+        Ok(value) => value,
+        Err(error) => {
+            log(
+                tx,
+                format!("Превью: не удалось прочитать выбор Qwen ({error}) — беру первый кадр."),
+            );
+            return Ok(0);
+        }
+    };
+    match raw.trim().parse::<usize>() {
+        Ok(number) if (1..=frames.len()).contains(&number) => Ok(number - 1),
+        _ => {
+            log(
+                tx,
+                format!(
+                    "Превью: Qwen вернул непонятный номер кадра «{}» — беру первый кадр.",
+                    raw.trim()
+                ),
+            );
+            Ok(0)
+        }
+    }
+}
+
+/// Собирает вертикальное превью 1080×1920 из выбранного кадра: фон по
+/// настройкам нарезки и пользовательские надписи (заголовок, подвал, центр).
+fn build_generated_preview(
+    source_frame: &Path,
+    settings: &PartSettings,
+    workspace: &Path,
+    output: &Path,
+) -> Result<(), String> {
+    let (source_width, source_height) = probe_video_dimensions(source_frame)?;
+    let mut graph = background_filter(settings.background, source_width, source_height);
+    let mut current = "v0";
+    let mut text_filters = Vec::new();
+
+    let header = settings.header.trim();
+    let footer = settings.footer.trim();
+    let center = settings.center.trim();
+    if !header.is_empty() || !footer.is_empty() || !center.is_empty() {
+        let font_file = workspace.join("Rubik.ttf");
+        fs::write(&font_file, include_bytes!("../assets/Rubik.ttf"))
+            .map_err(|error| format!("Не удалось подготовить шрифт Rubik для превью: {error}"))?;
+        let font_path = escape_filter_path(&font_file);
+        let color = color_to_ffmpeg(settings.text_color);
+        let border_color = color_to_ffmpeg(settings.text_outline_color);
+        let border_width = if settings.text_outline { "3" } else { "0" };
+        if !header.is_empty() {
+            push_header_filters(
+                &mut text_filters,
+                header,
+                &font_path,
+                &color,
+                &border_color,
+                border_width,
+                workspace,
+            )?;
+        }
+        if !footer.is_empty() {
+            push_footer_filters(
+                &mut text_filters,
+                footer,
+                &font_path,
+                &color,
+                &border_color,
+                border_width,
+                1922.0,
+                workspace,
+            )?;
+        }
+        if !center.is_empty() {
+            push_center_filters(
+                &mut text_filters,
+                center,
+                &font_path,
+                &color,
+                &border_color,
+                border_width,
+                workspace,
+            )?;
+        }
+    }
+
+    if !text_filters.is_empty() {
+        graph.push_str(&format!("[{current}]{}[v1];", text_filters.join(",")));
+        current = "v1";
+    }
+    if current != "v" {
+        graph.push_str(&format!("[{current}]null[v];"));
+    }
+
+    let mut command = hidden_command("ffmpeg");
+    command
+        .args(["-y", "-v", "error", "-i"])
+        .arg(source_frame)
+        .args([
+            "-filter_complex",
+            &graph,
+            "-map",
+            "[v]",
+            "-frames:v",
+            "1",
+            "-q:v",
+            "2",
+        ])
+        .arg(output);
+    run_command(&mut command, "Сборка превью")?;
+    if fs::metadata(output).map(|meta| meta.len()).unwrap_or(0) == 0 {
+        let _ = fs::remove_file(output);
+        return Err("FFmpeg не создал файл превью".to_owned());
+    }
+    Ok(())
+}
+
+/// Генерирует превью локально: 10 случайных кадров исходного видео, выбор
+/// лучшего через Qwen3-VL, затем сборка вертикального превью с надписями.
+fn generate_qwen_preview(
+    input: &Path,
+    settings: &PartSettings,
+    tx: &Sender<WorkerMessage>,
+) -> Result<PathBuf, String> {
+    if !input.is_file() {
+        return Err(format!("Исходное видео не найдено: {}", input.display()));
+    }
+    let duration = probe_duration(input)?;
+    if !duration.is_finite() || duration < 0.0 {
+        return Err("FFprobe вернул некорректную длительность исходного видео".to_owned());
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = PREVIEW_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let workspace = std::env::temp_dir().join(format!(
+        "frame-studio-preview-work-{}-{}-{}",
+        std::process::id(),
+        stamp,
+        seq
+    ));
+
+    let result = (|| -> Result<PathBuf, String> {
+        fs::create_dir_all(&workspace)
+            .map_err(|error| format!("Не удалось создать временную папку превью: {error}"))?;
+
+        log(
+            tx,
+            format!(
+                "Превью: извлекаю {PREVIEW_CANDIDATE_COUNT} случайных кадров из исходного видео…"
+            ),
+        );
+        let max_timestamp = (duration - 0.05).max(0.0);
+        let now_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let mut rng_state = now_nanos
+            ^ (std::process::id() as u64).rotate_left(17)
+            ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+
+        let mut candidates: Vec<(f64, PathBuf)> = Vec::with_capacity(PREVIEW_CANDIDATE_COUNT);
+        for index in 0..PREVIEW_CANDIDATE_COUNT {
+            let timestamp = if max_timestamp > 0.0 {
+                preview_random_fraction(&mut rng_state) * max_timestamp
+            } else {
+                0.0
+            };
+            let candidate_path = workspace.join(format!("candidate_{:02}.jpg", index + 1));
+            let extracted = match extract_preview_candidate_frame(input, timestamp, &candidate_path)
+            {
+                Ok(()) => Ok(timestamp),
+                Err(first_error) if timestamp > 0.0 => {
+                    match extract_preview_candidate_frame(input, 0.0, &candidate_path) {
+                        Ok(()) => Ok(0.0),
+                        Err(_) => Err(first_error),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            match extracted {
+                Ok(used_timestamp) => candidates.push((used_timestamp, candidate_path)),
+                Err(error) => {
+                    log(
+                        tx,
+                        format!(
+                            "Превью: не удалось извлечь кадр {}/{} — пропускаю ({error}).",
+                            index + 1,
+                            PREVIEW_CANDIDATE_COUNT
+                        ),
+                    );
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Err(
+                "Не удалось извлечь ни одного случайного кадра из исходного видео.".to_owned(),
+            );
+        }
+        let frames: Vec<PathBuf> = candidates.iter().map(|(_, path)| path.clone()).collect();
+        log(
+            tx,
+            format!(
+                "Превью: подготовлено кадров — {}, Qwen3-VL выбирает лучший…",
+                frames.len()
+            ),
+        );
+        let choice_file = workspace.join("choice.txt");
+        let best_index = run_qwen_preview_selection(&frames, &choice_file, tx)?;
+        let (best_timestamp, low_resolution_frame) = &candidates[best_index];
+        log(
+            tx,
+            format!(
+                "Превью: Qwen выбрал кадр {}/{}.",
+                best_index + 1,
+                frames.len()
+            ),
+        );
+
+        let full_frame = workspace.join("best_frame.jpg");
+        let source_frame = match extract_preview_full_frame(input, *best_timestamp, &full_frame) {
+            Ok(()) => full_frame.as_path(),
+            Err(error) => {
+                log(
+                    tx,
+                    format!(
+                        "Превью: не удалось извлечь лучший кадр в полном разрешении ({error}), использую уменьшенный кадр."
+                    ),
+                );
+                low_resolution_frame.as_path()
+            }
+        };
+
+        let preview_dir = previews_directory();
+        fs::create_dir_all(&preview_dir)
+            .map_err(|error| format!("Не удалось создать папку превью: {error}"))?;
+        let preview_path = preview_dir.join(format!(
+            "preview-{}-{}-{}.jpg",
+            std::process::id(),
+            stamp,
+            seq
+        ));
+        build_generated_preview(source_frame, settings, &workspace, &preview_path)?;
+        Ok(preview_path)
+    })();
+
+    let _ = fs::remove_dir_all(&workspace);
+    result
+}
+
 fn extract_preview_frame(input: &Path) -> Result<PreviewFrame, String> {
     let duration = probe_duration(input)?;
     if !duration.is_finite() || duration < 0.0 {
@@ -4403,6 +5212,36 @@ fn paint_clipped_texture(
         .fit_to_exact_size(visible_rect.size())
         .rounding(rounding)
         .paint_at(ui, visible_rect);
+}
+
+/// Рисует корпус телефона и чёрный экран; возвращает прямоугольник экрана и
+/// его скругление, чтобы содержимое и рамка рисовались одинаково у обоих
+/// телефонов в карточке предпросмотра.
+fn paint_phone_body(ui: &egui::Ui, phone: egui::Rect, preview_scale: f32) -> (egui::Rect, f32) {
+    ui.painter()
+        .rect_filled(phone, 13.0, Color32::from_rgb(70, 75, 85));
+    let screen = phone.shrink(5.0 * preview_scale);
+    let screen_rounding = 9.0 * preview_scale;
+    ui.painter()
+        .rect_filled(screen, screen_rounding, Color32::BLACK);
+    (screen, screen_rounding)
+}
+
+fn paint_phone_placeholder(ui: &egui::Ui, screen: egui::Rect, preview_scale: f32) {
+    let icon_color = Color32::from_rgb(122, 132, 151);
+    ui.painter().circle_filled(
+        egui::pos2(screen.center().x, screen.center().y - 14.0 * preview_scale),
+        12.0 * preview_scale,
+        icon_color,
+    );
+    ui.painter().rect_filled(
+        egui::Rect::from_center_size(
+            egui::pos2(screen.center().x, screen.center().y + 20.0 * preview_scale),
+            Vec2::new(44.0 * preview_scale, 32.0 * preview_scale),
+        ),
+        16.0 * preview_scale,
+        icon_color,
+    );
 }
 
 fn paint_phone_frame_overlay(
@@ -4679,6 +5518,64 @@ fn tool_exists(name: &str) -> bool {
         .status()
         .map(|status| status.success())
         .unwrap_or(false)
+}
+
+/// Встраивает изображение превью в готовый MP4 как прикреплённую обложку
+/// (`attached_pic`), чтобы плееры и платформы могли показать его без
+/// отдельной загрузки. Исходный файл заменяется атомарным переименованием.
+fn embed_preview_in_video(video: &Path, preview: &Path) -> Result<(), String> {
+    let parent = video
+        .parent()
+        .ok_or_else(|| "У видео нет папки для временного файла превью".to_owned())?;
+    let file_name = video
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("video.mp4");
+    let seq = WORKSPACE_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_path = parent.join(format!(
+        ".{file_name}.preview-{}-{seq}.mp4",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&temp_path);
+    let mut command = hidden_command("ffmpeg");
+    command
+        .args(["-y", "-v", "error", "-i"])
+        .arg(video)
+        .arg("-i")
+        .arg(preview)
+        .args([
+            "-map",
+            "0",
+            "-map",
+            "1",
+            "-c",
+            "copy",
+            "-c:v:1",
+            "mjpeg",
+            "-pix_fmt:v:1",
+            "yuvj420p",
+            "-disposition:v:1",
+            "attached_pic",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&temp_path);
+    let result = run_command(&mut command, "Встраивание превью в видео");
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    if fs::metadata(&temp_path).map(|meta| meta.len()).unwrap_or(0) == 0 {
+        let _ = fs::remove_file(&temp_path);
+        return Err("FFmpeg не создал файл видео со встроенным превью".to_owned());
+    }
+    if let Err(error) = fs::rename(&temp_path, video) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!(
+            "Не удалось заменить видео файлом со встроенным превью: {error}"
+        ));
+    }
+    Ok(())
 }
 
 fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBuf, String> {
@@ -5019,6 +5916,19 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
             });
             let _ = fs::remove_dir_all(&part_workspace);
             render_result?;
+            if let Some(preview_path) = selected_preview_path(&settings.publication) {
+                log(
+                    tx,
+                    format!("Встраиваю превью в ролик: {}…", preview_path.display()),
+                );
+                match embed_preview_in_video(&final_path, &preview_path) {
+                    Ok(()) => log(tx, "Превью встроено в файл видео.".to_owned()),
+                    Err(error) => log(
+                        tx,
+                        format!("Не удалось встроить превью в видео, продолжаю без него: {error}"),
+                    ),
+                }
+            }
             progress.report(render_share * (part_base + part_span));
             log(tx, format!("Сохранено: {}", final_path.display()));
             rendered_paths.push(final_path);
@@ -6329,6 +7239,14 @@ fn uploader_payload(platform: UploadPlatform, video: &Path, target: &PublishTarg
             json_string(&cookies.to_string_lossy())
         ));
     }
+    if let Some(preview) = &target.preview {
+        if preview.is_file() {
+            fields.push(format!(
+                "\"preview_image\": {}",
+                json_string(&preview.to_string_lossy())
+            ));
+        }
+    }
     if platform == UploadPlatform::TikTok {
         fields.push(format!("\"add_music\": {}", target.add_music));
     }
@@ -6984,6 +7902,112 @@ mod tests {
         let youtube_json = super::uploader_payload(UploadPlatform::YouTube, video, &targets[1]);
         assert!(tiktok_json.contains("\"add_music\": true"));
         assert!(!youtube_json.contains("\"add_music\""));
+    }
+
+    #[test]
+    fn selects_existing_preview_by_enabled_platform_priority() {
+        let dir = std::env::temp_dir().join(format!("vs-preview-selection-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tiktok_file = dir.join("tiktok-preview.jpg");
+        let youtube_file = dir.join("youtube-preview.png");
+        let missing = dir.join("missing-preview.jpg");
+        std::fs::write(&tiktok_file, b"tiktok").unwrap();
+        std::fs::write(&youtube_file, b"youtube").unwrap();
+
+        let mut settings = super::PublicationSettings::default();
+        settings.tiktok.preview = tiktok_file.to_string_lossy().into_owned();
+        settings.youtube.preview = youtube_file.to_string_lossy().into_owned();
+        // Включённых площадок нет — берётся первое существующее превью.
+        assert_eq!(
+            super::selected_preview_path(&settings),
+            Some(tiktok_file.clone())
+        );
+
+        // Включённый YouTube важнее выключенного TikTok.
+        settings.youtube.enabled = true;
+        assert_eq!(
+            super::selected_preview_path(&settings),
+            Some(youtube_file.clone())
+        );
+
+        // Включённый TikTok важнее YouTube.
+        settings.tiktok.enabled = true;
+        assert_eq!(
+            super::selected_preview_path(&settings),
+            Some(tiktok_file.clone())
+        );
+
+        // Несуществующий файл пропускается, затем срабатывает запасной вариант.
+        settings.youtube.enabled = true;
+        settings.youtube.preview = missing.to_string_lossy().into_owned();
+        settings.tiktok.enabled = false;
+        assert_eq!(
+            super::selected_preview_path(&settings),
+            Some(tiktok_file.clone())
+        );
+
+        settings.tiktok.preview = missing.to_string_lossy().into_owned();
+        assert_eq!(super::selected_preview_path(&settings), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publication_targets_carry_their_platform_preview() {
+        let mut settings = super::PublicationSettings::default();
+        settings.enabled = true;
+        settings.tiktok.enabled = true;
+        settings.tiktok.preview = "C:/previews/tiktok.jpg".to_owned();
+        settings.youtube.enabled = true;
+        settings.youtube.preview = "C:/previews/youtube.png".to_owned();
+
+        let targets = settings.targets();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(
+            targets[0].preview,
+            Some(std::path::PathBuf::from("C:/previews/tiktok.jpg"))
+        );
+        assert_eq!(
+            targets[1].preview,
+            Some(std::path::PathBuf::from("C:/previews/youtube.png"))
+        );
+    }
+
+    #[test]
+    fn uploader_payload_includes_preview_image_only_when_file_exists() {
+        let dir = std::env::temp_dir().join(format!("vs-preview-payload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let preview = dir.join("preview.jpg");
+        let missing = dir.join("missing.jpg");
+        std::fs::write(&preview, b"preview").unwrap();
+
+        let video = std::path::Path::new("clip.mp4");
+        let mut target = super::PublishTarget {
+            platform: UploadPlatform::TikTok,
+            visibility: PublishVisibility::Public,
+            description: "Описание".to_owned(),
+            cookies: None,
+            add_music: false,
+            preview: Some(preview.clone()),
+        };
+        let json = super::uploader_payload(UploadPlatform::TikTok, video, &target);
+        let expected = format!(
+            "\"preview_image\": {}",
+            super::json_string(&preview.to_string_lossy())
+        );
+        assert!(json.contains(&expected));
+
+        target.preview = Some(missing);
+        let json = super::uploader_payload(UploadPlatform::TikTok, video, &target);
+        assert!(!json.contains("preview_image"));
+
+        target.preview = None;
+        let json = super::uploader_payload(UploadPlatform::YouTube, video, &target);
+        assert!(!json.contains("preview_image"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
