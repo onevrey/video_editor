@@ -3232,10 +3232,20 @@ impl App {
         let ctx = ui.ctx().clone();
         self.sync_preview_image_texture(&ctx);
         ui.add_space(10.0);
-        // Фон превью можно выбрать, только когда превью загружено.
-        let preview_loaded = self.preview_image_texture.is_some();
-        ui.add_enabled_ui(preview_loaded, |ui| {
-            ui.label(RichText::new("Цвет фона превью").size(11.0).color(MUTED));
+        // Фон превью можно выбрать, только когда превью загружено и пока
+        // не генерируется новое.
+        let background_enabled = self.preview_image_texture.is_some() && !self.preview_generating;
+        ui.add_enabled_ui(background_enabled, |ui| {
+            let label_color = if background_enabled {
+                MUTED
+            } else {
+                MUTED.gamma_multiply(0.55)
+            };
+            ui.label(
+                RichText::new("Цвет фона превью")
+                    .size(11.0)
+                    .color(label_color),
+            );
             ui.horizontal_wrapped(|ui| {
                 let background = &mut self.current_part_mut().publication.preview_background;
                 selectable_chip(ui, background, BackgroundMode::Blur, "Размытие");
@@ -3244,10 +3254,10 @@ impl App {
             });
         });
         let part = self.current_part();
-        ui.add_space(10.0);
+        ui.add_space(18.0);
         let content_width = ui.available_width();
-        // Подписи над телефонами стоят чуть выше самого поля.
-        let label_height = 22.0;
+        // Подписи ближе к полю, чем к кнопкам выбора фона, но не вплотную.
+        let label_height = 19.0;
         let preview_scale = 204.0 / 224.0;
         let phone_size = Vec2::new(128.0 * preview_scale, 224.0 * preview_scale);
         // Отступ телефонов от краёв тёмного поля одинаковый со всех сторон:
@@ -3274,7 +3284,7 @@ impl App {
             egui::Rect::from_center_size(egui::pos2(right_center_x, phone_center_y), phone_size);
         // Подписи центрируются по горизонтали: центр каждой находится ровно
         // над центром своего телефона.
-        let label_y = block.top() + 8.0;
+        let label_y = block.top() + 7.0;
         for (center_x, label) in [(left_center_x, "Вид видео"), (right_center_x, "Превью")]
         {
             ui.painter().text(
@@ -4410,7 +4420,11 @@ fn color_field_enabled(
 
     let popup_id = ui.auto_id_with("opaque-color-picker");
     let swatch = egui::Button::new("")
-        .fill(*color)
+        .fill(if enabled {
+            *color
+        } else {
+            color.gamma_multiply(0.35)
+        })
         .stroke(Stroke::NONE)
         .rounding(4.0);
     let response = ui.add_enabled_ui(enabled, |ui| ui.add_sized(Vec2::new(24.0, 20.0), swatch));
@@ -4612,12 +4626,23 @@ fn zalipalka_slider(
 
 fn selectable_chip<T: PartialEq + Copy>(ui: &mut egui::Ui, selected: &mut T, value: T, text: &str) {
     let is_selected = *selected == value;
-    let button = egui::Button::new(RichText::new(text).size(11.0).color(INPUT_TEXT).strong())
-        .fill(if is_selected {
-            Color32::from_rgb(225, 221, 255)
-        } else {
-            Color32::WHITE
-        })
+    // Недоступная кнопка светлее и серее: сама egui не затемняет явно
+    // заданные цвета.
+    let enabled = ui.is_enabled();
+    let (text_color, fill) = match (enabled, is_selected) {
+        (true, true) => (INPUT_TEXT, Color32::from_rgb(225, 221, 255)),
+        (true, false) => (INPUT_TEXT, Color32::WHITE),
+        (false, true) => (
+            Color32::from_rgb(150, 155, 165),
+            Color32::from_rgb(98, 100, 118),
+        ),
+        (false, false) => (
+            Color32::from_rgb(150, 155, 165),
+            Color32::from_rgb(70, 74, 86),
+        ),
+    };
+    let button = egui::Button::new(RichText::new(text).size(11.0).color(text_color).strong())
+        .fill(fill)
         .rounding(7.0);
     if ui.add(button).clicked() {
         *selected = value;
