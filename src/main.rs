@@ -12,11 +12,11 @@ use std::{
     fs::OpenOptions,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -37,6 +37,12 @@ const INPUT_TEXT: Color32 = Color32::from_rgb(24, 27, 33);
 const INPUT_HINT: Color32 = Color32::from_rgb(95, 101, 112);
 const PREVIEW_FRAME_WIDTH: usize = 270;
 const PREVIEW_FRAME_HEIGHT: usize = 480;
+/// Частота кадров настоящего видео в телефоне «Вид видео» (в секундах исходника).
+const PREVIEW_VIDEO_FPS: f64 = 10.0;
+const VIDEO_BLUR_WIDTH: usize = 135;
+const VIDEO_BLUR_HEIGHT: usize = 240;
+/// Серый цвет вырезанных фрагментов на шкале.
+const CUT_GRAY: Color32 = Color32::from_rgb(112, 117, 130);
 const PREVIEW_TEXT_LINE_LIMIT: usize = 15;
 const HEADER_TEXT_LIMIT: usize = 60;
 const FOOTER_TEXT_LIMIT: usize = 15;
@@ -276,6 +282,9 @@ struct JobConfig {
     /// На сколько равных отрезков изначально поделён ролик. Не меняется,
     /// когда уже обработанные нарезки убираются из списка.
     segments_total: usize,
+    /// Вырезанные из исходника фрагменты. Перед нарезкой они удаляются,
+    /// поэтому деление идёт по оставшейся длительности.
+    cuts: Vec<CutRange>,
     part_settings: Vec<PartSettings>,
     /// Субтитры ролика, заранее загруженные или извлечённые один раз.
     subtitle_cues: Vec<SubtitleCue>,
@@ -594,6 +603,8 @@ struct VideoSettings {
     parts: usize,
     /// На сколько равных отрезков изначально поделён ролик.
     segments_total: usize,
+    /// Вырезанные из исходника фрагменты (общие для всех нарезок ролика).
+    cuts: Vec<CutRange>,
     processing_expanded: bool,
     part_settings: Vec<PartSettings>,
     selected_part: usize,
@@ -607,6 +618,7 @@ impl Default for VideoSettings {
         Self {
             parts: 1,
             segments_total: 1,
+            cuts: Vec::new(),
             processing_expanded: false,
             part_settings: vec![PartSettings::default()],
             selected_part: 0,
@@ -642,6 +654,14 @@ struct SubtitleCue {
     text: String,
 }
 
+/// Вырезанный из исходного видео интервал. Время задано в секундах от начала
+/// исходника, границы включены в удаляемую часть.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CutRange {
+    start: f64,
+    end: f64,
+}
+
 #[derive(Default)]
 struct ZalipalkaGif {
     frames: Option<Vec<zalipalki::GifFrame>>,
@@ -660,6 +680,29 @@ struct App {
     parts: usize,
     /// На сколько равных отрезков изначально поделён выбранный ролик.
     segments_total: usize,
+    /// Вырезанные фрагменты выбранного ролика.
+    cuts: Vec<CutRange>,
+    /// Текущее время предпросмотра в секундах исходного видео.
+    preview_time_secs: f64,
+    preview_playing: bool,
+    /// Текущее время для фонового декодера кадров (упакованное f64).
+    preview_playhead: Arc<AtomicU64>,
+    /// Поколение потока кадров: старые кадры после перемотки игнорируются.
+    preview_stream_epoch: Arc<AtomicU64>,
+    preview_stream_generation: u64,
+    preview_decoder_child: Option<Child>,
+    preview_frame_dimensions: Option<(usize, usize)>,
+    preview_last_stream_started_at: Instant,
+    preview_last_tick: Instant,
+    pending_seek_target: Option<f64>,
+    video_frame_texture: Option<egui::TextureHandle>,
+    video_blur_texture: Option<egui::TextureHandle>,
+    video_frame_time: f64,
+    timeline_dragging: bool,
+    /// Первая точка вырезаемого вручную фрагмента на шкале (секунды исходника).
+    pending_cut_start: Option<f64>,
+    /// Режим возврата: клик по серому фрагменту шкалы восстанавливает его.
+    restore_mode: bool,
     part_settings: Vec<PartSettings>,
     selected_part: usize,
     subtitle_source: SubtitleSourceSettings,
@@ -707,6 +750,10 @@ struct App {
     video_duration_secs: Option<f64>,
     description_generating: Option<UploadPlatform>,
     description_request_id: u64,
+    /// Локальная модель ищет заставку и рекламу: кандидатов по субтитрам
+    /// проверяет по кадрам и отдельно смотрит кадры участков без текста.
+    intro_generating: bool,
+    intro_request_id: u64,
     preview_generating: bool,
     preview_request_id: u64,
     preview_menu_open: bool,
@@ -743,12 +790,30 @@ enum WorkerMessage {
         part_index: usize,
         result: Result<PathBuf, String>,
     },
+    /// Локальная модель нашла заставки и рекламные вставки: кандидаты по
+    /// субтитрам подтверждены кадрами, плюс проверены участки без текста.
+    IntroReady {
+        request_id: u64,
+        item_id: u64,
+        result: Result<Vec<CutRange>, String>,
+    },
     /// Очередь обработана полностью.
     QueueFinished {
         total: usize,
         failed: usize,
     },
     PreviewReady(u64, Result<PreviewFrame, String>),
+    /// Кадр настоящего видео для телефона «Вид видео».
+    VideoFrame {
+        generation: u64,
+        time_secs: f64,
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    },
+    VideoStreamEnded {
+        generation: u64,
+    },
     BannerPreviewReady(u64, Result<BannerPreviewFrame, String>),
 }
 
@@ -856,6 +921,23 @@ impl App {
             selected_video: 0,
             parts: 1,
             segments_total: 1,
+            cuts: Vec::new(),
+            preview_time_secs: 0.0,
+            preview_playing: true,
+            preview_playhead: Arc::new(AtomicU64::new(0.0_f64.to_bits())),
+            preview_stream_epoch: Arc::new(AtomicU64::new(0)),
+            preview_stream_generation: 0,
+            preview_decoder_child: None,
+            preview_frame_dimensions: None,
+            preview_last_stream_started_at: Instant::now(),
+            preview_last_tick: Instant::now(),
+            pending_seek_target: None,
+            video_frame_texture: None,
+            video_blur_texture: None,
+            video_frame_time: 0.0,
+            timeline_dragging: false,
+            pending_cut_start: None,
+            restore_mode: false,
             part_settings: vec![PartSettings::default()],
             selected_part: 0,
             subtitle_source: SubtitleSourceSettings::default(),
@@ -897,6 +979,8 @@ impl App {
             video_duration_secs: None,
             description_generating: None,
             description_request_id: 0,
+            intro_generating: false,
+            intro_request_id: 0,
             preview_generating: false,
             preview_request_id: 0,
             preview_menu_open: false,
@@ -1065,6 +1149,7 @@ impl App {
             return;
         };
         let segments_total = self.segments_total.max(self.parts).max(part.slot + 1);
+        let cuts = self.cuts.clone();
 
         self.preview_request_id = self.preview_request_id.wrapping_add(1);
         let request_id = self.preview_request_id;
@@ -1076,7 +1161,7 @@ impl App {
         let tx = self.sender.clone();
         let repaint = self.egui_ctx.clone();
         thread::spawn(move || {
-            let result = generate_qwen_preview(&input, &part, segments_total, &tx);
+            let result = generate_qwen_preview(&input, &part, segments_total, &cuts, &tx);
             let _ = tx.send(WorkerMessage::PreviewImageReady {
                 request_id,
                 item_id,
@@ -1221,6 +1306,7 @@ impl App {
         let settings = &mut self.queue[index].settings;
         settings.parts = self.parts;
         settings.segments_total = self.segments_total;
+        settings.cuts = self.cuts.clone();
         settings.processing_expanded = self.processing_expanded;
         settings.selected_part = self.selected_part;
         settings.part_settings = self.part_settings.clone();
@@ -1232,6 +1318,7 @@ impl App {
         let settings = self.queue[index].settings.clone();
         self.parts = settings.parts.clamp(1, MAX_PARTS);
         self.segments_total = settings.segments_total.max(self.parts);
+        self.cuts = settings.cuts;
         self.processing_expanded = settings.processing_expanded;
         self.part_settings = settings.part_settings;
         self.subtitle_source = settings.subtitle_source;
@@ -1250,6 +1337,7 @@ impl App {
             return;
         }
         self.sync_current_video_settings();
+        self.cancel_intro_detection();
         self.selected_video = index;
         self.load_video_settings(index);
         self.reload_selected_video_preview();
@@ -1320,13 +1408,15 @@ impl App {
     }
 
     /// Длительность нарезки в секундах (последний отрезок забирает остаток).
+    /// Вырезанные фрагменты уже не входят в длительность.
     fn part_duration_secs(&self, index: usize) -> Option<f64> {
         let total = self.video_duration_secs?;
         let slot = self
             .part_settings
             .get(index)
             .map_or(index, |part| part.slot);
-        Some(segment_range(total, slot, self.segments_total).1)
+        let effective = effective_duration(total, &self.cuts);
+        Some(segment_range(effective, slot, self.segments_total).1)
     }
 
     fn current_run_index(&self) -> usize {
@@ -1495,6 +1585,8 @@ impl App {
                     let index = self.selected_video_index();
                     self.queue[index].path = path.to_string_lossy().into_owned();
                     self.queue[index].status = QueueStatus::Idle;
+                    // Вырезанные фрагменты относились к прежнему файлу.
+                    self.reset_cuts_for_new_source();
                     self.load_video_preview(path);
                 }
                 "banner" => {
@@ -1528,6 +1620,19 @@ impl App {
     }
 
     fn load_video_preview(&mut self, path: PathBuf) {
+        self.stop_preview_video_stream();
+        self.video_frame_texture = None;
+        self.video_blur_texture = None;
+        self.video_frame_time = 0.0;
+        self.preview_frame_dimensions = None;
+        self.preview_time_secs = 0.0;
+        self.preview_playhead
+            .store(0.0_f64.to_bits(), Ordering::Relaxed);
+        self.preview_playing = true;
+        self.preview_last_tick = Instant::now();
+        self.pending_cut_start = None;
+        self.restore_mode = false;
+        self.timeline_dragging = false;
         self.video_duration_secs = None;
         for settings in &mut self.part_settings {
             settings.zalipalki.selected_run = 0;
@@ -1553,6 +1658,19 @@ impl App {
     }
 
     fn clear_video_preview(&mut self) {
+        self.stop_preview_video_stream();
+        self.video_frame_texture = None;
+        self.video_blur_texture = None;
+        self.video_frame_time = 0.0;
+        self.preview_frame_dimensions = None;
+        self.preview_time_secs = 0.0;
+        self.preview_playhead
+            .store(0.0_f64.to_bits(), Ordering::Relaxed);
+        self.preview_playing = true;
+        self.preview_last_tick = Instant::now();
+        self.pending_cut_start = None;
+        self.restore_mode = false;
+        self.timeline_dragging = false;
         self.preview_generation = self.preview_generation.wrapping_add(1);
         self.preview_texture = None;
         self.preview_blur_texture = None;
@@ -1561,6 +1679,220 @@ impl App {
         self.video_duration_secs = None;
         for settings in &mut self.part_settings {
             settings.zalipalki.selected_run = 0;
+        }
+    }
+
+    /// Останавливает фоновый декодер кадров предпросмотра.
+    fn stop_preview_video_stream(&mut self) {
+        self.preview_stream_epoch.fetch_add(1, Ordering::Relaxed);
+        // Кадры старого потока не должны приниматься как кадры нового.
+        self.preview_stream_generation = self.preview_stream_generation.wrapping_add(1);
+        if let Some(mut child) = self.preview_decoder_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.pending_seek_target = None;
+    }
+
+    fn selected_video_file(&self) -> Option<PathBuf> {
+        let path = self.queue.get(self.selected_video_index())?.path.trim();
+        (!path.is_empty()).then(|| PathBuf::from(path))
+    }
+
+    /// Запускает поток кадров исходного видео с указанного времени (секунды
+    /// исходника). Декодер сам подстраивается под текущее положение шкалы.
+    fn start_preview_video_stream(&mut self, start: f64) {
+        if let Some(mut child) = self.preview_decoder_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.pending_seek_target = None;
+        let Some((width, height)) = self.preview_frame_dimensions else {
+            return;
+        };
+        let Some(path) = self.selected_video_file().filter(|path| path.is_file()) else {
+            return;
+        };
+        let Some(total) = self.video_duration_secs else {
+            return;
+        };
+        let start = start.clamp(0.0, total);
+        let generation = self
+            .preview_stream_epoch
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        self.preview_stream_generation = generation;
+        self.preview_last_stream_started_at = Instant::now();
+        self.preview_playhead
+            .store(start.to_bits(), Ordering::Relaxed);
+        let filter = format!("fps={PREVIEW_VIDEO_FPS},scale={width}:{height},setsar=1,format=rgba");
+        let mut command = hidden_command("ffmpeg");
+        command
+            .args(["-v", "error", "-ss", &format!("{start:.3}"), "-i"])
+            .arg(&path)
+            .args(["-an", "-sn", "-dn", "-vf", &filter])
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => return,
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        };
+        self.preview_decoder_child = Some(child);
+        let tx = self.sender.clone();
+        let repaint = self.egui_ctx.clone();
+        let epoch = Arc::clone(&self.preview_stream_epoch);
+        let playhead = Arc::clone(&self.preview_playhead);
+        let frame_bytes = width.saturating_mul(height).saturating_mul(4);
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut index: u64 = 0;
+            loop {
+                if epoch.load(Ordering::Relaxed) != generation {
+                    return;
+                }
+                if frame_bytes == 0 {
+                    return;
+                }
+                let mut buffer = vec![0u8; frame_bytes];
+                if reader.read_exact(&mut buffer).is_err() {
+                    break;
+                }
+                let frame_time = start + index as f64 / PREVIEW_VIDEO_FPS;
+                index += 1;
+                // Ждём, пока положение шкалы дойдёт до кадра; слишком старые
+                // кадры пропускаем, чтобы не отставать от воспроизведения.
+                let mut skip = false;
+                loop {
+                    if epoch.load(Ordering::Relaxed) != generation {
+                        return;
+                    }
+                    let current = f64::from_bits(playhead.load(Ordering::Relaxed));
+                    if frame_time + 0.35 < current {
+                        skip = true;
+                        break;
+                    }
+                    if frame_time <= current + 0.05 {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                if skip {
+                    continue;
+                }
+                if tx
+                    .send(WorkerMessage::VideoFrame {
+                        generation,
+                        time_secs: frame_time,
+                        width,
+                        height,
+                        rgba: buffer,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                repaint.request_repaint();
+            }
+            if epoch.load(Ordering::Relaxed) == generation {
+                let _ = tx.send(WorkerMessage::VideoStreamEnded { generation });
+                repaint.request_repaint();
+            }
+        });
+    }
+
+    /// Ставит предпросмотр на указанное время исходника и при необходимости
+    /// перезапускает декодер (с небольшим ограничением частоты при перетаскивании).
+    fn set_preview_time(&mut self, time: f64, immediate: bool) {
+        let Some(total) = self.video_duration_secs.filter(|total| *total > 0.0) else {
+            return;
+        };
+        let time = time.clamp(0.0, total);
+        self.preview_time_secs = time;
+        self.preview_playhead
+            .store(time.to_bits(), Ordering::Relaxed);
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.preview_last_stream_started_at);
+        if immediate || elapsed >= Duration::from_millis(140) {
+            self.pending_seek_target = None;
+            self.start_preview_video_stream(time);
+        } else {
+            self.pending_seek_target = Some(time);
+            self.egui_ctx
+                .request_repaint_after(Duration::from_millis(140).saturating_sub(elapsed));
+        }
+    }
+
+    /// Продвигает предпросмотр во времени с учётом скорости и пропускает
+    /// вырезанные фрагменты.
+    fn advance_preview_playback(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.preview_last_tick)
+            .as_secs_f64()
+            .clamp(0.0, 0.25);
+        self.preview_last_tick = now;
+        if let Some(target) = self.pending_seek_target {
+            let target = if self.preview_playing && !self.timeline_dragging {
+                self.preview_time_secs
+            } else {
+                target
+            };
+            let elapsed = now.duration_since(self.preview_last_stream_started_at);
+            if elapsed >= Duration::from_millis(140) {
+                self.start_preview_video_stream(target);
+            } else {
+                self.pending_seek_target = Some(target);
+                ctx.request_repaint_after(Duration::from_millis(140).saturating_sub(elapsed));
+            }
+        }
+        let Some(total) = self.video_duration_secs.filter(|total| *total > 0.0) else {
+            return;
+        };
+        if !self.selected_source_file_exists() {
+            return;
+        }
+        if self.preview_playing && !self.timeline_dragging {
+            let speed = self.current_part().speed.clamp(1.0, 5.0) as f64;
+            let effective = effective_duration(total, &self.cuts);
+            if effective > 0.05 {
+                let mut time = self.preview_time_secs + dt * speed;
+                let mut skipped_cut = false;
+                for _ in 0..16 {
+                    let before = time;
+                    for cut in &self.cuts {
+                        if let Some(cut) = cut.normalized(total) {
+                            if time >= cut.start && time < cut.end {
+                                time = cut.end;
+                                skipped_cut = true;
+                            }
+                        }
+                    }
+                    if (time - before).abs() < 1e-9 {
+                        break;
+                    }
+                }
+                let mut restart_stream = None;
+                if time >= total - 1e-6 {
+                    time = 0.0;
+                    restart_stream = Some(0.0);
+                } else if skipped_cut {
+                    restart_stream = Some(time);
+                }
+                self.preview_time_secs = time;
+                self.preview_playhead
+                    .store(time.to_bits(), Ordering::Relaxed);
+                if let Some(start) = restart_stream {
+                    self.start_preview_video_stream(start);
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
 
@@ -1623,6 +1955,7 @@ impl App {
         self.description_generating = None;
         self.description_request_id = self.description_request_id.wrapping_add(1);
         self.cancel_preview_generation();
+        self.cancel_intro_detection();
         self.preview_menu_open = false;
         self.sync_current_video_settings();
         let selected_id = self.queue[self.selected_video_index()].id;
@@ -1680,16 +2013,22 @@ impl App {
             .map_or(part_index, |part| part.slot);
         let selected_cues = if count > 1 {
             if let Some(total_duration) = self.video_duration_secs {
-                let (start, part_duration) = segment_range(total_duration, slot, count);
-                let clipped = clip_cues(cues, start, part_duration);
+                // Сначала переносим субтитры на шкалу без вырезанных
+                // фрагментов, затем берём реплики нужной нарезки.
+                let mapped = map_cues_through_cuts(cues, &self.cuts, total_duration);
+                let effective = effective_duration(total_duration, &self.cuts);
+                let (start, part_duration) = segment_range(effective, slot, count);
+                let clipped = clip_cues(&mapped, start, part_duration);
                 if clipped.is_empty() {
-                    cues.to_vec()
+                    mapped
                 } else {
                     clipped
                 }
             } else {
                 cues.to_vec()
             }
+        } else if let Some(total_duration) = self.video_duration_secs {
+            map_cues_through_cuts(cues, &self.cuts, total_duration)
         } else {
             cues.to_vec()
         };
@@ -1773,6 +2112,10 @@ impl App {
         }
         if matches!(self.current_subtitle_state(), Some(SubtitleState::Loading)) {
             self.set_log_message("Субтитры ещё загружаются — дождитесь окончания");
+            return;
+        }
+        if self.intro_generating {
+            self.set_log_message("Qwen ещё ищет заставку и рекламу — дождитесь окончания");
             return;
         }
 
@@ -2037,6 +2380,81 @@ impl App {
                         }
                     }
                 }
+                WorkerMessage::IntroReady {
+                    request_id,
+                    item_id,
+                    result,
+                } => {
+                    if request_id != self.intro_request_id {
+                        continue;
+                    }
+                    self.intro_generating = false;
+                    match result {
+                        Ok(cuts) if !cuts.is_empty() => {
+                            let selected_id = self
+                                .queue
+                                .get(self.selected_video_index())
+                                .map(|item| item.id);
+                            let mut added = Vec::new();
+                            let mut skipped = 0usize;
+                            for cut in cuts {
+                                let cut = if selected_id == Some(item_id) {
+                                    self.video_duration_secs
+                                        .and_then(|total| cut.normalized(total))
+                                        .unwrap_or(cut)
+                                } else {
+                                    cut
+                                };
+                                if self.push_cut_to_item(item_id, cut) {
+                                    added.push(cut);
+                                } else {
+                                    skipped += 1;
+                                }
+                            }
+                            if selected_id == Some(item_id) && !added.is_empty() {
+                                self.sync_current_video_settings();
+                            }
+                            if added.is_empty() {
+                                self.set_log_message(
+                                    "Qwen нашёл заставку или рекламу, но эти участки уже вырезаны."
+                                        .to_owned(),
+                                );
+                            } else {
+                                let ranges = added
+                                    .iter()
+                                    .map(|cut| {
+                                        format!(
+                                            "{}–{}",
+                                            format_timecode(cut.start),
+                                            format_timecode(cut.end)
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let skipped_note = if skipped > 0 {
+                                    format!(", уже вырезано: {skipped}")
+                                } else {
+                                    String::new()
+                                };
+                                self.set_log_message(format!(
+                                    "Вырезано отрезков заставки и рекламы: {} ({ranges}{skipped_note}).",
+                                    added.len()
+                                ));
+                            }
+                        }
+                        Ok(_) => {
+                            self.set_log_message(
+                                "Qwen не нашёл заставку или рекламу в субтитрах и на кадрах."
+                                    .to_owned(),
+                            );
+                        }
+                        Err(error) => {
+                            self.set_log_message(format!(
+                                "Не удалось найти заставку и рекламу по субтитрам и кадрам: {error}"
+                            ));
+                        }
+                    }
+                }
                 WorkerMessage::PreviewReady(generation, result)
                     if generation == self.preview_generation =>
                 {
@@ -2044,7 +2462,16 @@ impl App {
                     self.preview_deadline = None;
                     match result {
                         Ok(frame) => {
+                            let frame_width = frame.width;
+                            let frame_height = frame.height;
                             self.video_duration_secs = Some(frame.duration_secs);
+                            self.preview_time_secs = 0.0;
+                            self.preview_playhead
+                                .store(0.0_f64.to_bits(), Ordering::Relaxed);
+                            self.preview_frame_dimensions = Some((frame_width, frame_height));
+                            self.preview_playing = true;
+                            self.preview_last_tick = Instant::now();
+                            self.video_frame_time = 0.0;
                             let image = egui::ColorImage::from_rgba_unmultiplied(
                                 [frame.width, frame.height],
                                 &frame.rgba,
@@ -2064,6 +2491,7 @@ impl App {
                                     egui::TextureOptions::LINEAR,
                                 )
                             });
+                            self.start_preview_video_stream(0.0);
                         }
                         Err(error) => {
                             self.preview_texture = None;
@@ -2074,6 +2502,61 @@ impl App {
                     }
                 }
                 WorkerMessage::PreviewReady(_, _) => {}
+                WorkerMessage::VideoFrame {
+                    generation,
+                    time_secs,
+                    width,
+                    height,
+                    rgba,
+                } if generation == self.preview_stream_generation => {
+                    let playhead = self.preview_time_secs;
+                    if time_secs <= playhead + 0.25 && time_secs + 0.5 >= playhead {
+                        let image =
+                            egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+                        if let Some(texture) = self.video_frame_texture.as_mut() {
+                            if texture.size() == [width, height] {
+                                texture.set(image, egui::TextureOptions::LINEAR);
+                            } else {
+                                self.video_frame_texture = Some(ctx.load_texture(
+                                    "video-frame",
+                                    image,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            }
+                        } else {
+                            self.video_frame_texture = Some(ctx.load_texture(
+                                "video-frame",
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
+                        if width > height {
+                            let blur = blurred_video_cover_image(&rgba, width, height);
+                            if let Some(texture) = self.video_blur_texture.as_mut() {
+                                if texture.size() == [VIDEO_BLUR_WIDTH, VIDEO_BLUR_HEIGHT] {
+                                    texture.set(blur, egui::TextureOptions::LINEAR);
+                                } else {
+                                    self.video_blur_texture = Some(ctx.load_texture(
+                                        "video-frame-blur",
+                                        blur,
+                                        egui::TextureOptions::LINEAR,
+                                    ));
+                                }
+                            } else {
+                                self.video_blur_texture = Some(ctx.load_texture(
+                                    "video-frame-blur",
+                                    blur,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            }
+                        }
+                        self.video_frame_time = time_secs;
+                    }
+                }
+                WorkerMessage::VideoFrame { .. } => {}
+                WorkerMessage::VideoStreamEnded { generation }
+                    if generation == self.preview_stream_generation => {}
+                WorkerMessage::VideoStreamEnded { .. } => {}
                 WorkerMessage::BannerPreviewReady(generation, result)
                     if generation == self.banner_preview_generation =>
                 {
@@ -2182,6 +2665,8 @@ impl App {
                     let color_picker_open = ui.ctx().memory(|memory| memory.any_popup_open());
                     card(ui, |ui| self.draw_preview_card(ui));
                     ui.add_space(10.0);
+                    card(ui, |ui| self.draw_timeline_card(ui));
+                    ui.add_space(10.0);
                     card(ui, |ui| self.draw_queue_card(ui));
                     ui.add_space(10.0);
                     let log_rect = card(ui, |ui| self.draw_log_card(ui));
@@ -2229,6 +2714,8 @@ impl App {
             if self.preview_generating {
                 self.cancel_preview_generation();
             }
+            // Вырезанные фрагменты относятся к прежнему файлу.
+            self.reset_cuts_for_new_source();
             let index = self.selected_video_index();
             self.queue[index].status = QueueStatus::Idle;
             let item_id = self.queue[index].id;
@@ -2616,111 +3103,148 @@ impl App {
         let has_banner = Path::new(self.current_part().banner_path.trim()).is_file();
         let subtitles_ready = source_available && self.selected_subtitles_ready();
         let color_picker_position = self.color_picker_position;
-        let part = self.current_part_mut();
-        if has_banner {
+        let intro_generating = self.intro_generating;
+        let mut detect_intro = false;
+        {
+            let part = self.current_part_mut();
+            if has_banner {
+                ui.add_space(8.0);
+                ui.label(RichText::new("Наложение баннера").size(11.0).color(MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    selectable_chip(
+                        ui,
+                        &mut part.banner_mode,
+                        BannerMode::LoopBottom,
+                        "Внизу, в цикле",
+                    );
+                    selectable_chip(
+                        ui,
+                        &mut part.banner_mode,
+                        BannerMode::CenterPause,
+                        "Один раз по центру",
+                    );
+                });
+                ui.add_space(6.0);
+                toggle_chip(ui, &mut part.banner_remove_green, "Удалить зелёный фон");
+            }
             ui.add_space(8.0);
-            ui.label(RichText::new("Наложение баннера").size(11.0).color(MUTED));
+            ui.label(RichText::new("Цвет фона видео").size(11.0).color(MUTED));
             ui.horizontal_wrapped(|ui| {
+                selectable_chip(ui, &mut part.background, BackgroundMode::Blur, "Размытие");
+                selectable_chip(ui, &mut part.background, BackgroundMode::Black, "Чёрный");
                 selectable_chip(
                     ui,
-                    &mut part.banner_mode,
-                    BannerMode::LoopBottom,
-                    "Внизу, в цикле",
+                    &mut part.background,
+                    BackgroundMode::Fullscreen,
+                    "Во весь экран",
                 );
-                selectable_chip(
-                    ui,
-                    &mut part.banner_mode,
-                    BannerMode::CenterPause,
-                    "Один раз по центру",
+            });
+            ui.add_space(8.0);
+            let speed_value_width = 40.0;
+            let speed_label_width = ui.fonts(|fonts| {
+                fonts
+                    .layout_no_wrap(
+                        "Скорость".to_owned(),
+                        egui::FontId::proportional(11.0),
+                        MUTED,
+                    )
+                    .size()
+                    .x
+            });
+            let item_spacing = ui.spacing().item_spacing.x;
+            let slider_width =
+                (ui.available_width() - speed_label_width - speed_value_width - item_spacing * 2.0)
+                    .max(100.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Скорость").size(11.0).color(MUTED));
+                ui.add_sized(
+                    Vec2::new(speed_value_width, 30.0),
+                    egui::Label::new(
+                        RichText::new(format!("{:.1}×", part.speed))
+                            .color(TEXT)
+                            .strong(),
+                    ),
                 );
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = slider_width;
+                    let response = ui.add(
+                        egui::Slider::new(&mut part.speed, 1.0..=5.0)
+                            .step_by(0.1)
+                            .show_value(false),
+                    );
+                    if response.changed() {
+                        part.speed = (part.speed.clamp(1.0, 5.0) * 10.0).round() / 10.0;
+                    }
+                });
             });
             ui.add_space(6.0);
-            toggle_chip(ui, &mut part.banner_remove_green, "Удалить зелёный фон");
-        }
-        ui.add_space(8.0);
-        ui.label(RichText::new("Цвет фона видео").size(11.0).color(MUTED));
-        ui.horizontal_wrapped(|ui| {
-            selectable_chip(ui, &mut part.background, BackgroundMode::Blur, "Размытие");
-            selectable_chip(ui, &mut part.background, BackgroundMode::Black, "Чёрный");
-            selectable_chip(
-                ui,
-                &mut part.background,
-                BackgroundMode::Fullscreen,
-                "Во весь экран",
-            );
-        });
-        ui.add_space(8.0);
-        let speed_value_width = 32.0;
-        let speed_label_width = ui.fonts(|fonts| {
-            fonts
-                .layout_no_wrap(
-                    "Скорость".to_owned(),
-                    egui::FontId::proportional(11.0),
-                    MUTED,
-                )
-                .size()
-                .x
-        });
-        let item_spacing = ui.spacing().item_spacing.x;
-        let slider_width =
-            (ui.available_width() - speed_label_width - speed_value_width - item_spacing * 2.0)
-                .max(100.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Скорость").size(11.0).color(MUTED));
-            ui.add_sized(
-                Vec2::new(speed_value_width, 30.0),
-                egui::Label::new(
-                    RichText::new(format!("{:.0}×", part.speed))
-                        .color(TEXT)
+            ui.horizontal_wrapped(|ui| {
+                toggle_chip_enabled(
+                    ui,
+                    &mut part.use_subtitles,
+                    subtitles_ready,
+                    "Добавить субтитры",
+                );
+                toggle_chip_enabled(ui, &mut part.censor, subtitles_ready, "Добавить цензуру");
+                let intro_label = if intro_generating {
+                    "Qwen ищет заставку и рекламу…"
+                } else {
+                    "Вырезать заставку и рекламу"
+                };
+                let intro_button = egui::Button::new(
+                    RichText::new(intro_label)
+                        .size(11.0)
+                        .color(if subtitles_ready && !intro_generating {
+                            INPUT_TEXT
+                        } else {
+                            Color32::from_rgb(150, 155, 165)
+                        })
                         .strong(),
-                ),
-            );
-            ui.scope(|ui| {
-                ui.spacing_mut().slider_width = slider_width;
-                ui.add(
-                    egui::Slider::new(&mut part.speed, 1.0..=5.0)
-                        .step_by(1.0)
-                        .show_value(false),
+                )
+                .fill(Color32::WHITE)
+                .rounding(7.0);
+                if ui
+                    .add_enabled(
+                        source_available && subtitles_ready && !intro_generating,
+                        intro_button,
+                    )
+                    .clicked()
+                {
+                    detect_intro = true;
+                }
+            });
+            // Оформление субтитров настраивается только при включённых субтитрах.
+            let subtitle_style_enabled = part.use_subtitles;
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Цвет субтитров").size(11.0).color(MUTED));
+                color_field_enabled(
+                    ui,
+                    &mut part.subtitle_color,
+                    color_picker_position,
+                    subtitle_style_enabled,
+                );
+                ui.add_enabled(
+                    subtitle_style_enabled,
+                    egui::Checkbox::new(
+                        &mut part.subtitle_outline,
+                        RichText::new("Обводка").color(TEXT),
+                    ),
+                );
+                ui.label(RichText::new("Цвет обводки").size(11.0).color(MUTED));
+                color_field_enabled(
+                    ui,
+                    &mut part.subtitle_outline_color,
+                    color_picker_position,
+                    subtitle_style_enabled,
                 );
             });
-        });
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            toggle_chip_enabled(
-                ui,
-                &mut part.use_subtitles,
-                subtitles_ready,
-                "Добавить субтитры",
-            );
-            toggle_chip_enabled(ui, &mut part.censor, subtitles_ready, "Добавить цензуру");
-        });
-        // Оформление субтитров настраивается только при включённых субтитрах.
-        let subtitle_style_enabled = part.use_subtitles;
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Цвет субтитров").size(11.0).color(MUTED));
-            color_field_enabled(
-                ui,
-                &mut part.subtitle_color,
-                color_picker_position,
-                subtitle_style_enabled,
-            );
-            ui.add_enabled(
-                subtitle_style_enabled,
-                egui::Checkbox::new(
-                    &mut part.subtitle_outline,
-                    RichText::new("Обводка").color(TEXT),
-                ),
-            );
-            ui.label(RichText::new("Цвет обводки").size(11.0).color(MUTED));
-            color_field_enabled(
-                ui,
-                &mut part.subtitle_outline_color,
-                color_picker_position,
-                subtitle_style_enabled,
-            );
-        });
+        }
+        if detect_intro {
+            self.start_intro_detection();
+        }
         ui.add_space(8.0);
+        let part = self.current_part_mut();
         ui.horizontal(|ui| {
             ui.label(RichText::new("Заголовок").size(11.0).color(MUTED));
             ui.add(
@@ -3125,7 +3649,7 @@ impl App {
         ui.add_space(10.0);
         ui.vertical_centered(|ui| {
             let toggle = self.zalipalka_paused;
-            if draw_play_pause_button(ui, toggle) {
+            if draw_play_pause_button(ui, toggle, true) {
                 self.zalipalka_paused = !self.zalipalka_paused;
             }
         });
@@ -3298,76 +3822,66 @@ impl App {
         let (screen, screen_rounding) = paint_phone_body(ui, preview, preview_scale);
         let (right_screen, right_screen_rounding) =
             paint_phone_body(ui, right_preview, preview_scale);
-        let blur_preview = if part.background == BackgroundMode::Blur {
-            self.preview_blur_texture.as_ref()
-        } else {
-            None
-        };
-        let preview_content = if let Some(texture) = blur_preview {
-            let image_size = texture.size_vec2();
-            let image_aspect = image_size.x / image_size.y;
-            let preview_aspect = preview.width() / preview.height();
-            let visible_height = (image_aspect / preview_aspect).min(1.0);
-            let uv = egui::Rect::from_min_max(
-                egui::pos2(0.0, (1.0 - visible_height) * 0.5),
-                egui::pos2(1.0, (1.0 + visible_height) * 0.5),
-            );
-            Some((texture, preview, uv))
-        } else if let Some(texture) = &self.preview_texture {
+        // В телефоне «Вид видео» показывается настоящее видео (последний
+        // декодированный кадр), а фон настраивается так же, как у готового ролика.
+        let frame_texture = self
+            .video_frame_texture
+            .as_ref()
+            .or(self.preview_texture.as_ref());
+        if let Some(texture) = frame_texture {
             let image_size = texture.size_vec2();
             let horizontal = image_size.x > image_size.y;
             let image_aspect = image_size.x / image_size.y;
             let preview_aspect = preview.width() / preview.height();
-            let (image_rect, uv) = if part.background == BackgroundMode::Fullscreen {
-                // «Во весь экран»: заполняем вертикальный экран, обрезая края
-                // и оставляя центральную часть кадра.
-                let (uv_min, uv_max) = if image_aspect > preview_aspect {
-                    let visible_width = preview_aspect / image_aspect;
-                    (
-                        egui::pos2((1.0 - visible_width) * 0.5, 0.0),
-                        egui::pos2((1.0 + visible_width) * 0.5, 1.0),
-                    )
-                } else {
-                    let visible_height = image_aspect / preview_aspect;
-                    (
-                        egui::pos2(0.0, (1.0 - visible_height) * 0.5),
-                        egui::pos2(1.0, (1.0 + visible_height) * 0.5),
-                    )
-                };
-                (preview, egui::Rect::from_min_max(uv_min, uv_max))
-            } else if horizontal {
-                let fit_scale =
-                    (preview.width() / image_size.x).min(preview.height() / image_size.y);
-                let size = image_size * fit_scale;
-                (
-                    egui::Rect::from_center_size(preview.center(), size),
-                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            let full_uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+            let cover_uv = if image_aspect > preview_aspect {
+                let visible_width = preview_aspect / image_aspect;
+                egui::Rect::from_min_max(
+                    egui::pos2((1.0 - visible_width) * 0.5, 0.0),
+                    egui::pos2((1.0 + visible_width) * 0.5, 1.0),
                 )
             } else {
-                let (uv_min, uv_max) = if image_aspect > preview_aspect {
-                    let visible_width = preview_aspect / image_aspect;
-                    (
-                        egui::pos2((1.0 - visible_width) * 0.5, 0.0),
-                        egui::pos2((1.0 + visible_width) * 0.5, 1.0),
-                    )
-                } else {
-                    let visible_height = image_aspect / preview_aspect;
-                    (
-                        egui::pos2(0.0, (1.0 - visible_height) * 0.5),
-                        egui::pos2(1.0, (1.0 + visible_height) * 0.5),
-                    )
-                };
-                (preview, egui::Rect::from_min_max(uv_min, uv_max))
+                let visible_height = image_aspect / preview_aspect;
+                egui::Rect::from_min_max(
+                    egui::pos2(0.0, (1.0 - visible_height) * 0.5),
+                    egui::pos2(1.0, (1.0 + visible_height) * 0.5),
+                )
             };
-            Some((texture, image_rect, uv))
-        } else {
-            None
-        };
-        if let Some((texture, image_rect, uv)) = preview_content {
-            paint_clipped_texture(ui, texture, image_rect, uv, screen, 0.0);
+            let fit_scale = (preview.width() / image_size.x).min(preview.height() / image_size.y);
+            let fitted_rect =
+                egui::Rect::from_center_size(preview.center(), image_size * fit_scale);
+            match part.background {
+                BackgroundMode::Blur if horizontal => {
+                    let blur_texture = self
+                        .video_blur_texture
+                        .as_ref()
+                        .or(self.preview_blur_texture.as_ref());
+                    if let Some(blur) = blur_texture {
+                        paint_clipped_texture(ui, blur, preview, full_uv, screen, 0.0);
+                    }
+                    paint_clipped_texture(ui, texture, fitted_rect, full_uv, screen, 0.0);
+                }
+                BackgroundMode::Fullscreen => {
+                    paint_clipped_texture(ui, texture, preview, cover_uv, screen, 0.0);
+                }
+                _ => {
+                    if horizontal {
+                        paint_clipped_texture(ui, texture, fitted_rect, full_uv, screen, 0.0);
+                    } else {
+                        paint_clipped_texture(ui, texture, preview, cover_uv, screen, 0.0);
+                    }
+                }
+            }
         } else {
             paint_phone_placeholder(ui, screen, preview_scale);
         }
+        let toggle_play = ui
+            .interact(
+                screen,
+                ui.id().with("preview-video-toggle"),
+                egui::Sense::click(),
+            )
+            .clicked();
         if part.zalipalki.enabled {
             let preset_index = zalipalki::preset_index(self.current_run().kind);
             if let Some(texture) = self.zalipalka_preset_textures.get(preset_index) {
@@ -3548,6 +4062,12 @@ impl App {
             right_screen_rounding,
             Color32::from_rgb(70, 75, 85),
         );
+        if toggle_play {
+            self.preview_playing = !self.preview_playing;
+            self.preview_last_tick = Instant::now();
+            self.preview_playhead
+                .store(self.preview_time_secs.to_bits(), Ordering::Relaxed);
+        }
     }
 
     fn draw_queue_card(&mut self, ui: &mut egui::Ui) {
@@ -3573,6 +4093,7 @@ impl App {
         ui.add_space(8.0);
         let subtitles_loading =
             matches!(self.current_subtitle_state(), Some(SubtitleState::Loading));
+        let intro_generating = self.intro_generating;
         let start_label = if self.running {
             "ОБРАБОТКА…".to_owned()
         } else {
@@ -3584,7 +4105,10 @@ impl App {
                     .fill(ACCENT)
                     .min_size(Vec2::new(172.0, 36.0));
             if ui
-                .add_enabled(!self.running && !subtitles_loading, button)
+                .add_enabled(
+                    !self.running && !subtitles_loading && !intro_generating,
+                    button,
+                )
                 .clicked()
             {
                 self.start();
@@ -3695,6 +4219,7 @@ impl App {
         }
         if remove_item {
             self.cancel_preview_generation();
+            self.cancel_intro_detection();
             self.preview_menu_open = false;
             self.sync_current_video_settings();
             let index = self.selected_video_index();
@@ -3711,12 +4236,471 @@ impl App {
         }
     }
 
+    /// Карточка «Шкала видео» под предпросмотром: перетаскиваемая точка,
+    /// серые вырезанные участки и кнопки «Вырезать» / «Вернуть» / пауза.
+    fn draw_timeline_card(&mut self, ui: &mut egui::Ui) {
+        let has_source = self.selected_source_file_exists();
+        let total = self
+            .video_duration_secs
+            .filter(|total| has_source && total.is_finite() && *total > 0.0);
+        let speed = self.current_part().speed.clamp(1.0, 5.0) as f64;
+        let cuts = self.cuts.clone();
+        let pending_start = self.pending_cut_start;
+        let restore_mode = self.restore_mode;
+        let current_time = self.preview_time_secs;
+        let playing = self.preview_playing;
+
+        section_title(ui, "", "Шкала видео", "Обрезать видео");
+
+        let mut cut_clicked = false;
+        let mut restore_clicked = false;
+        let mut pause_clicked = false;
+        let mut scrub_target: Option<f64> = None;
+        let mut scrub_immediate = false;
+        let mut drag_started = false;
+        let mut drag_stopped = false;
+        let mut restore_index: Option<usize> = None;
+
+        if let Some(total) = total {
+            ui.add_space(10.0);
+            let timeline_width = ui.available_width();
+            let (rect, response) = ui.allocate_exact_size(
+                Vec2::new(timeline_width, 46.0),
+                egui::Sense::click_and_drag(),
+            );
+            let painter = ui.painter();
+            let line_y = rect.top() + 15.0;
+            let side_inset = 9.0;
+            let label_gap = 8.0;
+            let label_font = egui::FontId::proportional(10.0);
+            let start_label = format_timecode(0.0);
+            let duration_label = format_timecode(effective_duration(total, &cuts) / speed);
+            let measure_label = |text: &str| {
+                ui.fonts(|fonts| {
+                    fonts
+                        .layout_no_wrap(text.to_owned(), label_font.clone(), TEXT)
+                        .size()
+                        .x
+                })
+            };
+            let start_label_width = measure_label(&start_label);
+            let duration_label_width = measure_label(&duration_label);
+            // Слева до подписи «0:00» и справа от итогового времени одинаковые
+            // отступы до краёв, а от подписей до концов шкалы — одинаковые зазоры.
+            let x_left = rect.left() + side_inset + start_label_width + label_gap;
+            let x_right =
+                (rect.right() - side_inset - duration_label_width - label_gap).max(x_left + 1.0);
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(x_left, line_y - 2.0),
+                    egui::pos2(x_right, line_y + 2.0),
+                ),
+                2.0,
+                ACCENT,
+            );
+            let cuts_rects: Vec<(usize, egui::Rect)> = cuts
+                .iter()
+                .enumerate()
+                .filter_map(|(index, cut)| {
+                    let cut = cut.normalized(total)?;
+                    let x0 = timeline_time_to_x(cut.start, total, x_left, x_right);
+                    let x1 = timeline_time_to_x(cut.end, total, x_left, x_right);
+                    Some((
+                        index,
+                        egui::Rect::from_min_max(
+                            egui::pos2(x0.min(x1), line_y - 5.0),
+                            egui::pos2(x0.max(x1), line_y + 5.0),
+                        ),
+                    ))
+                })
+                .collect();
+            let hover_pos = response.hover_pos();
+            let hovered_cut = if restore_mode {
+                hover_pos.and_then(|pos| {
+                    cuts_rects
+                        .iter()
+                        .find(|(_, cut_rect)| cut_rect.expand2(Vec2::new(4.0, 10.0)).contains(pos))
+                        .map(|(index, _)| *index)
+                })
+            } else {
+                None
+            };
+            for (index, cut_rect) in &cuts_rects {
+                let color = if hovered_cut == Some(*index) {
+                    Color32::from_rgb(160, 166, 180)
+                } else {
+                    CUT_GRAY
+                };
+                painter.rect_filled(*cut_rect, 3.0, color);
+            }
+            if let Some(start) = pending_start {
+                let x = timeline_time_to_x(start, total, x_left, x_right);
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(x - 1.5, line_y - 11.0),
+                        egui::pos2(x + 1.5, line_y + 11.0),
+                    ),
+                    1.5,
+                    Color32::from_rgb(158, 164, 178),
+                );
+            }
+            let timeline_span = timeline_duration(total, speed);
+            let step = timeline_tick_step(timeline_span);
+            let tick_count = (timeline_span / step).floor().max(0.0) as usize;
+            for index in 1..=tick_count.min(12) {
+                let tick = index as f64 * step;
+                if tick > timeline_span + 1e-6 {
+                    break;
+                }
+                let x = x_left + (x_right - x_left) * (tick / timeline_span).clamp(0.0, 1.0) as f32;
+                painter.line_segment(
+                    [egui::pos2(x, line_y + 4.0), egui::pos2(x, line_y + 8.0)],
+                    Stroke::new(1.0_f32, MUTED),
+                );
+                painter.text(
+                    egui::pos2(x, line_y + 18.0),
+                    egui::Align2::CENTER_CENTER,
+                    format_timecode(tick),
+                    egui::FontId::proportional(9.0),
+                    MUTED,
+                );
+            }
+            painter.text(
+                egui::pos2(x_left - label_gap, line_y),
+                egui::Align2::RIGHT_CENTER,
+                &start_label,
+                label_font.clone(),
+                TEXT,
+            );
+            painter.text(
+                egui::pos2(x_right + label_gap, line_y),
+                egui::Align2::LEFT_CENTER,
+                &duration_label,
+                label_font,
+                TEXT,
+            );
+            let dot_x = timeline_time_to_x(current_time.clamp(0.0, total), total, x_left, x_right);
+            let dot_center = egui::pos2(dot_x, line_y);
+            painter.circle_filled(dot_center, 7.0, Color32::WHITE);
+            painter.circle_stroke(dot_center, 7.0, Stroke::new(3.0_f32, ACCENT));
+
+            if restore_mode {
+                if hovered_cut.is_some() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if response.clicked() {
+                    if let Some(pos) = response.interact_pointer_pos().or(hover_pos) {
+                        restore_index = cuts_rects
+                            .iter()
+                            .find(|(_, cut_rect)| {
+                                cut_rect.expand2(Vec2::new(4.0, 10.0)).contains(pos)
+                            })
+                            .map(|(index, _)| *index);
+                    }
+                }
+            } else {
+                if response.hovered() || response.dragged() {
+                    ui.ctx().set_cursor_icon(if response.dragged() {
+                        egui::CursorIcon::Grabbing
+                    } else {
+                        egui::CursorIcon::Grab
+                    });
+                }
+                if response.drag_started() {
+                    drag_started = true;
+                }
+                if response.drag_stopped() {
+                    drag_stopped = true;
+                }
+                if response.dragged() || response.clicked() {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        scrub_target = Some(timeline_x_to_time(pos.x, total, x_left, x_right));
+                        scrub_immediate = response.clicked() || response.drag_started();
+                    }
+                }
+            }
+        }
+
+        ui.add_space(8.0);
+        let button_height = 36.0;
+        let cut_width = 82.0;
+        let restore_width = 82.0;
+        let pause_width = 56.0;
+        let row_spacing = ui.spacing().item_spacing.x;
+        let row_width = cut_width + restore_width + pause_width + row_spacing * 2.0;
+        ui.horizontal(|ui| {
+            ui.add_space(((ui.available_width() - row_width) * 0.5).max(0.0));
+            let cut_button = egui::Button::new(
+                RichText::new("Вырезать")
+                    .size(11.0)
+                    .color(INPUT_TEXT)
+                    .strong(),
+            )
+            .fill(Color32::WHITE)
+            .rounding(8.0)
+            .min_size(Vec2::new(cut_width, button_height));
+            if ui.add_enabled(total.is_some(), cut_button).clicked() {
+                cut_clicked = true;
+            }
+            let restore_button = if restore_mode {
+                egui::Button::new(
+                    RichText::new("Вернуть")
+                        .size(11.0)
+                        .color(Color32::WHITE)
+                        .strong(),
+                )
+                .fill(ACCENT)
+                .stroke(Stroke::new(1.0_f32, ACCENT))
+                .rounding(8.0)
+                .min_size(Vec2::new(restore_width, button_height))
+            } else {
+                egui::Button::new(RichText::new("Вернуть").size(11.0).color(TEXT).strong())
+                    .fill(PANEL_LIGHT)
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(55, 63, 78)))
+                    .rounding(8.0)
+                    .min_size(Vec2::new(restore_width, button_height))
+            };
+            if ui.add_enabled(!cuts.is_empty(), restore_button).clicked() {
+                restore_clicked = true;
+            }
+            let pause_clicked_now = ui
+                .add_enabled_ui(total.is_some(), |ui| {
+                    draw_play_pause_button(ui, !playing, total.is_some())
+                })
+                .inner;
+            if pause_clicked_now {
+                pause_clicked = true;
+            }
+        });
+
+        if drag_started {
+            self.timeline_dragging = true;
+        }
+        if drag_stopped {
+            self.timeline_dragging = false;
+            self.preview_last_tick = Instant::now();
+        }
+        if let Some(time) = scrub_target {
+            self.set_preview_time(time, scrub_immediate);
+        }
+        if let Some(index) = restore_index {
+            self.restore_cut(index);
+            if self.cuts.is_empty() {
+                self.restore_mode = false;
+            }
+        }
+        if restore_clicked {
+            self.restore_mode = !self.restore_mode;
+            if self.restore_mode {
+                self.pending_cut_start = None;
+                self.timeline_dragging = false;
+                self.set_log_message(
+                    "Выберите серый участок на шкале, чтобы вернуть его.".to_owned(),
+                );
+            } else {
+                self.set_log_message("Возврат фрагментов отменён.".to_owned());
+            }
+        }
+        if pause_clicked && total.is_some() {
+            self.preview_playing = !self.preview_playing;
+            self.preview_last_tick = Instant::now();
+            self.preview_playhead
+                .store(self.preview_time_secs.to_bits(), Ordering::Relaxed);
+        }
+        if cut_clicked {
+            if let Some(total) = total {
+                self.restore_mode = false;
+                self.preview_playing = false;
+                self.preview_playhead
+                    .store(self.preview_time_secs.to_bits(), Ordering::Relaxed);
+                self.preview_last_tick = Instant::now();
+                match self.pending_cut_start.take() {
+                    None => {
+                        let start = self.preview_time_secs.clamp(0.0, total);
+                        self.pending_cut_start = Some(start);
+                        self.set_log_message(
+                            "Начало фрагмента отмечено. Переместите точку на шкале и нажмите «Вырезать» ещё раз."
+                                .to_owned(),
+                        );
+                    }
+                    Some(start) => {
+                        let end = self.preview_time_secs.clamp(0.0, total);
+                        match merge_new_cut(&self.cuts, start, end, total) {
+                            Err(NewCutError::TooShort) => {
+                                self.set_log_message(
+                                    "Точка не сдвинулась: переместите её по шкале и нажмите «Вырезать» ещё раз."
+                                        .to_owned(),
+                                );
+                            }
+                            Err(NewCutError::AlreadyCut) => {
+                                self.set_log_message(
+                                    "Этот участок уже вырезан: переместите точку за пределы серой зоны."
+                                        .to_owned(),
+                                );
+                            }
+                            Ok((cut, replaced)) => {
+                                let mut kept = self
+                                    .cuts
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(index, _)| !replaced.contains(index))
+                                    .map(|(_, cut)| *cut)
+                                    .collect::<Vec<_>>();
+                                kept.push(cut);
+                                kept.sort_by(|left, right| left.start.total_cmp(&right.start));
+                                self.cuts = kept;
+                                self.sync_current_video_settings();
+                                self.set_log_message(format!(
+                                    "Вырезан фрагмент {}–{}.",
+                                    format_timecode(cut.start),
+                                    format_timecode(cut.end)
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Сбрасывает вырезанные фрагменты при смене исходного файла и отменяет
+    /// незавершённый поиск заставки для прежнего ролика.
+    fn reset_cuts_for_new_source(&mut self) {
+        self.cuts.clear();
+        self.pending_cut_start = None;
+        self.restore_mode = false;
+        self.timeline_dragging = false;
+        self.cancel_intro_detection();
+        self.sync_current_video_settings();
+    }
+
+    /// Перестаёт ждать результат поиска заставки: ответ прежнего запроса
+    /// будет проигнорирован по номеру запроса.
+    fn cancel_intro_detection(&mut self) {
+        if self.intro_generating {
+            self.intro_request_id = self.intro_request_id.wrapping_add(1);
+            self.intro_generating = false;
+        }
+    }
+
+    fn restore_cut(&mut self, index: usize) {
+        if index >= self.cuts.len() {
+            return;
+        }
+        let cut = self.cuts.remove(index);
+        self.sync_current_video_settings();
+        self.set_log_message(format!(
+            "Фрагмент {}–{} восстановлен.",
+            format_timecode(cut.start),
+            format_timecode(cut.end)
+        ));
+    }
+
+    /// Добавляет вырезанный интервал в настройки ролика. Возвращает false,
+    /// если ролик не найден или точно такой же интервал уже вырезан.
+    /// Пересекающиеся интервалы добавляются: при обработке они объединяются.
+    fn push_cut_to_item(&mut self, item_id: u64, cut: CutRange) -> bool {
+        let selected_id = self
+            .queue
+            .get(self.selected_video_index())
+            .map(|item| item.id);
+        let updated = {
+            let Some(item) = self.queue.iter_mut().find(|item| item.id == item_id) else {
+                return false;
+            };
+            if item
+                .settings
+                .cuts
+                .iter()
+                .any(|existing| cut_ranges_equal(*existing, cut))
+            {
+                return false;
+            }
+            item.settings.cuts.push(cut);
+            item.settings
+                .cuts
+                .sort_by(|left, right| left.start.total_cmp(&right.start));
+            item.settings.cuts.clone()
+        };
+        if selected_id == Some(item_id) {
+            self.cuts = updated;
+        }
+        true
+    }
+
+    fn start_intro_detection(&mut self) {
+        if self.intro_generating {
+            self.set_log_message("Поиск заставки уже идёт — дождитесь окончания.".to_owned());
+            return;
+        }
+        let Some(item_id) = self
+            .queue
+            .get(self.selected_video_index())
+            .map(|item| item.id)
+        else {
+            return;
+        };
+        let video_path = self
+            .queue
+            .get(self.selected_video_index())
+            .map(|item| item.path.trim().to_owned())
+            .unwrap_or_default();
+        if video_path.is_empty() || !Path::new(&video_path).is_file() {
+            self.set_log_message("Сначала выберите существующий исходный видеофайл.".to_owned());
+            return;
+        }
+        let cues = match self.current_subtitle_state() {
+            Some(SubtitleState::Ready { cues, .. }) => cues.clone(),
+            Some(SubtitleState::Loading) => {
+                self.set_log_message("Дождитесь окончания загрузки субтитров.".to_owned());
+                return;
+            }
+            _ => {
+                self.set_log_message(
+                    "Сначала загрузите субтитры в карточке «Медиафайлы».".to_owned(),
+                );
+                return;
+            }
+        };
+        if cues.is_empty() {
+            self.set_log_message("В субтитрах нет реплик для поиска заставки.".to_owned());
+            return;
+        }
+        self.intro_request_id = self.intro_request_id.wrapping_add(1);
+        let request_id = self.intro_request_id;
+        self.intro_generating = true;
+        let duration = self
+            .video_duration_secs
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(0.0);
+        self.set_log_message(
+            "Qwen3-VL ищет заставку и рекламу: проверяет субтитры и кадры…".to_owned(),
+        );
+        let tx = self.sender.clone();
+        let repaint = self.egui_ctx.clone();
+        thread::spawn(move || {
+            let result = run_qwen_intro_detection(&cues, Path::new(&video_path), duration);
+            let _ = tx.send(WorkerMessage::IntroReady {
+                request_id,
+                item_id,
+                result,
+            });
+            repaint.request_repaint();
+        });
+    }
+
     fn set_log_message(&mut self, message: impl Into<String>) {
         let message = message.into();
         self.log_message = compact_log_message(&message);
         if let Err(error) = append_app_log(&message) {
             self.log_message = compact_log_message(&format!("Ошибка записи app.log: {error}"));
         }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.stop_preview_video_stream();
     }
 }
 
@@ -3792,6 +4776,247 @@ fn segment_range(total: f64, slot: usize, total_slots: usize) -> (f64, f64) {
         (start, (total - start).max(0.0))
     } else {
         (start, segment)
+    }
+}
+
+impl CutRange {
+    /// Обрезает границы по длительности исходника; слишком короткие
+    /// (меньше 0,05 с) фрагменты не считаются вырезанными.
+    fn normalized(self, total: f64) -> Option<Self> {
+        let total = total.max(0.0);
+        let start = self.start.clamp(0.0, total);
+        let end = self.end.clamp(0.0, total);
+        (end - start > 0.05).then_some(Self { start, end })
+    }
+}
+
+/// Причина, по которой новый вырезаемый интервал нельзя добавить на шкалу.
+#[derive(Debug, PartialEq)]
+enum NewCutError {
+    /// Точка не сдвинулась или интервал получился слишком коротким.
+    TooShort,
+    /// Весь интервал уже входит в существующий серый участок.
+    AlreadyCut,
+}
+
+/// Объединяет новый вырезаемый интервал с уже вырезанными участками:
+/// пересекающиеся или соприкасающиеся с ним серые участки сливаются в один
+/// общий отрезок (всё пространство между ними становится серым). Возвращает
+/// итоговый серый отрезок и индексы существующих участков, которые он заменяет.
+fn merge_new_cut(
+    existing: &[CutRange],
+    start: f64,
+    end: f64,
+    total: f64,
+) -> Result<(CutRange, Vec<usize>), NewCutError> {
+    let raw = CutRange {
+        start: start.min(end),
+        end: start.max(end),
+    }
+    .normalized(total)
+    .ok_or(NewCutError::TooShort)?;
+    // Интервал целиком внутри одного серого участка ничего не меняет.
+    if existing
+        .iter()
+        .filter_map(|cut| cut.normalized(total))
+        .any(|cut| cut.start <= raw.start + 1e-6 && raw.end <= cut.end + 1e-6)
+    {
+        return Err(NewCutError::AlreadyCut);
+    }
+    let mut merged = raw;
+    let mut replaced = Vec::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (index, cut) in existing.iter().enumerate() {
+            if replaced.contains(&index) {
+                continue;
+            }
+            let Some(cut) = cut.normalized(total) else {
+                continue;
+            };
+            if cut.start <= merged.end + 1e-6 && cut.end >= merged.start - 1e-6 {
+                merged.start = merged.start.min(cut.start);
+                merged.end = merged.end.max(cut.end);
+                replaced.push(index);
+                changed = true;
+            }
+        }
+    }
+    replaced.sort_unstable();
+    Ok((merged, replaced))
+}
+
+/// Длительность шкалы с учётом скорости воспроизведения: весь исходник,
+/// ускоренный в `speed` раз.
+fn timeline_duration(total: f64, speed: f64) -> f64 {
+    total.max(0.0) / speed.max(0.01)
+}
+
+/// Шаг засечек под шкалой: не больше шести-семи отметок на шкале.
+fn timeline_tick_step(duration: f64) -> f64 {
+    const STEPS: [f64; 15] = [
+        1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0, 1800.0, 3600.0, 7200.0,
+        14400.0,
+    ];
+    let duration = duration.max(0.0);
+    for step in STEPS {
+        if duration / step <= 6.0 {
+            return step;
+        }
+    }
+    (duration / 6.0).ceil().max(1.0)
+}
+
+/// Переводит время исходника в координату X на шкале.
+fn timeline_time_to_x(source_time: f64, total: f64, left: f32, right: f32) -> f32 {
+    let fraction = if total > 0.0 {
+        (source_time / total).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    left + (right - left) * fraction as f32
+}
+
+/// Переводит координату X на шкале во время исходника.
+fn timeline_x_to_time(x: f32, total: f64, left: f32, right: f32) -> f64 {
+    if right <= left || total <= 0.0 {
+        return 0.0;
+    }
+    let fraction = ((x - left) / (right - left)).clamp(0.0, 1.0) as f64;
+    fraction * total
+}
+
+/// Совпадают ли два вырезанных интервала (с точностью до миллисекунды).
+fn cut_ranges_equal(left: CutRange, right: CutRange) -> bool {
+    (left.start - right.start).abs() < 1e-3 && (left.end - right.end).abs() < 1e-3
+}
+
+/// Оставшиеся после вырезания непрерывные интервалы исходника.
+fn kept_ranges(total: f64, cuts: &[CutRange]) -> Vec<(f64, f64)> {
+    let total = total.max(0.0);
+    let mut removed: Vec<(f64, f64)> = cuts
+        .iter()
+        .filter_map(|cut| cut.normalized(total))
+        .map(|cut| (cut.start, cut.end))
+        .collect();
+    removed.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (start, end) in removed {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 + 1e-9 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    let mut kept = Vec::new();
+    let mut cursor = 0.0;
+    for (start, end) in merged {
+        if start > cursor + 1e-9 {
+            kept.push((cursor, start));
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < total - 1e-9 {
+        kept.push((cursor, total));
+    }
+    kept
+}
+
+/// Длительность ролика после удаления вырезанных фрагментов.
+fn effective_duration(total: f64, cuts: &[CutRange]) -> f64 {
+    kept_ranges(total, cuts)
+        .iter()
+        .map(|(start, end)| (end - start).max(0.0))
+        .sum()
+}
+
+/// Переводит время на шкале без вырезанных фрагментов во время исходника.
+fn effective_to_source_time(total: f64, cuts: &[CutRange], time: f64) -> f64 {
+    let mut remaining = time.max(0.0);
+    for (start, end) in kept_ranges(total, cuts) {
+        let length = end - start;
+        if remaining <= length + 1e-9 {
+            return start + remaining.min(length);
+        }
+        remaining -= length;
+    }
+    total
+}
+
+/// Переносит реплики субтитров на шкалу без вырезанных фрагментов:
+/// реплики внутри вырезанного участка отбрасываются, остальные сдвигаются.
+fn map_cues_through_cuts(cues: &[SubtitleCue], cuts: &[CutRange], total: f64) -> Vec<SubtitleCue> {
+    if cuts.is_empty() || total <= 0.0 {
+        return cues.to_vec();
+    }
+    let mut mapped = Vec::new();
+    let mut effective_offset = 0.0;
+    for (kept_start, kept_end) in kept_ranges(total, cuts) {
+        for cue in cues {
+            let start = cue.start.max(kept_start);
+            let end = cue.end.min(kept_end);
+            if end > start + 1e-9 {
+                mapped.push(SubtitleCue {
+                    start: effective_offset + (start - kept_start),
+                    end: effective_offset + (end - kept_start),
+                    text: cue.text.clone(),
+                });
+            }
+        }
+        effective_offset += kept_end - kept_start;
+    }
+    mapped.sort_by(|left, right| left.start.total_cmp(&right.start));
+    mapped
+}
+
+/// Время в формате «м:сс» или «ч:мм:сс».
+fn format_timecode(seconds: f64) -> String {
+    let total = seconds.max(0.0).round() as u64;
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes}:{secs:02}")
+    }
+}
+
+/// Разбирает время из «секунд», «мм:сс» или «ч:мм:сс».
+#[allow(dead_code)]
+fn parse_timecode(value: &str) -> Option<f64> {
+    let value = value.trim().replace(',', ".");
+    if value.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = value.split(':').collect();
+    let numbers: Vec<f64> = parts
+        .iter()
+        .map(|part| part.trim().parse::<f64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let seconds = match numbers.as_slice() {
+        [seconds] => *seconds,
+        [minutes, seconds] => minutes * 60.0 + seconds,
+        [hours, minutes, seconds] => hours * 3600.0 + minutes * 60.0 + seconds,
+        _ => return None,
+    };
+    (seconds.is_finite() && seconds >= 0.0).then_some(seconds)
+}
+
+/// Не даёт ввести в поле времени значение больше длительности видео:
+/// если введённое время превышает её, поле заменяется длительностью ролика.
+#[allow(dead_code)]
+fn clamp_timecode_input(text: &mut String, total: f64) {
+    if total <= 0.0 || !total.is_finite() {
+        return;
+    }
+    if let Some(value) = parse_timecode(text) {
+        if value > total + 1e-9 {
+            *text = format_timecode(total);
+        }
     }
 }
 
@@ -3911,6 +5136,7 @@ fn queue_job(item: &QueueItem, subtitle_cues: &[SubtitleCue]) -> JobConfig {
         parts,
         selected_part,
         segments_total,
+        cuts: item.settings.cuts.clone(),
         part_settings,
         subtitle_cues: subtitle_cues.to_vec(),
         publish,
@@ -3965,6 +5191,7 @@ fn publish_temp_root() -> PathBuf {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker(ctx);
+        self.advance_preview_playback(ctx);
         self.check_preview_timeout();
         self.poll_zalipalka_gifs(ctx);
         self.update_zalipalka(ctx);
@@ -3992,7 +5219,11 @@ impl eframe::App for App {
         if self.running
             || self.preview_loading
             || self.preview_generating
+            || self.intro_generating
             || self.description_generating.is_some()
+            || (self.preview_playing
+                && self.video_duration_secs.is_some()
+                && self.selected_source_file_exists())
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -4185,12 +5416,19 @@ fn card_with_min_height(
 
 /// Кнопка «пуск/пауза» в стиле видеоплеера: скруглённый прямоугольник
 /// с белой иконкой. Возвращает true, если по ней кликнули.
-fn draw_play_pause_button(ui: &mut egui::Ui, paused: bool) -> bool {
+fn draw_play_pause_button(ui: &mut egui::Ui, paused: bool, enabled: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(56.0, 36.0), egui::Sense::click());
-    let fill = if response.hovered() {
+    let fill = if !enabled {
+        PANEL_LIGHT
+    } else if response.hovered() {
         Color32::from_rgb(138, 118, 255)
     } else {
         ACCENT
+    };
+    let icon_color = if enabled {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(120, 126, 140)
     };
     ui.painter().rect_filled(rect, 9.0, fill);
     let center = rect.center();
@@ -4202,7 +5440,7 @@ fn draw_play_pause_button(ui: &mut egui::Ui, paused: bool) -> bool {
         ];
         ui.painter().add(egui::Shape::convex_polygon(
             points,
-            Color32::WHITE,
+            icon_color,
             Stroke::NONE,
         ));
     } else {
@@ -4214,13 +5452,16 @@ fn draw_play_pause_button(ui: &mut egui::Ui, paused: bool) -> bool {
             ui.painter().rect_filled(
                 egui::Rect::from_min_size(egui::pos2(left + offset, top), bar),
                 1.5,
-                Color32::WHITE,
+                icon_color,
             );
         }
     }
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
+    let response = response.on_hover_cursor(if enabled {
+        egui::CursorIcon::PointingHand
+    } else {
+        egui::CursorIcon::Default
+    });
+    enabled && response.clicked()
 }
 
 fn section_title(ui: &mut egui::Ui, number: &str, title: &str, subtitle: &str) {
@@ -4951,16 +6192,21 @@ fn generate_qwen_preview(
     input: &Path,
     settings: &PartSettings,
     segments_total: usize,
+    cuts: &[CutRange],
     tx: &Sender<WorkerMessage>,
 ) -> Result<PathBuf, String> {
     if !input.is_file() {
         return Err(format!("Исходное видео не найдено: {}", input.display()));
     }
-    let duration = probe_duration(input)?;
-    if !duration.is_finite() || duration < 0.0 {
+    let source_duration = probe_duration(input)?;
+    if !source_duration.is_finite() || source_duration < 0.0 {
         return Err("FFprobe вернул некорректную длительность исходного видео".to_owned());
     }
-    // Отрезок исходного видео, который занимает открытая нарезка: кадры для
+    let duration = effective_duration(source_duration, cuts);
+    if duration < 0.05 {
+        return Err("После вырезания не осталось видео для превью.".to_owned());
+    }
+    // Отрезок открытой нарезки на шкале без вырезанных фрагментов: кадры для
     // превью берём только из него, и готовое превью принадлежит этой нарезке.
     let (range_start, range_length) = segment_range(duration, settings.slot, segments_total);
     let stamp = SystemTime::now()
@@ -5003,18 +6249,22 @@ fn generate_qwen_preview(
             } else {
                 range_start
             };
+            // Время на шкале нарезки переводим во время исходника, чтобы кадр
+            // не попал в вырезанный фрагмент.
+            let source_timestamp = effective_to_source_time(source_duration, cuts, timestamp);
             let candidate_path = workspace.join(format!("candidate_{:02}.jpg", index + 1));
-            let extracted = match extract_preview_candidate_frame(input, timestamp, &candidate_path)
-            {
-                Ok(()) => Ok(timestamp),
-                Err(first_error) if timestamp > range_start => {
-                    match extract_preview_candidate_frame(input, range_start, &candidate_path) {
-                        Ok(()) => Ok(range_start),
-                        Err(_) => Err(first_error),
+            let extracted =
+                match extract_preview_candidate_frame(input, source_timestamp, &candidate_path) {
+                    Ok(()) => Ok(source_timestamp),
+                    Err(first_error) if timestamp > range_start => {
+                        let fallback = effective_to_source_time(source_duration, cuts, range_start);
+                        match extract_preview_candidate_frame(input, fallback, &candidate_path) {
+                            Ok(()) => Ok(fallback),
+                            Err(_) => Err(first_error),
+                        }
                     }
-                }
-                Err(error) => Err(error),
-            };
+                    Err(error) => Err(error),
+                };
             match extracted {
                 Ok(used_timestamp) => candidates.push((used_timestamp, candidate_path)),
                 Err(error) => {
@@ -5190,6 +6440,48 @@ fn extract_banner_preview_frame(input: &Path) -> Result<BannerPreviewFrame, Stri
         source_height,
         rgba,
     })
+}
+
+/// Уменьшенный размытый фон для горизонтального видео в телефоне «Вид видео»:
+/// кадр обрезается по вертикальному формату телефона и размывается.
+fn blurred_video_cover_image(rgba: &[u8], width: usize, height: usize) -> egui::ColorImage {
+    let Some(source) = image::RgbaImage::from_raw(width as u32, height as u32, rgba.to_vec())
+    else {
+        return egui::ColorImage::from_rgba_unmultiplied(
+            [VIDEO_BLUR_WIDTH, VIDEO_BLUR_HEIGHT],
+            &vec![0u8; VIDEO_BLUR_WIDTH * VIDEO_BLUR_HEIGHT * 4],
+        );
+    };
+    let target_width = VIDEO_BLUR_WIDTH as u32;
+    let target_height = VIDEO_BLUR_HEIGHT as u32;
+    let target_aspect = target_width as f32 / target_height as f32;
+    let source_aspect = width as f32 / height.max(1) as f32;
+    let (crop_width, crop_height) = if source_aspect > target_aspect {
+        (
+            ((height as f32 * target_aspect).round() as u32).clamp(1, width as u32),
+            height as u32,
+        )
+    } else {
+        (
+            width as u32,
+            ((width as f32 / target_aspect).round() as u32).clamp(1, height as u32),
+        )
+    };
+    let crop_x = (width as u32 - crop_width) / 2;
+    let crop_y = (height as u32 - crop_height) / 2;
+    let cropped =
+        image::imageops::crop_imm(&source, crop_x, crop_y, crop_width, crop_height).to_image();
+    let resized = image::imageops::resize(
+        &cropped,
+        target_width,
+        target_height,
+        image::imageops::FilterType::Triangle,
+    );
+    let blurred = image::imageops::blur(&resized, 4.0);
+    egui::ColorImage::from_rgba_unmultiplied(
+        [target_width as usize, target_height as usize],
+        blurred.as_raw(),
+    )
 }
 
 fn paint_clipped_texture(
@@ -5593,7 +6885,11 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
     fs::create_dir_all(&export_dir)
         .map_err(|e| format!("Не удалось создать папку экспорта: {e}"))?;
 
-    let duration = probe_duration(&config.input)?;
+    let source_duration = probe_duration(&config.input)?;
+    let expected_duration = effective_duration(source_duration, &config.cuts);
+    if expected_duration < 0.1 {
+        return Err("После вырезания не осталось видео.".to_owned());
+    }
     let available_parts = config.parts.clamp(1, MAX_PARTS);
     let selected_part = config.selected_part.min(available_parts - 1);
     let part_settings: Vec<PartSettings> = (0..available_parts)
@@ -5654,7 +6950,20 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
         .map_err(|e| format!("Не удалось создать временную папку: {e}"))?;
     let font_path = workspace.join("Rubik.ttf");
 
-    log(tx, format!("Исходное видео: {} сек.", duration.round()));
+    log(
+        tx,
+        format!("Исходное видео: {} сек.", source_duration.round()),
+    );
+    if !config.cuts.is_empty() {
+        log(
+            tx,
+            format!(
+                "Вырезано фрагментов: {}, длительность после вырезания: {} сек.",
+                config.cuts.len(),
+                expected_duration.round()
+            ),
+        );
+    }
     log(
         tx,
         if split {
@@ -5676,15 +6985,45 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
     let result = (|| {
         fs::write(&font_path, include_bytes!("../assets/Rubik.ttf"))
             .map_err(|e| format!("Не удалось подготовить шрифт Rubik: {e}"))?;
+        // Вырезанные фрагменты удаляются из исходника один раз, после чего
+        // нарезка, субтитры и длительность считаются по оставшемуся видео.
+        let clean_share = if config.cuts.is_empty() { 0.0 } else { 0.12 };
+        let mut working_input = config.input.clone();
+        let mut working_duration = expected_duration;
+        let mut working_cues = config.subtitle_cues.clone();
+        if !config.cuts.is_empty() {
+            let clean_path = workspace.join("source_without_cuts.mp4");
+            log(tx, "Удаляю вырезанные фрагменты из исходника…".to_owned());
+            remove_cut_ranges(
+                &config.input,
+                &config.cuts,
+                &clean_path,
+                audio,
+                &mut |fraction: f32| {
+                    progress.report(render_share * clean_share * fraction.clamp(0.0, 1.0));
+                },
+            )?;
+            working_duration = probe_duration(&clean_path)?;
+            working_cues =
+                map_cues_through_cuts(&config.subtitle_cues, &config.cuts, source_duration);
+            working_input = clean_path;
+            log(
+                tx,
+                format!(
+                    "Вырезанные фрагменты удалены, длительность: {} сек.",
+                    working_duration.round()
+                ),
+            );
+        }
         // Субтитры уже загружены или извлечены один раз при выборе источника
         // в карточке «Медиафайлы» и пришли в задании готовым кэшем.
-        let part_span = 1.0;
+        let part_base = clean_share;
+        let part_span = 1.0 - clean_share;
         let mut rendered_paths: Vec<PathBuf> = Vec::new();
         {
             let index = slot;
             let part_number = index + 1;
-            let part_base = 0.0;
-            let (start, part_duration) = segment_range(duration, slot, count);
+            let (start, part_duration) = segment_range(working_duration, slot, count);
             let has_speed = (settings.speed - 1.0).abs() > 0.01;
             let has_header = !settings.header.is_empty();
             let has_footer = !settings.footer.is_empty();
@@ -5698,11 +7037,7 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                 None
             };
             let words = if settings.use_subtitles || settings.censor {
-                clip_cues(
-                    &word_level_cues(&config.subtitle_cues),
-                    start,
-                    part_duration,
-                )
+                clip_cues(&word_level_cues(&working_cues), start, part_duration)
             } else {
                 Vec::new()
             };
@@ -5793,7 +7128,7 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                 log(
                     tx,
                     format!(
-                        "Фрагмент {part_number}/{count}: ускоряю до {:.0}×…",
+                        "Фрагмент {part_number}/{count}: ускоряю до {:.1}×…",
                         settings.speed
                     ),
                 );
@@ -5888,7 +7223,7 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
             };
 
             let job = PartRenderJob {
-                input: &config.input,
+                input: &working_input,
                 output: &final_path,
                 workspace: &part_workspace,
                 segment: if split {
@@ -6030,6 +7365,84 @@ struct PartRenderJob<'a> {
     banner_size: Option<(usize, usize)>,
     banner_audio: bool,
     zalipalka: Option<&'a Path>,
+}
+
+/// Удаляет вырезанные интервалы из исходника, склеивая оставшиеся куски в
+/// один файл. Звук сохраняется, если он есть в исходнике.
+fn remove_cut_ranges(
+    input: &Path,
+    cuts: &[CutRange],
+    output: &Path,
+    audio: bool,
+    on_progress: &mut dyn FnMut(f32),
+) -> Result<(), String> {
+    let duration = probe_duration(input)?;
+    let kept = kept_ranges(duration, cuts);
+    if kept.is_empty() {
+        return Err("После вырезания не осталось видео.".to_owned());
+    }
+    let mut graph = String::new();
+    for (index, (start, end)) in kept.iter().enumerate() {
+        graph.push_str(&format!(
+            "[0:v]trim=start={start:.3}:end={end:.3},setpts=PTS-STARTPTS[v{index}];"
+        ));
+        if audio {
+            graph.push_str(&format!(
+                "[0:a]atrim=start={start:.3}:end={end:.3},asetpts=PTS-STARTPTS[a{index}];"
+            ));
+        }
+    }
+    let mut labels = String::new();
+    for index in 0..kept.len() {
+        labels.push_str(&format!("[v{index}]"));
+        if audio {
+            labels.push_str(&format!("[a{index}]"));
+        }
+    }
+    if audio {
+        graph.push_str(&format!("{labels}concat=n={}:v=1:a=1[v][a];", kept.len()));
+    } else {
+        graph.push_str(&format!("{labels}concat=n={}:v=1:a=0[v];", kept.len()));
+    }
+
+    let mut command = hidden_command("ffmpeg");
+    command.args(["-y", "-v", "error", "-i"]).arg(input).args([
+        "-filter_complex",
+        &graph,
+        "-map",
+        "[v]",
+    ]);
+    if audio {
+        command.args(["-map", "[a]", "-c:a", "aac"]);
+    } else {
+        command.arg("-an");
+    }
+    command
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(output);
+    let expected_duration: f64 = kept.iter().map(|(start, end)| end - start).sum();
+    run_command_with_progress(
+        &mut command,
+        "Удаление вырезанных фрагментов",
+        expected_duration,
+        on_progress,
+    )?;
+    if fs::metadata(output).map(|meta| meta.len()).unwrap_or(0) == 0 {
+        let _ = fs::remove_file(output);
+        return Err("FFmpeg не создал очищенный исходник.".to_owned());
+    }
+    Ok(())
 }
 
 /// Собирает фильтр фона/формата кадра до метки `[v0]`. Вертикальные видео
@@ -7242,6 +8655,127 @@ fn run_qwen_description(subtitles: &str, keywords: &str) -> Result<String, Strin
     Ok(trimmed)
 }
 
+/// Запускает локальную модель Qwen3-VL-4B через Python-скрипт для поиска
+/// заставок и рекламных вставок: кандидаты по субтитрам проверяются по кадрам,
+/// а участки без текста длительнее 5 секунд проверяются покадрово отдельно.
+/// Возвращает найденные интервалы в секундах (их может быть несколько);
+/// пустой список — ничего не найдено.
+fn run_qwen_intro_detection(
+    cues: &[SubtitleCue],
+    video: &Path,
+    duration: f64,
+) -> Result<Vec<CutRange>, String> {
+    let script = transcription_script_path("detect_intro.py")?;
+    let models_dir = models_directory()?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = WORKSPACE_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_dir = std::env::temp_dir();
+    let cues_file = temp_dir.join(format!(
+        "frame-studio-qwen-intro-cues-{}-{stamp}-{seq}.txt",
+        std::process::id()
+    ));
+    let out_file = temp_dir.join(format!(
+        "frame-studio-qwen-intro-out-{}-{stamp}-{seq}.txt",
+        std::process::id()
+    ));
+
+    let mut body = String::new();
+    for (index, cue) in cues.iter().enumerate() {
+        let text = cue.text.replace(['\t', '\r', '\n'], " ");
+        body.push_str(&format!(
+            "{}\t{:.3}\t{:.3}\t{}\n",
+            index + 1,
+            cue.start.max(0.0),
+            cue.end.max(cue.start),
+            text
+        ));
+    }
+    fs::write(&cues_file, body)
+        .map_err(|error| format!("Не удалось записать временный файл субтитров: {error}"))?;
+
+    let mut command = hidden_command("python");
+    command
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .arg(script)
+        .arg("--subtitles-file")
+        .arg(&cues_file)
+        .arg("--video")
+        .arg(video)
+        .arg("--models-dir")
+        .arg(&models_dir)
+        .arg("--output")
+        .arg(&out_file);
+    if duration.is_finite() && duration > 0.0 {
+        command.arg("--duration").arg(format!("{duration:.3}"));
+    }
+
+    let output = command
+        .output()
+        .map_err(|error| format!("Не удалось запустить Python для Qwen: {error}"));
+    let _ = fs::remove_file(&cues_file);
+
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = fs::remove_file(&out_file);
+            return Err(error);
+        }
+    };
+
+    if !output.status.success() {
+        let _ = fs::remove_file(&out_file);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let details = if !stderr.trim().is_empty() {
+            tail(&stderr, 1500)
+        } else {
+            tail(&stdout, 1500)
+        };
+        return Err(details);
+    }
+
+    let answer = fs::read_to_string(&out_file)
+        .map_err(|error| format!("Не удалось прочитать ответ Qwen: {error}"))?;
+    let _ = fs::remove_file(&out_file);
+    parse_qwen_intro_segments(&answer)
+}
+
+/// Разбирает ответ `detect_intro.py`: по строке `начало конец` на каждый
+/// найденный отрезок заставки или рекламы (в секундах), либо `none`.
+fn parse_qwen_intro_segments(answer: &str) -> Result<Vec<CutRange>, String> {
+    let answer = answer.trim();
+    if answer.is_empty() || answer.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    let mut segments: Vec<CutRange> = Vec::new();
+    for line in answer.lines() {
+        let numbers: Vec<f64> = line
+            .split_whitespace()
+            .filter_map(|part| part.replace(',', ".").parse::<f64>().ok())
+            .collect();
+        let (start, end) = match numbers.as_slice() {
+            [start, end] => (*start, *end),
+            _ => {
+                return Err("Qwen вернул неожиданный ответ для заставки и рекламы.".to_owned());
+            }
+        };
+        if let Some(range) = (CutRange { start, end }).normalized(end.max(0.0)) {
+            if !segments
+                .iter()
+                .any(|existing| cut_ranges_equal(*existing, range))
+            {
+                segments.push(range);
+            }
+        }
+    }
+    segments.sort_by(|left, right| left.start.total_cmp(&right.start));
+    Ok(segments)
+}
+
 /// Вертикальный кадр для показа в карточке: горизонтальная картинка по
 /// центру, сверху и снизу — её же размытые отражения (как фон «Размытие»).
 fn blurred_cover_image(source: &image::RgbaImage) -> egui::ColorImage {
@@ -7518,14 +9052,18 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        centered_banner_preview_rect, clip_cues, color_to_ffmpeg, compact_log_message,
+        centered_banner_preview_rect, clamp_timecode_input, clip_cues, color_to_ffmpeg,
+        compact_log_message, cut_ranges_equal, effective_duration, effective_to_source_time,
         extracted_subtitle_path, fitted_banner_output_size, fitted_banner_preview_rect,
-        footer_bottom_y, is_still_image, lowercase_first_character, new_part_settings,
-        parse_ass_cues, parse_srt_cues, plan_zalipalka_runs, push_center_filters, queue_job,
-        queue_progress, read_subtitle_file_state, remove_extracted_subtitles, remove_processed,
-        retain_recent_log_lines, segment_range, subtitle_file_stamp, subtitle_line_baseline,
-        wrap_preview_text, wrap_subtitle_text, zalipalka_preview_rect, BackgroundMode, JobConfig,
-        PartSettings, ProcessedRemoval, PublishVisibility, QueueItem, SubtitleCue, SubtitleRequest,
+        footer_bottom_y, format_timecode, is_still_image, kept_ranges, lowercase_first_character,
+        map_cues_through_cuts, merge_new_cut, new_part_settings, parse_ass_cues,
+        parse_qwen_intro_segments, parse_srt_cues, parse_timecode, plan_zalipalka_runs,
+        push_center_filters, queue_job, queue_progress, read_subtitle_file_state,
+        remove_extracted_subtitles, remove_processed, retain_recent_log_lines, segment_range,
+        subtitle_file_stamp, subtitle_line_baseline, timeline_duration, timeline_tick_step,
+        timeline_time_to_x, timeline_x_to_time, wrap_preview_text, wrap_subtitle_text,
+        zalipalka_preview_rect, BackgroundMode, CutRange, JobConfig, NewCutError, PartSettings,
+        ProcessedRemoval, PublishVisibility, QueueItem, SubtitleCue, SubtitleRequest,
         SubtitleSourceMode, SubtitleSourceSettings, SubtitleState, UploadPlatform, VideoSettings,
         WorkerMessage, ZalipalkaRun, ZalipalkiSettings, MAX_PARTS, MAX_QUEUE_ITEMS,
         MAX_ZALIPALKA_RUNS, QUEUE_TAB_HEIGHT, QUEUE_TAB_WIDTH, RECOMMENDED_GIGAAM_MODEL,
@@ -8427,6 +9965,7 @@ mod tests {
             parts: 2,
             selected_part: 0,
             segments_total: 2,
+            cuts: Vec::new(),
             part_settings: vec![settings.clone(), settings],
             subtitle_cues: Vec::new(),
             publish: Vec::new(),
@@ -8460,7 +9999,7 @@ mod tests {
         for expected in [
             "вертикальный формат, фон",
             "накладываю заголовок и подвал",
-            "ускоряю до 2×",
+            "ускоряю до 2.0×",
             "Сохранено:",
         ] {
             assert!(
@@ -8503,6 +10042,7 @@ mod tests {
             parts: 1,
             selected_part: 0,
             segments_total: 3,
+            cuts: Vec::new(),
             part_settings: vec![settings],
             subtitle_cues: Vec::new(),
             publish: Vec::new(),
@@ -8826,6 +10366,7 @@ mod tests {
             parts: 1,
             selected_part: 0,
             segments_total: 1,
+            cuts: Vec::new(),
             part_settings: vec![settings],
             subtitle_cues: Vec::new(),
             publish: Vec::new(),
@@ -8947,6 +10488,7 @@ mod tests {
             parts: 1,
             selected_part: 0,
             segments_total: 1,
+            cuts: Vec::new(),
             part_settings: vec![settings],
             subtitle_cues: Vec::new(),
             publish: Vec::new(),
@@ -9087,6 +10629,7 @@ mod tests {
             parts: 1,
             selected_part: 0,
             segments_total: 1,
+            cuts: Vec::new(),
             part_settings: vec![settings],
             subtitle_cues: Vec::new(),
             publish: Vec::new(),
@@ -9212,6 +10755,7 @@ mod tests {
             parts: 1,
             selected_part: 0,
             segments_total: 1,
+            cuts: Vec::new(),
             part_settings: vec![settings],
             subtitle_cues: Vec::new(),
             publish: Vec::new(),
@@ -9325,6 +10869,7 @@ mod tests {
             parts: 1,
             selected_part: 0,
             segments_total: 1,
+            cuts: Vec::new(),
             part_settings: vec![settings],
             subtitle_cues: Vec::new(),
             publish: Vec::new(),
@@ -9381,5 +10926,311 @@ mod tests {
             "на месте зелёного фона баннера должно быть видно видео: {keyed:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cuts_reduce_effective_duration_and_shift_split() {
+        // 10 минут исходника, вырезаны 2 минуты (2:00–4:00) → 8 минут.
+        let cuts = [CutRange {
+            start: 120.0,
+            end: 240.0,
+        }];
+        let effective = effective_duration(600.0, &cuts);
+        assert!((effective - 480.0).abs() < 1e-6);
+        let (first_start, first_len) = segment_range(effective, 0, 2);
+        let (second_start, second_len) = segment_range(effective, 1, 2);
+        assert!((first_start - 0.0).abs() < 1e-6);
+        assert!((first_len - 240.0).abs() < 1e-6);
+        assert!((second_start - 240.0).abs() < 1e-6);
+        assert!((second_len - 240.0).abs() < 1e-6);
+        // Границы нарезок переводятся во время исходника в обход вырезанного.
+        assert!((effective_to_source_time(600.0, &cuts, 0.0) - 0.0).abs() < 1e-6);
+        assert!((effective_to_source_time(600.0, &cuts, 120.0) - 120.0).abs() < 1e-6);
+        assert!((effective_to_source_time(600.0, &cuts, 240.0) - 360.0).abs() < 1e-6);
+        assert!((effective_to_source_time(600.0, &cuts, 480.0) - 600.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn kept_ranges_merge_overlapping_cuts_and_clip_to_source() {
+        let cuts = [
+            CutRange {
+                start: 50.0,
+                end: 100.0,
+            },
+            CutRange {
+                start: 80.0,
+                end: 120.0,
+            },
+            CutRange {
+                start: 200.0,
+                end: 250.0,
+            },
+            // Выходит за пределы исходника и обрезается по его длительности.
+            CutRange {
+                start: 280.0,
+                end: 400.0,
+            },
+        ];
+        let kept = kept_ranges(300.0, &cuts);
+        assert_eq!(kept.len(), 3);
+        assert!((kept[0].0 - 0.0).abs() < 1e-6 && (kept[0].1 - 50.0).abs() < 1e-6);
+        assert!((kept[1].0 - 120.0).abs() < 1e-6 && (kept[1].1 - 200.0).abs() < 1e-6);
+        assert!((kept[2].0 - 250.0).abs() < 1e-6 && (kept[2].1 - 280.0).abs() < 1e-6);
+        assert!((effective_duration(300.0, &cuts) - 160.0).abs() < 1e-6);
+        // Слишком короткие и пустые вырезания игнорируются.
+        let tiny = [CutRange {
+            start: 10.0,
+            end: 10.02,
+        }];
+        assert!((effective_duration(300.0, &tiny) - 300.0).abs() < 1e-6);
+        assert!(CutRange {
+            start: 20.0,
+            end: 10.0
+        }
+        .normalized(300.0)
+        .is_none());
+    }
+
+    #[test]
+    fn subtitle_cues_remap_through_cuts() {
+        let cues = [
+            SubtitleCue {
+                start: 0.0,
+                end: 5.0,
+                text: "до".to_owned(),
+            },
+            SubtitleCue {
+                start: 42.0,
+                end: 44.0,
+                text: "внутри".to_owned(),
+            },
+            SubtitleCue {
+                start: 46.0,
+                end: 52.0,
+                text: "через границу".to_owned(),
+            },
+            SubtitleCue {
+                start: 57.0,
+                end: 60.0,
+                text: "после".to_owned(),
+            },
+        ];
+        let cuts = [CutRange {
+            start: 40.0,
+            end: 50.0,
+        }];
+        let mapped = map_cues_through_cuts(&cues, &cuts, 100.0);
+        assert_eq!(mapped.len(), 3);
+        assert!(mapped.iter().all(|cue| cue.text != "внутри"));
+        // Реплика 46–52 обрезается до 50–52 и сдвигается на 10 секунд.
+        assert!((mapped[1].start - 40.0).abs() < 1e-6);
+        assert!((mapped[1].end - 42.0).abs() < 1e-6);
+        // Реплика 57–60 сдвигается на длину вырезанного участка.
+        assert!((mapped[2].start - 47.0).abs() < 1e-6);
+        assert!((mapped[2].end - 50.0).abs() < 1e-6);
+        // Без вырезаний субтитры не меняются.
+        assert_eq!(map_cues_through_cuts(&cues, &[], 100.0), cues.to_vec());
+    }
+
+    #[test]
+    fn timecodes_parse_and_format() {
+        assert_eq!(parse_timecode("0:00"), Some(0.0));
+        assert_eq!(parse_timecode("1:30"), Some(90.0));
+        assert_eq!(parse_timecode("1:02:03"), Some(3723.0));
+        assert_eq!(parse_timecode(" 45 "), Some(45.0));
+        assert_eq!(parse_timecode("1,5"), Some(1.5));
+        assert_eq!(parse_timecode(""), None);
+        assert_eq!(parse_timecode("abc"), None);
+        assert_eq!(parse_timecode("-5"), None);
+        assert_eq!(parse_timecode("1:2:3:4"), None);
+        assert_eq!(format_timecode(90.0), "1:30");
+        assert_eq!(format_timecode(3723.0), "1:02:03");
+        assert_eq!(format_timecode(-3.0), "0:00");
+    }
+
+    #[test]
+    fn cut_time_inputs_clamp_to_video_length() {
+        let mut value = "10:00".to_owned();
+        clamp_timecode_input(&mut value, 90.0);
+        assert_eq!(value, "1:30");
+        // Ровно длительность видео разрешена.
+        let mut equal = "1:30".to_owned();
+        clamp_timecode_input(&mut equal, 90.0);
+        assert_eq!(equal, "1:30");
+        let mut smaller = "0:45".to_owned();
+        clamp_timecode_input(&mut smaller, 90.0);
+        assert_eq!(smaller, "0:45");
+        // Недописанное значение не трогаем, пока оно не разбирается как время.
+        let mut partial = "1:".to_owned();
+        clamp_timecode_input(&mut partial, 90.0);
+        assert_eq!(partial, "1:");
+    }
+
+    #[test]
+    fn qwen_intro_segments_parse_multiple_ranges_and_none() {
+        assert_eq!(
+            parse_qwen_intro_segments("none\n").unwrap(),
+            Vec::<CutRange>::new()
+        );
+        assert_eq!(
+            parse_qwen_intro_segments("45.000 90.000\n10.000 25.500\n10.000 25.500\n").unwrap(),
+            vec![
+                CutRange {
+                    start: 10.0,
+                    end: 25.5,
+                },
+                CutRange {
+                    start: 45.0,
+                    end: 90.0,
+                },
+            ]
+        );
+        assert!(parse_qwen_intro_segments("10 20 30").is_err());
+    }
+
+    #[test]
+    fn duplicate_cut_ranges_are_detected_and_overlaps_are_not() {
+        let intro = CutRange {
+            start: 0.0,
+            end: 30.0,
+        };
+        assert!(cut_ranges_equal(intro, intro));
+        assert!(cut_ranges_equal(
+            CutRange {
+                start: 10.0,
+                end: 20.0,
+            },
+            CutRange {
+                start: 10.0,
+                end: 20.0,
+            }
+        ));
+        assert!(!cut_ranges_equal(
+            CutRange {
+                start: 10.0,
+                end: 20.0,
+            },
+            CutRange {
+                start: 15.0,
+                end: 25.0,
+            }
+        ));
+    }
+
+    #[test]
+    fn new_cut_merges_with_existing_gray_segments() {
+        let existing = [
+            CutRange {
+                start: 10.0,
+                end: 20.0,
+            },
+            CutRange {
+                start: 30.0,
+                end: 40.0,
+            },
+        ];
+        let cut = |start: f64, end: f64| CutRange { start, end };
+        // Точка не сдвинулась или сдвинулась слишком мало.
+        assert_eq!(
+            merge_new_cut(&existing, 5.0, 5.0, 100.0),
+            Err(NewCutError::TooShort)
+        );
+        assert_eq!(
+            merge_new_cut(&existing, 5.0, 5.03, 100.0),
+            Err(NewCutError::TooShort)
+        );
+        // Начало до серой зоны, конец внутри неё: всё пространство до конца зоны серое.
+        assert_eq!(
+            merge_new_cut(&existing, 5.0, 12.0, 100.0),
+            Ok((cut(5.0, 20.0), vec![0]))
+        );
+        assert_eq!(
+            merge_new_cut(&existing, 5.0, 15.0, 100.0),
+            Ok((cut(5.0, 20.0), vec![0]))
+        );
+        // Начало внутри серой зоны, конец за ней: зона дополняется новым пространством.
+        assert_eq!(
+            merge_new_cut(&existing, 15.0, 25.0, 100.0),
+            Ok((cut(10.0, 25.0), vec![0]))
+        );
+        // Второе нажатие за серой зоной: всё пространство до неё становится серым.
+        assert_eq!(
+            merge_new_cut(&existing, 2.0, 12.0, 100.0),
+            Ok((cut(2.0, 20.0), vec![0]))
+        );
+        // Интервал охватывает разрыв и обе серые зоны — они сливаются в одну.
+        assert_eq!(
+            merge_new_cut(&existing, 5.0, 35.0, 100.0),
+            Ok((cut(5.0, 40.0), vec![0, 1]))
+        );
+        // Касание границ тоже сливает серые участки в один.
+        assert_eq!(
+            merge_new_cut(&existing, 5.0, 10.0, 100.0),
+            Ok((cut(5.0, 20.0), vec![0]))
+        );
+        assert_eq!(
+            merge_new_cut(&existing, 20.0, 30.0, 100.0),
+            Ok((cut(10.0, 40.0), vec![0, 1]))
+        );
+        // Полностью серый участок повторно не вырезается.
+        assert_eq!(
+            merge_new_cut(&existing, 12.0, 18.0, 100.0),
+            Err(NewCutError::AlreadyCut)
+        );
+        // Свободные интервалы в разрыве и вне серых зон добавляются как есть.
+        assert_eq!(
+            merge_new_cut(&existing, 22.0, 28.0, 100.0),
+            Ok((cut(22.0, 28.0), vec![]))
+        );
+        assert_eq!(
+            merge_new_cut(&existing, 28.0, 22.0, 100.0),
+            Ok((cut(22.0, 28.0), vec![]))
+        );
+        assert_eq!(
+            merge_new_cut(&existing, 45.0, 55.0, 100.0),
+            Ok((cut(45.0, 55.0), vec![]))
+        );
+        assert_eq!(
+            merge_new_cut(&existing, 25.0, 33.0, 100.0),
+            Ok((cut(25.0, 40.0), vec![1]))
+        );
+        // Слияние цепочки соприкасающихся участков.
+        let touching = [cut(10.0, 20.0), cut(20.0, 30.0)];
+        assert_eq!(
+            merge_new_cut(&touching, 5.0, 12.0, 100.0),
+            Ok((cut(5.0, 30.0), vec![0, 1]))
+        );
+    }
+
+    #[test]
+    fn timeline_maps_source_time_and_speed_to_dots_and_marks() {
+        // Шкала показывает весь исходник, ускоренный в speed раз.
+        assert!((timeline_duration(60.0, 1.5) - 40.0).abs() < 1e-6);
+        assert!((timeline_duration(60.0, 1.0) - 60.0).abs() < 1e-6);
+        // Точка на середине исходника остаётся посередине шкалы.
+        let middle = timeline_time_to_x(30.0, 60.0, 10.0, 210.0);
+        assert!((middle - 110.0).abs() < 1e-6);
+        let end = timeline_time_to_x(60.0, 60.0, 10.0, 210.0);
+        assert!((end - 210.0).abs() < 1e-6);
+        // Перевод X обратно во время исходника.
+        assert!((timeline_x_to_time(110.0, 60.0, 10.0, 210.0) - 30.0).abs() < 1e-6);
+        assert!((timeline_x_to_time(5.0, 60.0, 10.0, 210.0) - 0.0).abs() < 1e-6);
+        assert!((timeline_x_to_time(300.0, 60.0, 10.0, 210.0) - 60.0).abs() < 1e-6);
+        // Шаг засечек подбирается так, чтобы их было немного.
+        assert_eq!(timeline_tick_step(40.0), 10.0);
+        assert_eq!(timeline_tick_step(8.0), 2.0);
+        assert_eq!(timeline_tick_step(600.0), 120.0);
+    }
+
+    #[test]
+    fn queue_job_copies_cuts_from_video_settings() {
+        let mut item = QueueItem::default();
+        item.path = "video.mp4".to_owned();
+        item.settings.cuts = vec![CutRange {
+            start: 5.0,
+            end: 15.0,
+        }];
+        let job = queue_job(&item, &[]);
+        assert_eq!(job.cuts, item.settings.cuts);
     }
 }
