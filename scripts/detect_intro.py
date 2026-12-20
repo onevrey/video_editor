@@ -108,13 +108,14 @@ def build_messages(
 
     system_prompt = (
         "Ты — монтажёр коротких вертикальных видео для TikTok и YouTube Shorts. "
-        "По субтитрам ролика найди все заставки (вступления) и рекламные вставки. "
-        "Заставка — это приветствие, представление автора, логотип, просьба "
-        "подписаться, вступление сериала или фильма, разговор ни о чём перед основной "
-        "темой; она не обязательно начинается с первой реплики и может быть в любом "
-        "месте ролика (например, в сериале или фильме заставка идёт после начальной "
-        "сцены). Реклама — это рекламная вставка, спонсорский блок, промокод, "
-        "интеграция и т. п.; она тоже может встречаться в любом месте ролика. "
+        "По субтитрам ролика найди все заставки, титры и рекламные вставки. "
+        "Заставка — это вступление сериала или фильма, например показывающее студию,  "
+        "важных для производства людей и т.п, титры - это концовка фильма или сериала, "
+        "где показывают всех людей причастных к его соданию, так же могут показать студию и т.п. "
+        "Реклама — это рекламная вставка, спонсорский блок, промокод, "
+        "интеграция, баннер (причем баннер на весь экран или посередине экрана "
+        "только в определенных кадрах, если баннер внизу видео причем во всех "
+        "кадрах то это не считается) и т. п.; она тоже может встречаться в любом месте ролика. "
         "Отрезков может быть несколько. Каждый отрезок — это непрерывный диапазон "
         "нумерованных реплик: от номера первой реплики до номера последней реплики. "
         "Ответь только списком отрезков: в каждой строке два числа через пробел — "
@@ -325,59 +326,63 @@ def _frame_data_url(frame_path: Path) -> str:
 
 
 def build_visual_messages(
-    frames: list[tuple[int, Path]],
+    frames: list[Path],
     candidate: bool = False,
 ) -> list[dict]:
-    """Промпт для Qwen3-VL: кадры по одному в секунду с подписями секунд."""
+    """Промпт для Qwen3-VL: кадры с относительной нумерацией 1…N."""
     count = len(frames)
     if candidate:
         system_prompt = (
             "Ты — монтажёр коротких вертикальных видео для TikTok и YouTube Shorts. "
-            "Тебе показывают кадры отрезка, который по субтитрам мог быть заставкой "
+            "Тебе показывают кадры отрезка, который по субтитрам мог быть заставкой, титрами "
             "или рекламой. Проверь только по кадрам, действительно ли это заставка "
-            "(вступление, шапка, титульная карточка, логотип канала, нарезка анонсов, "
-            "представление автора, вступление сериала или фильма) или реклама "
-            "(рекламная вставка, спонсорский блок, промокод, логотип или продукт "
-            "бренда, призыв купить или подписаться). Если на кадрах обычные сцены "
+            "(вступление сериала или фильма, например показывающее студию,  "
+            "важных для производства людей и т.п), реклама (рекламная вставка, спонсорский "
+            "блок, промокод, интеграция, баннер (причем баннер на весь экран или посередине "
+            "экрана только в определенных кадрах, если баннер внизу видео причем во всех "
+            "кадрах то это не считается) и т. п.) или титры (концовка фильма или сериала, "
+            "где показывают всех людей причастных к его соданию, так же могут показать студию и т.п.). "
+            "Если на кадрах обычные сцены "
             "основного ролика — люди разговаривают, идёт действие, показана природа, "
             "интерфейс игры и т. п., — это не заставка и не реклама, даже если по "
             "субтитрам отрезок похож на вступление; в этом случае ответь none. "
-            "Секунды отсчитываются от начала исходного видео и указаны в подписях "
-            "кадров. Если заставка или реклама подтверждается, ответь только строками "
-            "вида «начало конец» — целые секунды первого и последнего кадра с "
-            "заставкой или рекламой включительно. Например, если она видна на кадрах "
-            "с секундой 12 по секунду 17 включительно, напиши: 12 17. Если она "
-            "занимает весь показанный участок, укажи первую и последнюю секунду из "
-            "показанных кадров. Если заставки и рекламы на кадрах нет, ответь none. "
+            "Кадры пронумерованы подряд, начиная с 1 (номер указан в подписи кадра). "
+            "Если заставка, титры или реклама подтверждается, ответь только строками "
+            "вида «начало конец» — номер первого и номер последнего кадра с "
+            "заставкой, титрами или рекламой включительно. Например, если она видна на "
+            "кадрах с 3-го по 6-й включительно, напиши: 3 6. Если она "
+            "занимает весь показанный участок, укажи 1 и номер последнего кадра. "
+            "Если заставки, титров и рекламы на кадрах нет, ответь none. "
             "Не добавляй пояснений и других чисел."
         )
         user_intro = (
-            "Отрезок-кандидат из субтитров. Кадры идут подряд по одному в секунду. "
-            f"Всего кадров: {count}. Используй абсолютные секунды исходного видео "
-            "из подписей (не порядковые номера кадров)."
+            "Отрезок-кандидат из субтитров. Кадры идут подряд по времени. "
+            f"Всего кадров: {count}. Отвечай номерами кадров от 1 до {count}."
         )
     else:
         system_prompt = (
             "Ты — монтажёр коротких вертикальных видео для TikTok и YouTube Shorts. "
             "Тебе показывают кадры исходного видео из участка, где нет субтитров (речи): "
             "по одному кадру с каждой секунды. Определи, есть ли на этих кадрах заставка "
-            "(вступление, шапка, титульная карточка, логотип канала, нарезка анонсов, "
-            "представление автора, вступление сериала или фильма) или реклама (рекламная "
-            "вставка, спонсорский блок, промокод, логотип или продукт бренда, призыв "
-            "купить или подписаться). Обычные кадры основного ролика, даже без речи, "
-            "заставкой или рекламой не считай. Секунды отсчитываются от начала исходного "
-            "видео и указаны в подписях кадров. Если заставка или реклама есть, ответь "
-            "только строками вида «начало конец» — целые секунды первого и последнего "
-            "кадра с заставкой или рекламой включительно. Например, если она видна на "
-            "кадрах с секундой 12 по секунду 17 включительно, напиши: 12 17. Если она "
-            "занимает весь показанный участок, укажи первую и последнюю секунду из "
-            "показанных кадров. Если заставки и рекламы на кадрах нет, ответь none. "
+            "(вступление сериала или фильма, например показывающее студию,  "
+            "важных для производства людей и т.п), титры (концовка фильма или сериала, "
+            "где показывают всех людей причастных к его соданию, так же могут показать студию и т.п.) "
+            "или реклама (рекламная вставка, спонсорский блок, промокод, интеграция, "
+            "баннер (причем баннер на весь экран или посередине экрана только в определенных кадрах, "
+            "если баннер внизу видео причем во всех кадрах то это не считается) и т. п.)). "
+            "Обычные кадры основного ролика, даже без речи, "
+            "заставкой или рекламой не считай. Кадры пронумерованы подряд, начиная с 1 "
+            "(номер указан в подписи кадра). Если заставка, титры или реклама есть, ответь "
+            "только строками вида «начало конец» — номер первого и номер последнего "
+            "кадра с заставкой, титрами или рекламой включительно. Например, если она видна на "
+            "кадрах с 3-го по 6-й включительно, напиши: 3 6. Если она "
+            "занимает весь показанный участок, укажи 1 и номер последнего кадра. "
+            "Если заставки, титров и рекламы на кадрах нет, ответь none. "
             "Не добавляй пояснений и других чисел."
         )
         user_intro = (
-            f"Участок без текста, кадры идут подряд по одному в секунду. "
-            f"Всего кадров: {count}. Используй абсолютные секунды исходного "
-            "видео из подписей (не порядковые номера кадров)."
+            f"Участок без текста, кадры идут подряд по времени. "
+            f"Всего кадров: {count}. Отвечай номерами кадров от 1 до {count}."
         )
     content: list[dict] = [
         {
@@ -385,8 +390,8 @@ def build_visual_messages(
             "text": user_intro,
         }
     ]
-    for second, frame_path in frames:
-        content.append({"type": "text", "text": f"Секунда {second}:"})
+    for number, frame_path in enumerate(frames, start=1):
+        content.append({"type": "text", "text": f"Кадр {number}:"})
         content.append(
             {
                 "type": "image_url",
@@ -397,8 +402,9 @@ def build_visual_messages(
         {
             "type": "text",
             "text": (
-                "Напиши секунды начала и конца заставки или рекламы включительно "
-                "(по строке «начало конец» на каждый отрезок) либо none."
+                "Напиши номера первого и последнего кадра заставки, титров или "
+                "рекламы включительно (по строке «начало конец» на каждый отрезок) "
+                "либо none."
             ),
         }
     )
@@ -408,21 +414,11 @@ def build_visual_messages(
     ]
 
 
-def _replace_timecode(match: re.Match[str]) -> str:
-    hours = match.group(3)
-    if hours is not None:
-        total = int(match.group(1)) * 3600 + int(match.group(2)) * 60 + int(hours)
-    else:
-        total = int(match.group(1)) * 60 + int(match.group(2))
-    return str(total)
-
-
 def parse_visual_segments(
     raw: str,
-    min_second: int,
-    max_second: int,
+    frame_count: int,
 ) -> list[tuple[int, int]]:
-    """Разбирает ответ модели по кадрам: пары (секунда начала, конца) включительно."""
+    """Разбирает ответ модели: пары (первый, последний кадр) от 1 до frame_count."""
     text = re.sub(r"\x3cthink\x3e.*?\x3c/think\x3e", "", raw, flags=re.DOTALL | re.I).strip()
     if not text or text.lower().strip(" .!?") == "none":
         return []
@@ -434,7 +430,6 @@ def parse_visual_segments(
         line = re.sub(r"^(?:[-*•]+\s+|\d+\s*[.)]\s+)", "", line)
         if line.lower().strip(" .!?") == "none":
             continue
-        line = re.sub(r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b", _replace_timecode, line)
         numbers = [
             int(round(float(value.replace(",", "."))))
             for value in re.findall(r"\d+(?:[.,]\d+)?", line)
@@ -445,10 +440,10 @@ def parse_visual_segments(
         end = numbers[1]
         if start > end:
             start, end = end, start
-        if end < min_second or start > max_second:
+        if end < 1 or start > frame_count:
             continue
-        start = max(start, min_second)
-        end = min(end, max_second)
+        start = max(start, 1)
+        end = min(end, frame_count)
         if (start, end) not in segments:
             segments.append((start, end))
     return merge_inclusive_segments(segments)
@@ -529,30 +524,32 @@ def detect_intro_text(
 
 def detect_intro_frames(
     llm,
-    gap_start: float,
-    gap_end: float,
-    seconds: list[int],
-    frame_paths: dict[int, Path],
+    frames: list[tuple[float, float, Path]],
     candidate: bool = False,
 ) -> list[tuple[float, float]]:
     """Проверяет кадры участка и возвращает интервалы для вырезания.
+
+    ``frames`` — кадры по порядку: (начало, конец, файл), где начало и конец —
+    отрезок времени видео, который представляет кадр. Модели кадры показываются
+    под номерами 1…N, а её ответ переводится обратно в секунды видео.
 
     ``candidate=True`` — кадры отрезка, который по субтитрам мог быть заставкой
     или рекламой; модель подтверждает или отклоняет его только по картинке.
     """
     found: list[tuple[int, int]] = []
-    for chunk in chunk_seconds(seconds):
-        frames = [(second, frame_paths[second]) for second in chunk]
-        messages = build_visual_messages(frames, candidate=candidate)
+    for chunk in chunk_seconds(list(range(len(frames)))):
+        offset = chunk[0]
+        messages = build_visual_messages(
+            [frames[index][2] for index in chunk], candidate=candidate
+        )
         raw_content = _complete(llm, messages, 160)
-        found.extend(parse_visual_segments(raw_content, chunk[0], chunk[-1]))
-    merged = merge_inclusive_segments(found)
+        for first, last in parse_visual_segments(raw_content, len(chunk)):
+            # Относительные номера кадров пачки → индексы в общем списке.
+            found.append((offset + first - 1, offset + last - 1))
     ranges: list[tuple[float, float]] = []
-    for start_second, end_second in merged:
-        start = max(gap_start, float(start_second))
-        # Кадр секунды end_second показывает середину этой секунды, поэтому
-        # вырезаем её целиком, не выходя за границы участка.
-        end = min(gap_end, float(end_second) + 1.0)
+    for first, last in merge_inclusive_segments(found):
+        start = frames[first][0]
+        end = frames[last][1]
         if end - start > MIN_CUT_SECS:
             ranges.append((start, end))
     return ranges
@@ -590,32 +587,59 @@ def detect_intro(
             duration = probe_duration(video_path)
 
     temp_dir_obj = None
-    frame_cache: dict[int, Path] = {}
+    frame_cache: dict[float, Path | None] = {}
 
-    def frames_for(start: float, end: float) -> tuple[list[int], dict[int, Path]]:
-        """Кадры по одному в секунду для участка; каждый кадр извлекается один раз."""
+    def grab_frame(timestamp: float) -> Path | None:
+        """Один кадр на момент timestamp; None, если извлечь не удалось."""
         nonlocal temp_dir_obj
+        key = round(timestamp, 3)
+        if key in frame_cache:
+            return frame_cache[key]
+        if temp_dir_obj is None:
+            temp_dir_obj = tempfile.TemporaryDirectory(
+                prefix="video-studio-intro-frames-"
+            )
+        frame_path = Path(temp_dir_obj.name) / f"frame{len(frame_cache):06d}.jpg"
+        try:
+            extract_visual_frame(video_path, timestamp, frame_path)
+        except Exception:  # noqa: BLE001
+            frame_path = None
+        frame_cache[key] = frame_path
+        return frame_path
+
+    def frames_for(start: float, end: float) -> list[tuple[float, float, Path]]:
+        """Кадры участка по одному в секунду: (начало, конец, файл).
+
+        Участок короче секунды (без «целых» секунд) проверяется одним кадром из
+        его середины. Кадры, которые не удалось извлечь, пропускаются; если не
+        удалось ни одного — возвращается пустой список (участок пропускается).
+        """
+        if video_path is None:
+            return []
         sample_start = max(0.0, start)
         sample_end = max(sample_start, end)
         if duration is not None and math.isfinite(duration) and duration > 0.0:
             sample_end = min(sample_end, float(duration))
         seconds = gap_frame_seconds(sample_start, sample_end)
-        if not seconds or video_path is None:
-            return seconds, {}
-        if temp_dir_obj is None:
-            temp_dir_obj = tempfile.TemporaryDirectory(
-                prefix="video-studio-intro-frames-"
-            )
-        temp_dir = Path(temp_dir_obj.name)
-        paths: dict[int, Path] = {}
-        for second in seconds:
-            frame_path = frame_cache.get(second)
-            if frame_path is None:
-                frame_path = temp_dir / f"sec{second:06d}.jpg"
-                extract_visual_frame(video_path, second + 0.5, frame_path)
-                frame_cache[second] = frame_path
-            paths[second] = frame_path
-        return seconds, paths
+        spans: list[tuple[float, float, float]] = []
+        if seconds:
+            for second in seconds:
+                spans.append(
+                    (
+                        max(sample_start, float(second)),
+                        min(sample_end, float(second) + 1.0),
+                        second + 0.5,
+                    )
+                )
+        else:
+            middle = (sample_start + sample_end) / 2.0
+            spans.append((sample_start, sample_end, middle))
+        frames: list[tuple[float, float, Path]] = []
+        for span_start, span_end, timestamp in spans:
+            frame_path = grab_frame(timestamp)
+            if frame_path is not None:
+                frames.append((span_start, span_end, frame_path))
+        return frames
 
     try:
         last_error: Exception | None = None
@@ -640,27 +664,19 @@ def detect_intro(
                 for start, end in detect_intro_text(
                     llm, cues, messages, included_count
                 ):
-                    seconds, paths = frames_for(start, end)
-                    if not paths:
-                        # Слишком короткий отрезок — кадрами не проверить,
-                        # доверяем результату по субтитрам.
-                        ranges.append((start, end))
+                    frames = frames_for(start, end)
+                    if not frames:
+                        # Кадр не удалось извлечь — отрезок пропускаем.
                         continue
-                    ranges.extend(
-                        detect_intro_frames(
-                            llm, start, end, seconds, paths, candidate=True
-                        )
-                    )
+                    ranges.extend(detect_intro_frames(llm, frames, candidate=True))
                 # 2. Участки без текста длительнее 5 секунд.
                 if video_path is not None:
                     for start, end in no_text_gaps(cues, float(duration)):
-                        seconds, paths = frames_for(start, end)
-                        if not paths:
+                        frames = frames_for(start, end)
+                        if not frames:
                             continue
                         ranges.extend(
-                            detect_intro_frames(
-                                llm, start, end, seconds, paths, candidate=False
-                            )
+                            detect_intro_frames(llm, frames, candidate=False)
                         )
                 return merge_cut_ranges(ranges)
             except Exception as error:  # noqa: BLE001
