@@ -6,9 +6,9 @@
 отрезок-кандидат затем проверяется по кадрам (по одному кадру с каждой секунды),
 чтобы обычный разговор или приветствие не вырезались вслепую. Дополнительно
 ищутся участки, где более 5 секунд подряд нет текста: из каждого такого участка
-тоже извлекается по одному кадру с каждой секунды, и Qwen3-VL по кадрам
-определяет, есть ли там заставка или реклама и на каких секундах она начинается
-и заканчивается.
+тоже извлекается по одному кадру с каждой секунды. Каждый кадр Qwen3-VL оценивает
+отдельным запросом «да/нет» (заставка, титры или реклама); участок вырезается,
+только если «да» набралось минимум на двух кадрах подряд.
 
 Результат — временные коды найденных отрезков в секундах, по строке на отрезок:
     <начало> <конец>
@@ -43,11 +43,13 @@ WINDOW_CHARS = 6000
 WINDOW_OVERLAP_SECS = 1.0
 MIN_NO_TEXT_GAP_SECS = 5.0
 MIN_CUT_SECS = 0.05
-# Один кадр в секунду; 10 кадров шириной 224 px с запасом помещаются в контекст
-# Qwen3-VL вместе с текстовым промптом.
+# Кадр шириной 224 px оценивается моделью отдельным запросом.
 VISUAL_FRAME_WIDTH = 224
-MAX_VISUAL_FRAMES = 10
-VISUAL_CHUNK_OVERLAP = 1
+# Каждый кадр оценивается отдельным запросом «да/нет». Участок вырезается, только
+# если «да» не меньше чем на CONFIRM_FRAMES кадрах подряд (одиночные «да»
+# игнорируются); одиночный «нет» между двумя «да» считается «да».
+CONFIRM_FRAMES = 2
+FRAME_STEP_SECS = 1
 
 
 def locate_qwen_files(models_dir: Path) -> tuple[Path, Path]:
@@ -325,27 +327,6 @@ def gap_frame_seconds(start: float, end: float) -> list[int]:
     return list(range(first, last + 1))
 
 
-def chunk_seconds(
-    seconds: list[int],
-    max_frames: int = MAX_VISUAL_FRAMES,
-    overlap: int = VISUAL_CHUNK_OVERLAP,
-) -> list[list[int]]:
-    """Делит секунды на пачки по max_frames кадров с перекрытием в один кадр."""
-    if not seconds:
-        return []
-    if len(seconds) <= max_frames:
-        return [seconds]
-    step = max(1, max_frames - max(0, overlap))
-    chunks: list[list[int]] = []
-    index = 0
-    while index < len(seconds):
-        chunks.append(seconds[index : index + max_frames])
-        if index + max_frames >= len(seconds):
-            break
-        index += step
-    return chunks
-
-
 def extract_visual_frame(video_path: Path, timestamp: float, output_path: Path) -> None:
     """Извлекает один уменьшенный кадр видео в JPEG через FFmpeg."""
     command = [
@@ -390,131 +371,97 @@ def _frame_data_url(frame_path: Path) -> str:
     return f"data:{mime};base64,{encoded}"
 
 
-def build_visual_messages(
-    frames: list[Path],
-    candidate: bool = False,
-) -> list[dict]:
-    """Промпт для Qwen3-VL: кадры с относительной нумерацией 1…N."""
-    count = len(frames)
+DEFINITIONS = (
+    "заставка (вступление сериала или фильма, например показывающее студию, "
+    "важных для производства людей и т.п), титры (концовка фильма или сериала, "
+    "где показывают всех людей причастных к его созданию, так же могут показать "
+    "студию и т.п.) или реклама (рекламная вставка, спонсорский блок, промокод, "
+    "интеграция, баннер (причем баннер на весь экран или посередине экрана только "
+    "в определенных кадрах, если баннер внизу видео причем во всех кадрах то это "
+    "не считается) и т. п.)"
+)
+
+
+def build_frame_messages(frame_path: Path, candidate: bool = False) -> list[dict]:
+    """Промпт для Qwen3-VL: один кадр и вопрос «да/нет»."""
     if candidate:
         system_prompt = (
             "Ты — монтажёр коротких вертикальных видео для TikTok и YouTube Shorts. "
-            "Тебе показывают кадры отрезка, который по субтитрам мог быть заставкой, титрами "
-            "или рекламой. Проверь только по кадрам, действительно ли это заставка "
-            "(вступление сериала или фильма, например показывающее студию,  "
-            "важных для производства людей и т.п), реклама (рекламная вставка, спонсорский "
-            "блок, промокод, интеграция, баннер (причем баннер на весь экран или посередине "
-            "экрана только в определенных кадрах, если баннер внизу видео причем во всех "
-            "кадрах то это не считается) и т. п.) или титры (концовка фильма или сериала, "
-            "где показывают всех людей причастных к его соданию, так же могут показать студию и т.п.). "
-            "Если на кадрах обычные сцены "
-            "основного ролика — люди разговаривают, идёт действие, показана природа, "
-            "интерфейс игры и т. п., или если присутствует реклама, показываются например имена людей, "
-            "причастных к производсту сериала или фильма, но это происходит поверх вышеперечисленного "
-            "— это не заставка и не реклама, даже если по "
-            "субтитрам отрезок похож на вступление; в этом случае ответь none. "
-            "Кадры пронумерованы подряд, начиная с 1 (номер указан в подписи кадра). "
-            "Если заставка, титры или реклама подтверждается, ответь только строками "
-            "вида «начало конец» — номер первого и номер последнего кадра с "
-            "заставкой, титрами или рекламой включительно. Например, если она видна на "
-            "кадрах с 3-го по 6-й включительно, напиши: 3 6. Если она "
-            "занимает весь показанный участок, укажи 1 и номер последнего кадра. "
-            "Если заставки, титров и рекламы на кадрах нет, ответь none. "
-            "Не добавляй пояснений и других чисел."
-        )
-        user_intro = (
-            "Отрезок-кандидат из субтитров. Кадры идут подряд по времени. "
-            f"Всего кадров: {count}. Отвечай номерами кадров от 1 до {count}."
+            "Тебе показывают один кадр отрезка, который по субтитрам мог быть "
+            f"заставкой, титрами или рекламой. Определи только по кадру, показывает ли "
+            f"он {DEFINITIONS}. "
+            "Если на кадре обычная сцена основного ролика — люди разговаривают, идёт "
+            "действие, показана природа, интерфейс игры и т. п., или имена людей, "
+            "причастных к производству сериала или фильма, либо реклама показываются "
+            "поверх обычных кадров ролика — это не заставка, не титры и не реклама, "
+            "даже если по субтитрам отрезок похож на вступление. "
+            "Ответь одним словом: «да» или «нет». Не добавляй пояснений."
         )
     else:
         system_prompt = (
             "Ты — монтажёр коротких вертикальных видео для TikTok и YouTube Shorts. "
-            "Тебе показывают кадры исходного видео из участка, где нет субтитров (речи): "
-            "по одному кадру с каждой секунды. Определи, есть ли на этих кадрах заставка "
-            "(вступление сериала или фильма, например показывающее студию,  "
-            "важных для производства людей и т.п), титры (концовка фильма или сериала, "
-            "где показывают всех людей причастных к его соданию, так же могут показать студию и т.п.) "
-            "или реклама (рекламная вставка, спонсорский блок, промокод, интеграция, "
-            "баннер (причем баннер на весь экран или посередине экрана только в определенных кадрах, "
-            "если баннер внизу видео причем во всех кадрах то это не считается) и т. п.)). "
-            "Обычные кадры основного ролика, рекалму или имена важных для производства "
-            "людей если это показывается поверх кадров обычого ролика, даже без речи, "
-            "заставкой или рекламой не считай. Кадры пронумерованы подряд, начиная с 1 "
-            "(номер указан в подписи кадра). Если заставка, титры или реклама есть, ответь "
-            "только строками вида «начало конец» — номер первого и номер последнего "
-            "кадра с заставкой, титрами или рекламой включительно. Например, если она видна на "
-            "кадрах с 3-го по 6-й включительно, напиши: 3 6. Если она "
-            "занимает весь показанный участок, укажи 1 и номер последнего кадра. "
-            "Если заставки, титров и рекламы на кадрах нет, ответь none. "
-            "Не добавляй пояснений и других чисел."
+            "Тебе показывают один кадр исходного видео из участка, где нет субтитров "
+            f"(речи). Определи, показывает ли он {DEFINITIONS}. "
+            "По умолчанию отвечай «нет». Ответь «да» только если ты ясно видишь "
+            "титульную карточку с названием, логотип студии или канала, список имён "
+            "людей на отдельном фоне или рекламный баннер на весь экран или посередине "
+            "экрана. Обычные кадры основного ролика не считай заставкой, титрами или "
+            "рекламой, даже без речи; также это «нет»: музыка без особой картинки, "
+            "пустая, тёмная или размытая сцена, пейзаж, разговор без слышимой речи, "
+            "переход между сценами, имена людей или реклама поверх обычных кадров ролика. "
+            "Ответь одним словом: «да» или «нет». Не добавляй пояснений."
         )
-        user_intro = (
-            f"Участок без текста, кадры идут подряд по времени. "
-            f"Всего кадров: {count}. Отвечай номерами кадров от 1 до {count}."
-        )
-    content: list[dict] = [
-        {
-            "type": "text",
-            "text": user_intro,
-        }
-    ]
-    for number, frame_path in enumerate(frames, start=1):
-        content.append({"type": "text", "text": f"Кадр {number}:"})
-        content.append(
-            {
-                "type": "image_url",
-                "image_url": {"url": _frame_data_url(frame_path)},
-            }
-        )
-    content.append(
-        {
-            "type": "text",
-            "text": (
-                "Напиши номера первого и последнего кадра заставки, титров или "
-                "рекламы включительно (по строке «начало конец» на каждый отрезок) "
-                "либо none."
-            ),
-        }
-    )
     return [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": content},
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": _frame_data_url(frame_path)},
+                },
+                {
+                    "type": "text",
+                    "text": (
+                        "Это кадр заставки, титров или рекламы? "
+                        "Ответь одним словом: да или нет."
+                    ),
+                },
+            ],
+        },
     ]
 
 
-def parse_visual_segments(
-    raw: str,
-    frame_count: int,
+def parse_yes_no(raw: str) -> bool:
+    """«да» → True; «нет», none и любой неясный ответ → False."""
+    text = re.sub(r"\x3cthink\x3e.*?\x3c/think\x3e", "", raw, flags=re.DOTALL | re.I)
+    text = text.strip().lower().lstrip(" «\"'*-•.")
+    return text.startswith(("да", "yes", "true", "1"))
+
+
+def confirmed_runs(
+    flags: list[bool],
+    min_run: int = CONFIRM_FRAMES,
+    fill: int = 1,
 ) -> list[tuple[int, int]]:
-    """Разбирает ответ модели: пары (первый, последний кадр) от 1 до frame_count."""
-    text = re.sub(r"\x3cthink\x3e.*?\x3c/think\x3e", "", raw, flags=re.DOTALL | re.I).strip()
-    if not text or text.lower().strip(" .!?") == "none":
-        return []
-    segments: list[tuple[int, int]] = []
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
+    """Отрезки подряд идущих «да» (индексы включительно), подтверждённые min_run кадрами.
+
+    Одиночный «нет» между двумя «да» заполняется (fill=1), а отрезки короче
+    min_run кадров отбрасываются как случайные срабатывания.
+    """
+    runs: list[tuple[int, int]] = []
+    index = 0
+    while index < len(flags):
+        if not flags[index]:
+            index += 1
             continue
-        line = re.sub(r"^(?:[-*•]+\s+|\d+\s*[.)]\s+)", "", line)
-        if line.lower().strip(" .!?") == "none":
-            continue
-        numbers = [
-            int(round(float(value.replace(",", "."))))
-            for value in re.findall(r"\d+(?:[.,]\d+)?", line)
-        ]
-        if len(numbers) < 2:
-            continue
-        start = numbers[0]
-        end = numbers[1]
-        if start > end:
-            start, end = end, start
-        if end < 1 or start > frame_count:
-            continue
-        start = max(start, 1)
-        end = min(end, frame_count)
-        if (start, end) not in segments:
-            segments.append((start, end))
-    return merge_inclusive_segments(segments)
+        end = index
+        while end + 1 < len(flags) and flags[end + 1]:
+            end += 1
+        runs.append((index, end))
+        index = end + 1
+    runs = merge_inclusive_segments(runs, fill=fill)
+    return [(first, last) for first, last in runs if last - first + 1 >= min_run]
 
 
 def merge_inclusive_segments(
@@ -647,44 +594,39 @@ def detect_intro_frames(
     """Проверяет кадры участка и возвращает интервалы для вырезания.
 
     ``frames`` — кадры по порядку: (начало, конец, файл), где начало и конец —
-    отрезок времени видео, который представляет кадр. Модели кадры показываются
-    под номерами 1…N, а её ответ переводится обратно в секунды видео.
-
-    Если между двумя кадрами с заставкой, рекламой или титрами оказался один
-    кадр, который модель посчитала обычным, он тоже считается заставкой.
+    отрезок времени видео, который представляет кадр. Каждый кадр оценивается
+    отдельным запросом «да/нет». Участок вырезается, только если «да» набралось
+    не меньше чем на CONFIRM_FRAMES кадрах подряд (если кадров меньше —
+    на всех); одиночный «нет» между двумя «да» заполняется.
 
     ``candidate=True`` — кадры отрезка, который по субтитрам мог быть заставкой
     или рекламой; модель подтверждает или отклоняет его только по картинке.
     """
-    found: list[tuple[int, int]] = []
-    for chunk in chunk_seconds(list(range(len(frames)))):
-        offset = chunk[0]
-        first_time = frames[chunk[0]][0]
-        last_time = frames[chunk[-1]][1]
-        messages = build_visual_messages(
-            [frames[index][2] for index in chunk], candidate=candidate
-        )
+    flags: list[bool] = []
+    for start, end, frame_path in frames:
         try:
-            raw_content = _complete(llm, messages, 160)
+            raw_content = _complete(
+                llm, build_frame_messages(frame_path, candidate=candidate), 8
+            )
         except Exception as error:  # noqa: BLE001
             if is_context_error(error):
                 errors.append(
-                    f"Не хватило токенов (n_ctx={QWEN_CONTEXT_SIZE}) на "
-                    f"{len(chunk)} кадр(ов) {first_time:.1f}–{last_time:.1f} с "
-                    f"в запросе по кадрам: {error}"
+                    f"Не хватило токенов (n_ctx={QWEN_CONTEXT_SIZE}) на кадр "
+                    f"{start:.1f}–{end:.1f} с в запросе по кадрам: {error}"
                 )
+                flags.append(False)
                 continue
             if not swallow:
                 raise
             errors.append(
-                f"Запрос по кадрам {first_time:.1f}–{last_time:.1f} с не удался: {error}"
+                f"Запрос по кадру {start:.1f}–{end:.1f} с не удался: {error}"
             )
+            flags.append(False)
             continue
-        for first, last in parse_visual_segments(raw_content, len(chunk)):
-            # Относительные номера кадров пачки → индексы в общем списке.
-            found.append((offset + first - 1, offset + last - 1))
+        flags.append(parse_yes_no(raw_content))
     ranges: list[tuple[float, float]] = []
-    for first, last in merge_inclusive_segments(found, fill=1):
+    min_run = max(1, min(CONFIRM_FRAMES, len(frames)))
+    for first, last in confirmed_runs(flags, min_run=min_run):
         start = frames[first][0]
         end = frames[last][1]
         if end - start > MIN_CUT_SECS:
@@ -746,7 +688,7 @@ def detect_intro(
         return frame_path
 
     def frames_for(start: float, end: float) -> list[tuple[float, float, Path]]:
-        """Кадры участка по одному в секунду: (начало, конец, файл).
+        """Кадры участка через каждые FRAME_STEP_SECS секунд: (начало, конец, файл).
 
         Участок короче секунды (без «целых» секунд) проверяется одним кадром из
         его середины. Кадры, которые не удалось извлечь, пропускаются; если не
@@ -758,14 +700,14 @@ def detect_intro(
         sample_end = max(sample_start, end)
         if duration is not None and math.isfinite(duration) and duration > 0.0:
             sample_end = min(sample_end, float(duration))
-        seconds = gap_frame_seconds(sample_start, sample_end)
+        seconds = gap_frame_seconds(sample_start, sample_end)[:: max(1, FRAME_STEP_SECS)]
         spans: list[tuple[float, float, float]] = []
         if seconds:
             for second in seconds:
                 spans.append(
                     (
                         max(sample_start, float(second)),
-                        min(sample_end, float(second) + 1.0),
+                        min(sample_end, float(second) + max(1, FRAME_STEP_SECS)),
                         second + 0.5,
                     )
                 )
