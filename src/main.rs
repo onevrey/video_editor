@@ -796,6 +796,9 @@ enum WorkerMessage {
         request_id: u64,
         item_id: u64,
         result: Result<Vec<CutRange>, String>,
+        /// Сбои отдельных запросов (в том числе нехватка токенов): поиск при
+        /// этом продолжился, но их нужно показать пользователю.
+        warnings: Vec<String>,
     },
     /// Очередь обработана полностью.
     QueueFinished {
@@ -2384,11 +2387,17 @@ impl App {
                     request_id,
                     item_id,
                     result,
+                    warnings,
                 } => {
                     if request_id != self.intro_request_id {
                         continue;
                     }
                     self.intro_generating = false;
+                    let warning_note = if warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" Предупреждения: {}", warnings.join(" | "))
+                    };
                     match result {
                         Ok(cuts) if !cuts.is_empty() => {
                             let selected_id = self
@@ -2415,10 +2424,9 @@ impl App {
                                 self.sync_current_video_settings();
                             }
                             if added.is_empty() {
-                                self.set_log_message(
-                                    "Qwen нашёл заставку или рекламу, но эти участки уже вырезаны."
-                                        .to_owned(),
-                                );
+                                self.set_log_message(format!(
+                                    "Qwen нашёл заставку или рекламу, но эти участки уже вырезаны.{warning_note}"
+                                ));
                             } else {
                                 let ranges = added
                                     .iter()
@@ -2437,16 +2445,15 @@ impl App {
                                     String::new()
                                 };
                                 self.set_log_message(format!(
-                                    "Вырезано отрезков заставки и рекламы: {} ({ranges}{skipped_note}).",
+                                    "Вырезано отрезков заставки и рекламы: {} ({ranges}{skipped_note}).{warning_note}",
                                     added.len()
                                 ));
                             }
                         }
                         Ok(_) => {
-                            self.set_log_message(
-                                "Qwen не нашёл заставку или рекламу в субтитрах и на кадрах."
-                                    .to_owned(),
-                            );
+                            self.set_log_message(format!(
+                                "Qwen не нашёл заставку или рекламу в субтитрах и на кадрах.{warning_note}"
+                            ));
                         }
                         Err(error) => {
                             self.set_log_message(format!(
@@ -4679,11 +4686,16 @@ impl App {
         let tx = self.sender.clone();
         let repaint = self.egui_ctx.clone();
         thread::spawn(move || {
-            let result = run_qwen_intro_detection(&cues, Path::new(&video_path), duration);
+            let (result, warnings) =
+                match run_qwen_intro_detection(&cues, Path::new(&video_path), duration) {
+                    Ok((cuts, warnings)) => (Ok(cuts), warnings),
+                    Err(error) => (Err(error), Vec::new()),
+                };
             let _ = tx.send(WorkerMessage::IntroReady {
                 request_id,
                 item_id,
                 result,
+                warnings,
             });
             repaint.request_repaint();
         });
@@ -8664,7 +8676,7 @@ fn run_qwen_intro_detection(
     cues: &[SubtitleCue],
     video: &Path,
     duration: f64,
-) -> Result<Vec<CutRange>, String> {
+) -> Result<(Vec<CutRange>, Vec<String>), String> {
     let script = transcription_script_path("detect_intro.py")?;
     let models_dir = models_directory()?;
     let stamp = SystemTime::now()
@@ -8741,12 +8753,30 @@ fn run_qwen_intro_detection(
     let answer = fs::read_to_string(&out_file)
         .map_err(|error| format!("Не удалось прочитать ответ Qwen: {error}"))?;
     let _ = fs::remove_file(&out_file);
-    parse_qwen_intro_segments(&answer)
+    let cuts = parse_qwen_intro_segments(&answer)?;
+    Ok((cuts, parse_qwen_intro_warnings(&answer)))
+}
+
+/// Предупреждения `detect_intro.py`: строки ответа, начинающиеся с `#`
+/// (сбой отдельного запроса, нехватка токенов контекста и т. п.).
+fn parse_qwen_intro_warnings(answer: &str) -> Vec<String> {
+    answer
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix('#'))
+        .map(|line| line.trim().to_owned())
+        .filter(|line| !line.is_empty())
+        .collect()
 }
 
 /// Разбирает ответ `detect_intro.py`: по строке `начало конец` на каждый
 /// найденный отрезок заставки или рекламы (в секундах), либо `none`.
 fn parse_qwen_intro_segments(answer: &str) -> Result<Vec<CutRange>, String> {
+    // Строки «# …» — предупреждения, они разбираются отдельно.
+    let answer = answer
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
     let answer = answer.trim();
     if answer.is_empty() || answer.eq_ignore_ascii_case("none") {
         return Ok(Vec::new());
@@ -9057,18 +9087,18 @@ mod tests {
         extracted_subtitle_path, fitted_banner_output_size, fitted_banner_preview_rect,
         footer_bottom_y, format_timecode, is_still_image, kept_ranges, lowercase_first_character,
         map_cues_through_cuts, merge_new_cut, new_part_settings, parse_ass_cues,
-        parse_qwen_intro_segments, parse_srt_cues, parse_timecode, plan_zalipalka_runs,
-        push_center_filters, queue_job, queue_progress, read_subtitle_file_state,
-        remove_extracted_subtitles, remove_processed, retain_recent_log_lines, segment_range,
-        subtitle_file_stamp, subtitle_line_baseline, timeline_duration, timeline_tick_step,
-        timeline_time_to_x, timeline_x_to_time, wrap_preview_text, wrap_subtitle_text,
-        zalipalka_preview_rect, BackgroundMode, CutRange, JobConfig, NewCutError, PartSettings,
-        ProcessedRemoval, PublishVisibility, QueueItem, SubtitleCue, SubtitleRequest,
-        SubtitleSourceMode, SubtitleSourceSettings, SubtitleState, UploadPlatform, VideoSettings,
-        WorkerMessage, ZalipalkaRun, ZalipalkiSettings, MAX_PARTS, MAX_QUEUE_ITEMS,
-        MAX_ZALIPALKA_RUNS, QUEUE_TAB_HEIGHT, QUEUE_TAB_WIDTH, RECOMMENDED_GIGAAM_MODEL,
-        RECOMMENDED_WHISPER_MODEL, SUBTITLE_BASELINE_OFFSET, SUBTITLE_LINE_HEIGHT, SUBTITLE_TOP_Y,
-        ZALIPALKA_BOTTOM_MARGIN_SHARE,
+        parse_qwen_intro_segments, parse_qwen_intro_warnings, parse_srt_cues, parse_timecode,
+        plan_zalipalka_runs, push_center_filters, queue_job, queue_progress,
+        read_subtitle_file_state, remove_extracted_subtitles, remove_processed,
+        retain_recent_log_lines, segment_range, subtitle_file_stamp, subtitle_line_baseline,
+        timeline_duration, timeline_tick_step, timeline_time_to_x, timeline_x_to_time,
+        wrap_preview_text, wrap_subtitle_text, zalipalka_preview_rect, BackgroundMode, CutRange,
+        JobConfig, NewCutError, PartSettings, ProcessedRemoval, PublishVisibility, QueueItem,
+        SubtitleCue, SubtitleRequest, SubtitleSourceMode, SubtitleSourceSettings, SubtitleState,
+        UploadPlatform, VideoSettings, WorkerMessage, ZalipalkaRun, ZalipalkiSettings, MAX_PARTS,
+        MAX_QUEUE_ITEMS, MAX_ZALIPALKA_RUNS, QUEUE_TAB_HEIGHT, QUEUE_TAB_WIDTH,
+        RECOMMENDED_GIGAAM_MODEL, RECOMMENDED_WHISPER_MODEL, SUBTITLE_BASELINE_OFFSET,
+        SUBTITLE_LINE_HEIGHT, SUBTITLE_TOP_Y, ZALIPALKA_BOTTOM_MARGIN_SHARE,
     };
     use eframe::egui::{pos2, Color32, Rect, Vec2};
 
@@ -11086,6 +11116,31 @@ mod tests {
             ]
         );
         assert!(parse_qwen_intro_segments("10 20 30").is_err());
+    }
+
+    #[test]
+    fn qwen_intro_warnings_are_split_from_segments() {
+        let answer =
+            "0.000 5.000\n# Не хватило токенов (n_ctx=16384) на 8 кадр(ов)\n# сбой запроса\n";
+        assert_eq!(
+            parse_qwen_intro_segments(answer).unwrap(),
+            vec![CutRange {
+                start: 0.0,
+                end: 5.0,
+            }]
+        );
+        assert_eq!(
+            parse_qwen_intro_warnings(answer),
+            vec![
+                "Не хватило токенов (n_ctx=16384) на 8 кадр(ов)".to_owned(),
+                "сбой запроса".to_owned(),
+            ]
+        );
+        // Только предупреждения: отрезков нет, но предупреждения не теряются.
+        let only_warnings = "none\n# сбой запроса\n";
+        assert!(parse_qwen_intro_segments(only_warnings).unwrap().is_empty());
+        assert_eq!(parse_qwen_intro_warnings(only_warnings).len(), 1);
+        assert!(parse_qwen_intro_warnings("none\n").is_empty());
     }
 
     #[test]

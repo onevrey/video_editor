@@ -32,8 +32,15 @@ DEFAULT_MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
 DEFAULT_MODEL_NAME = "Qwen3-VL-4B-Instruct-Q4_K_M.gguf"
 DEFAULT_MMPROJ_NAME = "mmproj-Qwen3-VL-4B-F16.gguf"
 QWEN_CONTEXT_SIZE = 16384
-MAX_CUES = 600
-MAX_CHARS = 10000
+# Слова склеиваются во фразы: новая фраза начинается после паузы длиннее
+# PHRASE_PAUSE_SECS или когда в текущей уже PHRASE_MAX_WORDS слов.
+PHRASE_PAUSE_SECS = 0.7
+PHRASE_MAX_WORDS = 12
+# Бюджет одного текстового запроса (символов строк субтитров). Если текст длиннее,
+# ролик режется на окна, которые обрабатываются по очереди; соседние окна
+# перекрываются минимум на WINDOW_OVERLAP_SECS секунд.
+WINDOW_CHARS = 6000
+WINDOW_OVERLAP_SECS = 1.0
 MIN_NO_TEXT_GAP_SECS = 5.0
 MIN_CUT_SECS = 0.05
 # Один кадр в секунду; 10 кадров шириной 224 px с запасом помещаются в контекст
@@ -92,19 +99,72 @@ def parse_cues(path: Path) -> list[tuple[int, float, float, str]]:
     return cues
 
 
-def build_messages(
-    cues: list[tuple[int, float, float, str]],
-) -> tuple[list[dict], int]:
-    """Собирает промпт и возвращает его вместе с числом реплик, попавших в текст."""
-    lines: list[str] = []
-    total_chars = 0
-    for number, start, end, text in cues[:MAX_CUES]:
-        line = f"{number}. [{start:.2f}–{end:.2f}] {text}"
-        if lines and total_chars + len(line) > MAX_CHARS:
+Phrase = tuple[int, float, float, str]
+
+
+def group_phrases(cues: list[tuple[int, float, float, str]]) -> list[Phrase]:
+    """Склеивает пословные реплики во фразы со сквозной нумерацией с 1.
+
+    Фраза закрывается, если пауза до следующего слова длиннее PHRASE_PAUSE_SECS
+    или в ней уже PHRASE_MAX_WORDS слов.
+    """
+    phrases: list[Phrase] = []
+    words: list[str] = []
+    start = end = 0.0
+    for _number, cue_start, cue_end, text in sorted(cues, key=lambda cue: cue[1]):
+        count = len(text.split())
+        if words and (
+            cue_start - end > PHRASE_PAUSE_SECS
+            or len(words) + count > PHRASE_MAX_WORDS
+        ):
+            phrases.append((len(phrases) + 1, start, end, " ".join(words)))
+            words = []
+        if not words:
+            start = cue_start
+        words.append(text)
+        end = max(end, cue_end)
+    if words:
+        phrases.append((len(phrases) + 1, start, end, " ".join(words)))
+    return phrases
+
+
+def phrase_line(phrase: Phrase) -> str:
+    number, start, end, text = phrase
+    return f"{number}. [{start:.1f}–{end:.1f}] {text}"
+
+
+def split_windows(
+    phrases: list[Phrase],
+    budget: int = WINDOW_CHARS,
+    overlap: float = WINDOW_OVERLAP_SECS,
+) -> list[list[Phrase]]:
+    """Режет фразы на окна по бюджету символов; соседние окна перекрываются."""
+    windows: list[list[Phrase]] = []
+    count = len(phrases)
+    first = 0
+    while first < count:
+        end = first
+        chars = 0
+        while end < count:
+            size = len(phrase_line(phrases[end])) + 1
+            if end > first and chars + size > budget:
+                break
+            chars += size
+            end += 1
+        windows.append(phrases[first:end])
+        if end >= count:
             break
-        lines.append(line)
-        total_chars += len(line)
-    included = len(lines)
+        boundary = phrases[end - 1][2] - overlap
+        back = end - 1
+        while back - 1 > first and phrases[back - 1][1] >= boundary:
+            back -= 1
+        first = max(back, first + 1)
+    return windows
+
+
+def build_messages(window: list[Phrase]) -> list[dict]:
+    """Собирает текстовый промпт для окна фраз (нумерация сквозная)."""
+    lines = [phrase_line(phrase) for phrase in window]
 
     system_prompt = (
         "Ты — монтажёр коротких вертикальных видео для TikTok и YouTube Shorts. "
@@ -131,11 +191,14 @@ def build_messages(
     return [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
-    ], included
+    ]
 
 
-def parse_intro_choices(raw: str, count: int) -> list[tuple[int, int]]:
-    """Достаёт пары (первая реплика, последняя реплика) заставок и рекламы."""
+def parse_intro_choices(raw: str, low: int, high: int) -> list[tuple[int, int]]:
+    """Достаёт пары (первая фраза, последняя фраза) заставок и рекламы.
+
+    Номера ограничиваются диапазоном окна low…high (нумерация фраз сквозная).
+    """
     text = re.sub(r"\x3cthink\x3e.*?\x3c/think\x3e", "", raw, flags=re.DOTALL | re.I).strip()
     if not text or text.lower().strip(" .!?") == "none":
         return []
@@ -149,10 +212,12 @@ def parse_intro_choices(raw: str, count: int) -> list[tuple[int, int]]:
         numbers = [int(value) for value in re.findall(r"\d+", line)]
         if len(numbers) < 2:
             continue
-        first = max(1, min(count, numbers[0]))
-        last = max(1, min(count, numbers[1]))
-        if first > last:
-            first, last = last, first
+        first, last = sorted(numbers[:2])
+        if last < low or first > high:
+            # Номера вне окна — модель ошиблась, такой отрезок игнорируем.
+            continue
+        first = max(low, first)
+        last = min(high, last)
         segment = (first, last)
         if segment not in segments:
             segments.append(segment)
@@ -452,15 +517,22 @@ def parse_visual_segments(
     return merge_inclusive_segments(segments)
 
 
-def merge_inclusive_segments(segments: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Склеивает пересекающиеся и соседние отрезки в секундах включительно."""
+def merge_inclusive_segments(
+    segments: list[tuple[int, int]],
+    fill: int = 0,
+) -> list[tuple[int, int]]:
+    """Склеивает пересекающиеся и соседние отрезки включительно.
+
+    ``fill`` — сколько пропущенных элементов подряд между двумя отрезками
+    заполняется (1 — одиночный «провал» между двумя найденными кадрами).
+    """
     if not segments:
         return []
     ordered = sorted(segments, key=lambda segment: (segment[0], segment[1]))
     merged: list[tuple[int, int]] = [ordered[0]]
     for start, end in ordered[1:]:
         last_start, last_end = merged[-1]
-        if start <= last_end + 1:
+        if start <= last_end + 1 + max(0, fill):
             merged[-1] = (last_start, max(last_end, end))
         else:
             merged.append((start, end))
@@ -497,19 +569,59 @@ def _complete(llm, messages: list[dict], max_tokens: int) -> str:
     return str(response["choices"][0]["message"]["content"] or "")
 
 
+def is_context_error(error: BaseException) -> bool:
+    """Запрос не поместился в контекст модели (n_ctx)."""
+    message = str(error).lower()
+    return "exceed" in message and ("n_ctx" in message or "context" in message)
+
+
 def detect_intro_text(
     llm,
-    cues: list[tuple[int, float, float, str]],
-    messages: list[dict],
-    included_count: int,
+    window: list[Phrase],
+    errors: list[str],
+    swallow: bool,
 ) -> list[tuple[float, float]]:
-    """Ищет заставки и рекламу по субтитрам; возвращает интервалы в секундах."""
-    raw_content = _complete(llm, messages, 128)
-    choices = parse_intro_choices(raw_content, included_count)
+    """Ищет заставки и рекламу по фразам окна; возвращает интервалы в секундах.
+
+    Если запрос не поместился в контекст, окно делится пополам, и половинки
+    отправляются по отдельности (и так далее, пока не поместятся). Остальные
+    сбои записываются в errors и не прерывают работу (swallow=True).
+    """
+    if not window:
+        return []
+    low, high = window[0][0], window[-1][0]
+    try:
+        raw_content = _complete(llm, build_messages(window), 128)
+    except Exception as error:  # noqa: BLE001
+        if is_context_error(error):
+            if len(window) == 1:
+                errors.append(
+                    f"Не хватило токенов (n_ctx={QWEN_CONTEXT_SIZE}) на фразу "
+                    f"{low} ({window[0][1]:.1f}–{window[0][2]:.1f} с) в текстовом "
+                    f"запросе по субтитрам: {error}"
+                )
+                return []
+            if len(window) == 2:
+                parts = [window[:1], window[1:]]
+            else:
+                middle = len(window) // 2
+                parts = [window[: middle + 1], window[middle:]]
+            found: list[tuple[float, float]] = []
+            for part in parts:
+                found.extend(detect_intro_text(llm, part, errors, swallow))
+            return found
+        if not swallow:
+            raise
+        errors.append(
+            f"Текстовый запрос по субтитрам (фразы {low}–{high}, "
+            f"{window[0][1]:.1f}–{window[-1][2]:.1f} с) не удался: {error}"
+        )
+        return []
+
     segments: list[tuple[float, float]] = []
-    for first, last in choices:
-        start = cues[first - 1][1]
-        end = cues[last - 1][2]
+    for first, last in parse_intro_choices(raw_content, low, high):
+        start = window[first - low][1]
+        end = window[last - low][2]
         if end > start and (start, end) not in segments:
             segments.append((start, end))
     if segments:
@@ -519,15 +631,17 @@ def detect_intro_text(
     ).strip()
     if not cleaned or cleaned.lower().strip(" .!?") == "none":
         return []
-    raise RuntimeError(
-        "Qwen вернул неожиданный ответ при поиске заставки по субтитрам: "
-        f"{cleaned[:200]}"
+    errors.append(
+        f"Неожиданный ответ Qwen по субтитрам (фразы {low}–{high}): {cleaned[:200]}"
     )
+    return []
 
 
 def detect_intro_frames(
     llm,
     frames: list[tuple[float, float, Path]],
+    errors: list[str],
+    swallow: bool,
     candidate: bool = False,
 ) -> list[tuple[float, float]]:
     """Проверяет кадры участка и возвращает интервалы для вырезания.
@@ -536,21 +650,41 @@ def detect_intro_frames(
     отрезок времени видео, который представляет кадр. Модели кадры показываются
     под номерами 1…N, а её ответ переводится обратно в секунды видео.
 
+    Если между двумя кадрами с заставкой, рекламой или титрами оказался один
+    кадр, который модель посчитала обычным, он тоже считается заставкой.
+
     ``candidate=True`` — кадры отрезка, который по субтитрам мог быть заставкой
     или рекламой; модель подтверждает или отклоняет его только по картинке.
     """
     found: list[tuple[int, int]] = []
     for chunk in chunk_seconds(list(range(len(frames)))):
         offset = chunk[0]
+        first_time = frames[chunk[0]][0]
+        last_time = frames[chunk[-1]][1]
         messages = build_visual_messages(
             [frames[index][2] for index in chunk], candidate=candidate
         )
-        raw_content = _complete(llm, messages, 160)
+        try:
+            raw_content = _complete(llm, messages, 160)
+        except Exception as error:  # noqa: BLE001
+            if is_context_error(error):
+                errors.append(
+                    f"Не хватило токенов (n_ctx={QWEN_CONTEXT_SIZE}) на "
+                    f"{len(chunk)} кадр(ов) {first_time:.1f}–{last_time:.1f} с "
+                    f"в запросе по кадрам: {error}"
+                )
+                continue
+            if not swallow:
+                raise
+            errors.append(
+                f"Запрос по кадрам {first_time:.1f}–{last_time:.1f} с не удался: {error}"
+            )
+            continue
         for first, last in parse_visual_segments(raw_content, len(chunk)):
             # Относительные номера кадров пачки → индексы в общем списке.
             found.append((offset + first - 1, offset + last - 1))
     ranges: list[tuple[float, float]] = []
-    for first, last in merge_inclusive_segments(found):
+    for first, last in merge_inclusive_segments(found, fill=1):
         start = frames[first][0]
         end = frames[last][1]
         if end - start > MIN_CUT_SECS:
@@ -563,9 +697,10 @@ def detect_intro(
     models_dir: Path,
     video_path: Path | None = None,
     duration: float | None = None,
-) -> list[tuple[float, float]]:
+) -> tuple[list[tuple[float, float]], list[str]]:
+    """Возвращает найденные интервалы и список предупреждений (сбои запросов)."""
     if not cues:
-        return []
+        return [], []
 
     try:
         from llama_cpp import Llama
@@ -577,9 +712,9 @@ def detect_intro(
         ) from error
 
     model_path, mmproj_path = locate_qwen_files(models_dir)
-    messages, included_count = build_messages(cues)
-    if included_count <= 0:
-        return []
+    phrases = group_phrases(cues)
+    if not phrases:
+        return [], []
 
     if video_path is not None:
         if not video_path.is_file():
@@ -662,16 +797,26 @@ def detect_intro(
                     verbose=False,
                 )
                 ranges: list[tuple[float, float]] = []
-                # 1. Отрезки-кандидаты по субтитрам: каждый проверяем по кадрам,
+                errors: list[str] = []
+                # На GPU неожиданный сбой запроса (например, нехватка видеопамяти)
+                # даёт повторную попытку на CPU; на CPU сбои копятся в errors.
+                swallow = not use_gpu
+                # 1. Отрезки-кандидаты по субтитрам: текст режется на окна с
+                # перекрытием, каждый найденный отрезок проверяем по кадрам,
                 # чтобы обычный разговор или приветствие не вырезались вслепую.
-                for start, end in detect_intro_text(
-                    llm, cues, messages, included_count
-                ):
+                candidates: list[tuple[float, float]] = []
+                for window in split_windows(phrases):
+                    candidates.extend(detect_intro_text(llm, window, errors, swallow))
+                for start, end in merge_cut_ranges(candidates):
                     frames = frames_for(start, end)
                     if not frames:
                         # Кадр не удалось извлечь — отрезок пропускаем.
                         continue
-                    ranges.extend(detect_intro_frames(llm, frames, candidate=True))
+                    ranges.extend(
+                        detect_intro_frames(
+                            llm, frames, errors, swallow, candidate=True
+                        )
+                    )
                 # 2. Участки без текста длительнее 5 секунд.
                 if video_path is not None:
                     for start, end in no_text_gaps(cues, float(duration)):
@@ -679,9 +824,11 @@ def detect_intro(
                         if not frames:
                             continue
                         ranges.extend(
-                            detect_intro_frames(llm, frames, candidate=False)
+                            detect_intro_frames(
+                                llm, frames, errors, swallow, candidate=False
+                            )
                         )
-                return merge_cut_ranges(ranges)
+                return merge_cut_ranges(ranges), list(dict.fromkeys(errors))
             except Exception as error:  # noqa: BLE001
                 last_error = error
                 continue
@@ -753,7 +900,9 @@ def main() -> int:
         cues = parse_cues(args.subtitles_file)
         if not cues:
             raise RuntimeError("В файле нет реплик субтитров для поиска заставки.")
-        found = detect_intro(cues, args.models_dir, args.video, args.duration)
+        found, warnings = detect_intro(
+            cues, args.models_dir, args.video, args.duration
+        )
     except Exception as error:  # noqa: BLE001
         print(str(error), file=sys.stderr, flush=True)
         return 1
@@ -762,6 +911,10 @@ def main() -> int:
         result = "none\n"
     else:
         result = "".join(f"{start:.3f} {end:.3f}\n" for start, end in found)
+    # Предупреждения (сбои отдельных запросов, нехватка токенов) идут строками
+    # «# …»: приложение показывает их в журнале.
+    for warning in warnings:
+        result += "# " + " ".join(warning.split()) + "\n"
 
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
