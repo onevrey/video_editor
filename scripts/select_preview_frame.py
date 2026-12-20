@@ -20,7 +20,7 @@ DEFAULT_MODEL_NAME = "Qwen3-VL-4B-Instruct-Q4_K_M.gguf"
 DEFAULT_MMPROJ_NAME = "mmproj-Qwen3-VL-4B-F16.gguf"
 # Контекст выбран с запасом: 10 кадров шириной ~320 px дают около 2000
 # визуальных токенов плюс короткий текстовый запрос.
-QWEN_CONTEXT_SIZE = 8192
+QWEN_CONTEXT_SIZE = 16382
 
 
 def locate_qwen_files(models_dir: Path) -> tuple[Path, Path]:
