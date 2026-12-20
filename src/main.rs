@@ -38,7 +38,7 @@ const INPUT_HINT: Color32 = Color32::from_rgb(95, 101, 112);
 const PREVIEW_FRAME_WIDTH: usize = 270;
 const PREVIEW_FRAME_HEIGHT: usize = 480;
 /// Частота кадров настоящего видео в телефоне «Вид видео» (в секундах исходника).
-const PREVIEW_VIDEO_FPS: f64 = 10.0;
+const PREVIEW_VIDEO_FPS: f64 = 30.0;
 const VIDEO_BLUR_WIDTH: usize = 135;
 const VIDEO_BLUR_HEIGHT: usize = 240;
 /// Серый цвет вырезанных фрагментов на шкале.
@@ -143,12 +143,24 @@ impl Default for PublishVisibility {
     }
 }
 
+/// Аккаунт площадки: запись из json-списка аккаунтов TikTok или YouTube.
+#[derive(Clone, Debug, PartialEq)]
+struct PublishAccount {
+    /// Стабильный идентификатор внутри площадки (например, `tiktok-1`).
+    id: String,
+    /// Отображаемое имя аккаунта (обычно имя файла cookies).
+    name: String,
+    /// Путь к файлу cookies этого аккаунта.
+    cookies: String,
+}
+
 /// Настройки публикации на одной площадке: доступ, описание и ключевые слова
 /// у TikTok и YouTube Shorts независимые.
 #[derive(Clone, PartialEq)]
 struct PlatformPublication {
     enabled: bool,
-    cookies: String,
+    /// Выбранные аккаунты площадки: ролик публикуется по очереди в каждый.
+    accounts: Vec<PublishAccount>,
     visibility: PublishVisibility,
     description: String,
     keywords: String,
@@ -160,7 +172,7 @@ impl Default for PlatformPublication {
     fn default() -> Self {
         Self {
             enabled: false,
-            cookies: String::new(),
+            accounts: Vec::new(),
             visibility: PublishVisibility::Public,
             description: String::new(),
             keywords: String::new(),
@@ -198,8 +210,27 @@ impl PublicationSettings {
         self.tiktok.enabled || self.youtube.enabled
     }
 
-    /// Список загрузок для этой нарезки: только выбранные площадки со своими
-    /// доступом, описанием и cookies.
+    /// Проверяет, что публикация настроена: выбрана хотя бы одна площадка и
+    /// для каждой включённой площадки отмечен хотя бы один аккаунт.
+    fn platform_account_error(&self) -> Option<&'static str> {
+        if !self.enabled {
+            return None;
+        }
+        if !self.has_any_platform() {
+            return Some("Публикация включена, но не выбрана ни одна платформа");
+        }
+        if self.tiktok.enabled && self.tiktok.accounts.is_empty() {
+            return Some("Публикация включена, но не выбран ни один аккаунт TikTok");
+        }
+        if self.youtube.enabled && self.youtube.accounts.is_empty() {
+            return Some("Публикация включена, но не выбран ни один аккаунт YouTube");
+        }
+        None
+    }
+
+    /// Список загрузок для этой нарезки: каждая выбранная площадка со своими
+    /// доступом, описанием и cookies, по одной загрузке на каждый выбранный
+    /// аккаунт. Ролик публикуется в них по очереди.
     fn targets(&self) -> Vec<PublishTarget> {
         if !self.enabled {
             return Vec::new();
@@ -207,26 +238,34 @@ impl PublicationSettings {
         let preview = optional_path(&self.preview);
         let mut targets = Vec::new();
         if self.tiktok.enabled {
-            targets.push(PublishTarget {
-                platform: UploadPlatform::TikTok,
-                visibility: self.tiktok.visibility,
-                description: self.tiktok.description.trim().to_owned(),
-                cookies: optional_path(&self.tiktok.cookies),
-                add_music: self.tiktok.add_music,
-                preview: preview.clone(),
-                preview_background: self.preview_background,
-            });
+            for account in &self.tiktok.accounts {
+                targets.push(PublishTarget {
+                    platform: UploadPlatform::TikTok,
+                    visibility: self.tiktok.visibility,
+                    description: self.tiktok.description.trim().to_owned(),
+                    cookies: optional_path(&account.cookies),
+                    account_id: account.id.clone(),
+                    account_name: account.name.clone(),
+                    add_music: self.tiktok.add_music,
+                    preview: preview.clone(),
+                    preview_background: self.preview_background,
+                });
+            }
         }
         if self.youtube.enabled {
-            targets.push(PublishTarget {
-                platform: UploadPlatform::YouTube,
-                visibility: self.youtube.visibility,
-                description: self.youtube.description.trim().to_owned(),
-                cookies: optional_path(&self.youtube.cookies),
-                add_music: false,
-                preview,
-                preview_background: self.preview_background,
-            });
+            for account in &self.youtube.accounts {
+                targets.push(PublishTarget {
+                    platform: UploadPlatform::YouTube,
+                    visibility: self.youtube.visibility,
+                    description: self.youtube.description.trim().to_owned(),
+                    cookies: optional_path(&account.cookies),
+                    account_id: account.id.clone(),
+                    account_name: account.name.clone(),
+                    add_music: false,
+                    preview: preview.clone(),
+                    preview_background: self.preview_background,
+                });
+            }
         }
         targets
     }
@@ -268,6 +307,9 @@ struct PublishTarget {
     visibility: PublishVisibility,
     description: String,
     cookies: Option<PathBuf>,
+    /// Идентификатор и имя аккаунта из списка аккаунтов площадки.
+    account_id: String,
+    account_name: String,
     add_music: bool,
     preview: Option<PathBuf>,
     /// Как собрать вертикальную обложку из горизонтальной картинки превью.
@@ -775,6 +817,11 @@ struct App {
     /// Горизонтальное превью с размытыми полосами сверху и снизу.
     preview_image_blur_texture: Option<egui::TextureHandle>,
     preview_image_path: Option<PathBuf>,
+    /// Аккаунты публикации из двух json-списков: TikTok и YouTube.
+    tiktok_accounts: Vec<PublishAccount>,
+    youtube_accounts: Vec<PublishAccount>,
+    /// Открытый в карточке публикации список выбора аккаунтов.
+    account_picker: Option<UploadPlatform>,
 }
 
 enum WorkerMessage {
@@ -871,6 +918,8 @@ struct BannerPreviewFrame {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // Убираем временные файлы, оставшиеся после предыдущего запуска.
+        cleanup_app_temp_files();
         set_theme(&cc.egui_ctx);
         let icon = load_icon();
         let logo_image = egui::ColorImage::from_rgba_unmultiplied(
@@ -1007,6 +1056,9 @@ impl App {
             preview_image_texture: None,
             preview_image_blur_texture: None,
             preview_image_path: None,
+            tiktok_accounts: load_publish_accounts(UploadPlatform::TikTok),
+            youtube_accounts: load_publish_accounts(UploadPlatform::YouTube),
+            account_picker: None,
         };
         app.set_log_message(initial_message);
         app
@@ -1114,6 +1166,9 @@ impl App {
         let part_index = self
             .selected_part
             .min(self.part_settings.len().saturating_sub(1));
+        if let Some(previous) = self.part_settings.get(part_index) {
+            remove_generated_preview(&previous.publication.preview);
+        }
         let Some(part) = self.part_settings.get_mut(part_index) else {
             return;
         };
@@ -1130,6 +1185,7 @@ impl App {
             .selected_part
             .min(self.part_settings.len().saturating_sub(1));
         if let Some(part) = self.part_settings.get_mut(part_index) {
+            remove_generated_preview(&part.publication.preview);
             part.publication.preview.clear();
         }
         if self.preview_generating {
@@ -1592,8 +1648,6 @@ impl App {
             "subtitles" => dialog
                 .add_filter("Субтитры", &["srt", "ass", "ssa"])
                 .pick_file(),
-            "tiktok_cookies" => dialog.add_filter("Cookies TikTok", &["txt"]).pick_file(),
-            "youtube_cookies" => dialog.add_filter("Cookies YouTube", &["txt"]).pick_file(),
             _ => None,
         };
         if let Some(path) = selected {
@@ -1618,25 +1672,151 @@ impl App {
                     source.mode = SubtitleSourceMode::File;
                     source.file = path.to_string_lossy().into_owned();
                 }
-                "tiktok_cookies" => {
-                    let index = self
-                        .selected_part
-                        .min(self.part_settings.len().saturating_sub(1));
-                    if let Some(settings) = self.part_settings.get_mut(index) {
-                        settings.publication.tiktok.cookies = path.to_string_lossy().into_owned();
-                    }
-                }
-                "youtube_cookies" => {
-                    let index = self
-                        .selected_part
-                        .min(self.part_settings.len().saturating_sub(1));
-                    if let Some(settings) = self.part_settings.get_mut(index) {
-                        settings.publication.youtube.cookies = path.to_string_lossy().into_owned();
-                    }
-                }
                 _ => {}
             }
         }
+    }
+
+    /// Открывает проводник для выбора файла cookies. Площадка (TikTok или
+    /// YouTube) определяется автоматически по содержимому файла.
+    fn choose_account_cookies(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Cookies TikTok / YouTube", &["txt", "json"])
+            .pick_file()
+        {
+            self.add_publish_account_from_path(&path);
+        }
+    }
+
+    /// Добавляет аккаунт из выбранного файла cookies в json-список его
+    /// площадки: копирует cookies в папку аккаунтов и сохраняет список.
+    fn add_publish_account_from_path(&mut self, source: &Path) {
+        let bytes = match fs::read(source) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.set_log_message(format!("Не удалось прочитать файл cookies: {error}"));
+                return;
+            }
+        };
+        let content = String::from_utf8_lossy(&bytes);
+        let Some(platform) = detect_cookies_platform(&content) else {
+            self.set_log_message(
+                "Не удалось определить площадку по файлу cookies: не найдены домены TikTok или YouTube."
+                    .to_owned(),
+            );
+            return;
+        };
+        let mut accounts = match platform {
+            UploadPlatform::TikTok => self.tiktok_accounts.clone(),
+            UploadPlatform::YouTube => self.youtube_accounts.clone(),
+        };
+        if let Some(existing) = accounts.iter().find(|account| {
+            fs::read(&account.cookies)
+                .map(|data| data == bytes)
+                .unwrap_or(false)
+        }) {
+            self.set_log_message(format!(
+                "Этот аккаунт уже добавлен: {} ({}).",
+                existing.name,
+                platform.label()
+            ));
+            return;
+        }
+        let directory = accounts_cookies_directory(platform);
+        if let Err(error) = fs::create_dir_all(&directory) {
+            self.set_log_message(format!(
+                "Не удалось создать папку аккаунтов {}: {error}",
+                directory.display()
+            ));
+            return;
+        }
+        let mut number = accounts.len() + 1;
+        loop {
+            let candidate = format!("{}-{number}", platform.key());
+            if accounts.iter().all(|account| account.id != candidate)
+                && !directory.join(format!("{candidate}.txt")).exists()
+            {
+                break;
+            }
+            number += 1;
+        }
+        let id = format!("{}-{number}", platform.key());
+        let saved_cookies = directory.join(format!("{id}.txt"));
+        if let Err(error) = fs::write(&saved_cookies, &bytes) {
+            self.set_log_message(format!(
+                "Не удалось сохранить файл cookies аккаунта: {error}"
+            ));
+            return;
+        }
+        let base_name = account_name_from_path(source);
+        let mut name = base_name.clone();
+        let mut suffix = 2;
+        while accounts.iter().any(|account| account.name == name) {
+            name = format!("{base_name} ({suffix})");
+            suffix += 1;
+        }
+        let account = PublishAccount {
+            id,
+            name: name.clone(),
+            cookies: saved_cookies.to_string_lossy().into_owned(),
+        };
+        accounts.push(account);
+        if let Err(error) = save_publish_accounts(platform, &accounts) {
+            let _ = fs::remove_file(&saved_cookies);
+            self.set_log_message(error);
+            return;
+        }
+        match platform {
+            UploadPlatform::TikTok => self.tiktok_accounts = accounts,
+            UploadPlatform::YouTube => self.youtube_accounts = accounts,
+        }
+        self.set_log_message(format!("Аккаунт {} добавлен: {name}.", platform.label()));
+    }
+
+    /// Удаляет аккаунт из json-списка площадки, его файл cookies и выбор во
+    /// всех нарезках и роликах очереди.
+    fn delete_publish_account(&mut self, platform: UploadPlatform, id: &str) {
+        let mut accounts = match platform {
+            UploadPlatform::TikTok => self.tiktok_accounts.clone(),
+            UploadPlatform::YouTube => self.youtube_accounts.clone(),
+        };
+        let Some(position) = accounts.iter().position(|account| account.id == id) else {
+            return;
+        };
+        let removed = accounts.remove(position);
+        if let Err(error) = save_publish_accounts(platform, &accounts) {
+            self.set_log_message(error);
+            return;
+        }
+        let cookies_path = PathBuf::from(&removed.cookies);
+        let directory = accounts_cookies_directory(platform);
+        if cookies_path.starts_with(&directory) {
+            let _ = fs::remove_file(&cookies_path);
+        }
+        if let Some(data_dir) = account_data_directory(platform, &removed.id) {
+            let _ = fs::remove_dir_all(data_dir);
+        }
+        match platform {
+            UploadPlatform::TikTok => self.tiktok_accounts = accounts,
+            UploadPlatform::YouTube => self.youtube_accounts = accounts,
+        }
+        let remove_from = |publication: &mut PublicationSettings| match platform {
+            UploadPlatform::TikTok => publication.tiktok.accounts.retain(|a| a.id != id),
+            UploadPlatform::YouTube => publication.youtube.accounts.retain(|a| a.id != id),
+        };
+        for part in &mut self.part_settings {
+            remove_from(&mut part.publication);
+        }
+        for item in &mut self.queue {
+            for part in &mut item.settings.part_settings {
+                remove_from(&mut part.publication);
+            }
+        }
+        self.set_log_message(format!(
+            "Аккаунт {} удалён: {}.",
+            platform.label(),
+            removed.name
+        ));
     }
 
     fn load_video_preview(&mut self, path: PathBuf) {
@@ -2148,9 +2328,9 @@ impl App {
             self.set_log_message("Выберите существующий видеофайл");
             return;
         }
-        if video_publication_error(&settings).is_some() {
+        if let Some(error) = video_publication_error(&settings) {
             self.queue[index].status = QueueStatus::Failed;
-            self.set_log_message("Публикация включена, но не выбрана ни одна платформа");
+            self.set_log_message(error);
             return;
         }
         // Без папки экспорта обрабатываем только при включённой публикации:
@@ -2367,6 +2547,9 @@ impl App {
                     result,
                 } => {
                     if request_id != self.preview_request_id {
+                        if let Ok(path) = result {
+                            remove_generated_preview(&path.to_string_lossy());
+                        }
                         continue;
                     }
                     self.preview_generating = false;
@@ -2380,6 +2563,7 @@ impl App {
                                 .unwrap_or(false)
                             {
                                 if let Some(part) = self.part_settings.get_mut(part_index) {
+                                    remove_generated_preview(&part.publication.preview);
                                     part.publication.preview = preview_path.clone();
                                 }
                             }
@@ -2388,6 +2572,7 @@ impl App {
                             {
                                 if let Some(part) = item.settings.part_settings.get_mut(part_index)
                                 {
+                                    remove_generated_preview(&part.publication.preview);
                                     part.publication.preview = preview_path;
                                 }
                             }
@@ -2963,10 +3148,27 @@ impl App {
         let part_index = self
             .selected_part
             .min(self.part_settings.len().saturating_sub(1));
-        let mut choose_cookies = None;
+        let tiktok_accounts = self.tiktok_accounts.clone();
+        let youtube_accounts = self.youtube_accounts.clone();
+        let mut account_picker = self.account_picker;
+        let mut add_account_clicked = false;
+        let mut delete_account: Option<(UploadPlatform, String)> = None;
         let mut generate_platform = None;
         {
             let publication = &mut self.part_settings[part_index].publication;
+            ui.add_space(8.0);
+            let add_account_button = egui::Button::new(
+                RichText::new("Добавить аккаунт")
+                    .size(11.0)
+                    .color(INPUT_TEXT)
+                    .strong(),
+            )
+            .fill(Color32::WHITE)
+            .rounding(7.0)
+            .min_size(Vec2::new(ui.available_width(), 28.0));
+            if ui.add(add_account_button).clicked() {
+                add_account_clicked = true;
+            }
             ui.add_space(8.0);
             if let Some(action) = draw_publication_preview_controls(
                 ui,
@@ -2978,21 +3180,17 @@ impl App {
                 preview_action = Some(action);
             }
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Опубликовать в TikTok")
-                        .size(11.0)
-                        .color(MUTED),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.checkbox(&mut publication.tiktok.enabled, "");
-                });
-            });
+            if let Some(id) = draw_platform_accounts(
+                ui,
+                UploadPlatform::TikTok,
+                &tiktok_accounts,
+                &mut publication.tiktok.enabled,
+                &mut publication.tiktok.accounts,
+                &mut account_picker,
+            ) {
+                delete_account = Some((UploadPlatform::TikTok, id));
+            }
             if publication.tiktok.enabled {
-                ui.add_space(8.0);
-                if cookie_path_input(ui, "Cookies TikTok", &mut publication.tiktok.cookies) {
-                    choose_cookies = Some("tiktok_cookies");
-                }
                 ui.add_space(8.0);
                 ui.label(RichText::new("Доступ TikTok").size(11.0).color(MUTED));
                 ui.horizontal_wrapped(|ui| {
@@ -3055,21 +3253,17 @@ impl App {
                 toggle_chip(ui, &mut publication.tiktok.add_music, "Добавить музыку");
             }
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Опубликовать в YouTube Shorts")
-                        .size(11.0)
-                        .color(MUTED),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.checkbox(&mut publication.youtube.enabled, "");
-                });
-            });
+            if let Some(id) = draw_platform_accounts(
+                ui,
+                UploadPlatform::YouTube,
+                &youtube_accounts,
+                &mut publication.youtube.enabled,
+                &mut publication.youtube.accounts,
+                &mut account_picker,
+            ) {
+                delete_account = Some((UploadPlatform::YouTube, id));
+            }
             if publication.youtube.enabled {
-                ui.add_space(8.0);
-                if cookie_path_input(ui, "Cookies YouTube", &mut publication.youtube.cookies) {
-                    choose_cookies = Some("youtube_cookies");
-                }
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new("Доступ YouTube Shorts")
@@ -3138,11 +3332,15 @@ impl App {
                 }
             }
         }
+        self.account_picker = account_picker;
         if let Some(platform) = generate_platform {
             self.start_description_generation(platform);
         }
-        if let Some(kind) = choose_cookies {
-            self.choose_file(kind);
+        if add_account_clicked {
+            self.choose_account_cookies();
+        }
+        if let Some((platform, id)) = delete_account {
+            self.delete_publish_account(platform, &id);
         }
         if let Some(action) = preview_action {
             match action {
@@ -3827,7 +4025,8 @@ impl App {
                 .selected_part
                 .min(self.part_settings.len().saturating_sub(1));
             if self.parts > 1 && index < self.part_settings.len() {
-                self.part_settings.remove(index);
+                let removed = self.part_settings.remove(index);
+                remove_generated_preview(&removed.publication.preview);
                 self.parts = self.parts.saturating_sub(1);
                 self.part_settings.truncate(self.parts);
                 self.cancel_preview_generation();
@@ -4314,6 +4513,9 @@ impl App {
             self.sync_current_video_settings();
             let index = self.selected_video_index();
             let removed = self.queue.remove(index);
+            for part in &removed.settings.part_settings {
+                remove_generated_preview(&part.publication.preview);
+            }
             self.subtitle_states.remove(&removed.id);
             self.selected_video = index.min(self.queue.len().saturating_sub(1));
             self.load_video_settings(self.selected_video);
@@ -4888,6 +5090,7 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.stop_preview_video_stream();
+        cleanup_app_temp_files();
     }
 }
 
@@ -4930,7 +5133,8 @@ fn remove_processed(
             .position(|part| part.slot == slot)
             .unwrap_or(settings.selected_part.min(parts - 1));
         if position < settings.part_settings.len() {
-            settings.part_settings.remove(position);
+            let removed = settings.part_settings.remove(position);
+            remove_generated_preview(&removed.publication.preview);
         }
         settings.part_settings.truncate(parts - 1);
         settings.parts = parts - 1;
@@ -4942,6 +5146,9 @@ fn remove_processed(
         })
     } else {
         let removed = queue.remove(item_index);
+        for part in &removed.settings.part_settings {
+            remove_generated_preview(&part.publication.preview);
+        }
         if queue.is_empty() {
             queue.push(QueueItem::default());
         }
@@ -5282,12 +5489,7 @@ fn active_part(settings: &VideoSettings) -> Option<&PartSettings> {
 /// Проверяет публикацию выбранной нарезки: если публикация включена, но
 /// ни одна площадка не выбрана, возвращает текст ошибки.
 fn video_publication_error(settings: &VideoSettings) -> Option<&'static str> {
-    let part = active_part(settings)?;
-    if part.publication.enabled && !part.publication.has_any_platform() {
-        Some("Публикация включена, но не выбрана ни одна платформа")
-    } else {
-        None
-    }
+    active_part(settings).and_then(|part| part.publication.platform_account_error())
 }
 
 /// Готова ли выбранная нарезка к публикации.
@@ -5392,14 +5594,23 @@ fn selected_preview_path(publication: &PublicationSettings) -> Option<PathBuf> {
 }
 
 /// Сгенерированные превью храним отдельно от пользовательских файлов, во
-/// временной папке процесса; имена уникальные, чтобы не перезаписывать старые.
+/// временной папке приложения; имена уникальные, чтобы не перезаписывать старые.
 fn previews_directory() -> PathBuf {
-    std::env::temp_dir().join(format!("frame-studio-previews-{}", std::process::id()))
+    app_temp_root().join("previews")
 }
 
-/// Папка для временных результатов публикации: в корне проекта, а у
-/// собранного приложения — рядом с исполняемым файлом.
-fn publish_temp_root() -> PathBuf {
+/// Удаляет сгенерированный приложением файл превью; пользовательские файлы
+/// не трогает.
+fn remove_generated_preview(preview: &str) {
+    let path = PathBuf::from(preview.trim());
+    if path.is_file() && path.starts_with(previews_directory()) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Корень проекта (папка с Cargo.toml), а у собранного приложения без
+/// исходников — папка рядом с исполняемым файлом.
+pub(crate) fn project_root_directory() -> PathBuf {
     let mut base = std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(Path::to_path_buf))
@@ -5412,7 +5623,242 @@ fn publish_temp_root() -> PathBuf {
     {
         base = project;
     }
-    base.join("publish-temp")
+    base
+}
+
+/// Папка для временных результатов публикации: внутри общей временной
+/// папки приложения и удаляется после операции или при закрытии приложения.
+fn publish_temp_root() -> PathBuf {
+    app_temp_root().join("publish")
+}
+
+/// Общая временная папка приложения: `<папка приложения>/temp`. Все
+/// временные файлы создаются только здесь и удаляются после операции или
+/// при закрытии приложения.
+fn app_temp_root() -> PathBuf {
+    project_root_directory().join("temp")
+}
+
+/// Удаляет всю временную папку приложения (при закрытии приложения или
+/// очистке оставшихся после сбоя файлов при запуске).
+fn cleanup_app_temp_files() {
+    let _ = fs::remove_dir_all(app_temp_root());
+}
+
+/// Временная подпапка одной операции внутри папки приложения; при выходе из
+/// области видимости удаляется вместе со всем содержимым.
+struct TempWorkspace {
+    path: PathBuf,
+}
+
+impl TempWorkspace {
+    fn create(prefix: &str) -> Result<Self, String> {
+        let root = app_temp_root();
+        fs::create_dir_all(&root)
+            .map_err(|error| format!("Не удалось создать временную папку: {error}"))?;
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let seq = WORKSPACE_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = root.join(format!("{prefix}-{}-{stamp}-{seq}", std::process::id()));
+        fs::create_dir_all(&path)
+            .map_err(|error| format!("Не удалось создать временную папку: {error}"))?;
+        Ok(Self { path })
+    }
+}
+
+impl std::ops::Deref for TempWorkspace {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn accounts_json_directory() -> PathBuf {
+    project_root_directory().join("json")
+}
+
+/// Один из двух json-списков аккаунтов: `json/tiktok_accounts.json` или
+/// `json/youtube_accounts.json`.
+fn accounts_list_path(platform: UploadPlatform) -> PathBuf {
+    accounts_json_directory().join(format!("{}_accounts.json", platform.key()))
+}
+
+/// Папка с копиями файлов cookies добавленных аккаунтов площадки.
+fn accounts_cookies_directory(platform: UploadPlatform) -> PathBuf {
+    accounts_json_directory()
+        .join("accounts")
+        .join(platform.key())
+}
+
+fn account_name_from_path(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .trim();
+    if stem.is_empty() {
+        "Аккаунт".to_owned()
+    } else {
+        stem.to_owned()
+    }
+}
+
+/// Определяет площадку по содержимому файла cookies: TikTok или YouTube.
+fn detect_cookies_platform(content: &str) -> Option<UploadPlatform> {
+    let lower = content.to_lowercase();
+    let tiktok = lower.matches("tiktok.com").count();
+    let youtube = lower.matches("youtube.com").count() + lower.matches("google.com").count();
+    match (tiktok > 0, youtube > 0) {
+        (true, false) => Some(UploadPlatform::TikTok),
+        (false, true) => Some(UploadPlatform::YouTube),
+        (true, true) => Some(if tiktok >= youtube {
+            UploadPlatform::TikTok
+        } else {
+            UploadPlatform::YouTube
+        }),
+        (false, false) => None,
+    }
+}
+
+/// Разбирает json-список аккаунтов площадки. Поддерживаются объекты
+/// `{"id", "name", "cookies"}` (или `cookies_path` / `path`) и просто строки
+/// с путём к файлу cookies, чтобы список можно было вести вручную.
+fn parse_publish_accounts(json: &str) -> Vec<PublishAccount> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut accounts: Vec<PublishAccount> = Vec::new();
+    for item in items {
+        let account = match item {
+            serde_json::Value::String(path) => {
+                let cookies = path.trim();
+                if cookies.is_empty() {
+                    continue;
+                }
+                PublishAccount {
+                    id: cookies.to_owned(),
+                    name: account_name_from_path(Path::new(cookies)),
+                    cookies: cookies.to_owned(),
+                }
+            }
+            serde_json::Value::Object(map) => {
+                let cookies = map
+                    .get("cookies")
+                    .or_else(|| map.get("cookies_path"))
+                    .or_else(|| map.get("path"))
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if cookies.is_empty() {
+                    continue;
+                }
+                let id = map
+                    .get("id")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(cookies)
+                    .to_owned();
+                let name = map
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| account_name_from_path(Path::new(cookies)));
+                PublishAccount {
+                    id,
+                    name,
+                    cookies: cookies.to_owned(),
+                }
+            }
+            _ => continue,
+        };
+        if accounts
+            .iter()
+            .any(|existing| existing.id == account.id || existing.cookies == account.cookies)
+        {
+            continue;
+        }
+        accounts.push(account);
+    }
+    accounts
+}
+
+fn load_publish_accounts(platform: UploadPlatform) -> Vec<PublishAccount> {
+    let path = accounts_list_path(platform);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    parse_publish_accounts(&text)
+}
+
+fn save_publish_accounts(
+    platform: UploadPlatform,
+    accounts: &[PublishAccount],
+) -> Result<(), String> {
+    let path = accounts_list_path(platform);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Не удалось создать папку {}: {error}", parent.display()))?;
+    }
+    let entries: Vec<String> = accounts
+        .iter()
+        .map(|account| {
+            format!(
+                "  {{\"id\": {}, \"name\": {}, \"cookies\": {}}}",
+                json_string(&account.id),
+                json_string(&account.name),
+                json_string(&account.cookies)
+            )
+        })
+        .collect();
+    let body = if entries.is_empty() {
+        "[]\n".to_owned()
+    } else {
+        format!("[\n{}\n]\n", entries.join(",\n"))
+    };
+    fs::write(&path, body)
+        .map_err(|error| format!("Не удалось сохранить {}: {error}", path.display()))
+}
+
+/// Отдельная папка данных браузера для каждого аккаунта площадки внутри
+/// папки приложения, чтобы сессии разных аккаунтов при публикации по очереди
+/// не смешивались.
+fn account_data_directory(platform: UploadPlatform, account_id: &str) -> Option<PathBuf> {
+    let account_id = account_id.trim();
+    if account_id.is_empty() {
+        return None;
+    }
+    let safe: String = account_id
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Some(
+        project_root_directory()
+            .join("data")
+            .join("accounts")
+            .join(platform.key())
+            .join(safe),
+    )
 }
 
 impl eframe::App for App {
@@ -5476,6 +5922,10 @@ impl eframe::App for App {
         if self.zalipalka_gifs.iter().any(|gif| gif.frames.is_none()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        cleanup_app_temp_files();
     }
 }
 
@@ -5553,9 +6003,9 @@ fn append_app_log(message: &str) -> Result<(), String> {
         .lock()
         .map_err(|_| "не удалось получить доступ к журналу приложения".to_owned())?;
     if logger.is_none() {
-        let path = std::env::current_dir()
-            .map_err(|error| format!("не удалось определить папку журнала: {error}"))?
-            .join("app.log");
+        let app_dir = project_root_directory();
+        let _ = fs::create_dir_all(&app_dir);
+        let path = app_dir.join("app.log");
         let line_count = match fs::File::open(&path) {
             Ok(file) => {
                 let mut count = 0;
@@ -5745,29 +6195,82 @@ fn path_input(
     (clicked, changed)
 }
 
-fn cookie_path_input(ui: &mut egui::Ui, label: &str, value: &mut String) -> bool {
-    let mut clicked = false;
-    ui.vertical(|ui| {
-        ui.label(RichText::new(label).size(10.0).color(MUTED));
-        ui.horizontal(|ui| {
-            let button_width = button_text_width(ui, "Обзор", egui::FontId::proportional(10.0));
-            let input_width =
-                (ui.available_width() - button_width - ui.spacing().item_spacing.x).max(60.0);
-            ui.add(
-                egui::TextEdit::singleline(value)
-                    .hint_text(RichText::new("cookies.txt…").color(INPUT_HINT))
-                    .text_color(INPUT_TEXT)
-                    .desired_width(input_width),
-            );
-            clicked = ui
-                .add(
-                    egui::Button::new(RichText::new("Обзор").size(10.0).color(INPUT_TEXT))
-                        .fill(Color32::WHITE),
-                )
-                .clicked();
+/// Заголовок площадки с галочкой включения и кнопкой «Выберите аккаунты».
+/// Список аккаунтов раскрывается под кнопкой: у каждого аккаунта галочка
+/// выбора и кнопка «Удалить». Возвращает идентификатор аккаунта на удаление.
+fn draw_platform_accounts(
+    ui: &mut egui::Ui,
+    platform: UploadPlatform,
+    available: &[PublishAccount],
+    enabled: &mut bool,
+    selected: &mut Vec<PublishAccount>,
+    picker_open: &mut Option<UploadPlatform>,
+) -> Option<String> {
+    let title = match platform {
+        UploadPlatform::TikTok => "Аккаунты TikTok",
+        UploadPlatform::YouTube => "Аккаунты YouTube",
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(11.0).color(MUTED));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.checkbox(enabled, "");
         });
     });
-    clicked
+    if !*enabled {
+        return None;
+    }
+    ui.add_space(8.0);
+    let picker_button = egui::Button::new(
+        RichText::new("Выберите аккаунты")
+            .size(11.0)
+            .color(INPUT_TEXT)
+            .strong(),
+    )
+    .fill(Color32::WHITE)
+    .rounding(7.0)
+    .min_size(Vec2::new(ui.available_width(), 28.0));
+    if ui.add(picker_button).clicked() {
+        *picker_open = if *picker_open == Some(platform) {
+            None
+        } else {
+            Some(platform)
+        };
+    }
+    ui.add_space(4.0);
+    let mut delete_account = None;
+    if *picker_open == Some(platform) && !available.is_empty() {
+        ui.add_space(4.0);
+        egui::Frame::none()
+            .fill(Color32::from_rgb(24, 28, 37))
+            .rounding(7.0)
+            .inner_margin(egui::Margin::same(8.0))
+            .show(ui, |ui| {
+                for account in available {
+                    ui.horizontal(|ui| {
+                        let mut checked = selected.iter().any(|item| item.id == account.id);
+                        if ui.checkbox(&mut checked, "").changed() {
+                            if checked {
+                                selected.push(account.clone());
+                            } else {
+                                selected.retain(|item| item.id != account.id);
+                            }
+                        }
+                        ui.label(RichText::new(&account.name).size(11.0).color(TEXT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let delete_button = egui::Button::new(
+                                RichText::new("Удалить").size(10.0).color(INPUT_TEXT),
+                            )
+                            .fill(Color32::WHITE)
+                            .rounding(7.0);
+                            if ui.add(delete_button).clicked() {
+                                delete_account = Some(account.id.clone());
+                            }
+                        });
+                    });
+                }
+            });
+    }
+    delete_account
 }
 
 /// Секция превью площадки в карточке публикации: выбранный файл, кнопка
@@ -5783,18 +6286,6 @@ fn draw_publication_preview_controls(
     let mut action = None;
     let trimmed = preview.trim();
     ui.label(RichText::new("Превью").size(11.0).color(MUTED));
-    let file_name = Path::new(trimmed)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    let (file_label, file_color) = if trimmed.is_empty() {
-        ("Файл не выбран", MUTED)
-    } else if file_name.is_empty() {
-        (trimmed, TEXT)
-    } else {
-        (file_name, TEXT)
-    };
-    ui.add(egui::Label::new(RichText::new(file_label).size(10.0).color(file_color)).truncate());
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         let load_label = if generating {
@@ -6442,17 +6933,9 @@ fn generate_qwen_preview(
         .unwrap_or_default()
         .as_millis();
     let seq = PREVIEW_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
-    let workspace = std::env::temp_dir().join(format!(
-        "frame-studio-preview-work-{}-{}-{}",
-        std::process::id(),
-        stamp,
-        seq
-    ));
+    let workspace = TempWorkspace::create("preview")?;
 
     let result = (|| -> Result<PathBuf, String> {
-        fs::create_dir_all(&workspace)
-            .map_err(|error| format!("Не удалось создать временную папку превью: {error}"))?;
-
         log(
             tx,
             format!(
@@ -6563,7 +7046,6 @@ fn generate_qwen_preview(
         Ok(preview_path)
     })();
 
-    let _ = fs::remove_dir_all(&workspace);
     result
 }
 
@@ -7165,17 +7647,7 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
         }
     });
     let banner_audio = banner.map(has_audio).transpose()?.unwrap_or(false);
-    let workspace = std::env::temp_dir().join(format!(
-        "frame-studio-{}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-        WORKSPACE_JOB_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&workspace)
-        .map_err(|e| format!("Не удалось создать временную папку: {e}"))?;
+    let workspace = TempWorkspace::create("render")?;
     let font_path = workspace.join("Rubik.ttf");
 
     log(
@@ -7491,9 +7963,8 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                 );
                 // Горизонтальная картинка превью получает выбранный фон и
                 // становится вертикальной обложкой.
-                let cover_path = std::env::temp_dir().join(format!(
-                    "frame-studio-embed-cover-{}-{}.jpg",
-                    std::process::id(),
+                let cover_path = workspace.join(format!(
+                    "embed-cover-{}.jpg",
                     PREVIEW_JOB_SEQ.fetch_add(1, Ordering::Relaxed)
                 ));
                 let cover_source = match compose_cover(
@@ -7520,6 +7991,7 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
         }
         progress.report(render_share);
         let mut completed = 0usize;
+        let mut upload_error: Option<String> = None;
         for (index, path) in rendered_paths.iter().enumerate() {
             let Some(plan) = part_plans.get(index) else {
                 continue;
@@ -7530,23 +8002,47 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                     .file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or("video");
+                let account_label = if target.account_name.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", target.account_name.trim())
+                };
                 log(
                     tx,
                     format!(
-                        "Публикация {completed}/{upload_total}: {} — {file_name}…",
+                        "Публикация {completed}/{upload_total}: {}{account_label} — {file_name}…",
                         target.platform.label()
                     ),
                 );
-                run_uploader(target.platform, path, target, tx)?;
-                log(
-                    tx,
-                    format!(
-                        "Публикация {completed}/{upload_total}: {} завершена.",
-                        target.platform.label()
+                // Сбой одной загрузки не отменяет публикацию в остальные
+                // выбранные аккаунты: пробуем все по очереди, а ошибку
+                // возвращаем в конце.
+                match run_uploader(target.platform, path, target, tx) {
+                    Ok(()) => log(
+                        tx,
+                        format!(
+                            "Публикация {completed}/{upload_total}: {}{account_label} завершена.",
+                            target.platform.label()
+                        ),
                     ),
-                );
+                    Err(error) => {
+                        log(
+                            tx,
+                            format!(
+                                "Публикация {completed}/{upload_total}: {}{account_label} не удалась: {error}",
+                                target.platform.label()
+                            ),
+                        );
+                        if upload_error.is_none() {
+                            upload_error = Some(error);
+                        }
+                    }
+                }
                 progress.report(render_share * (1.0 + completed as f32));
             }
+        }
+        if let Some(error) = upload_error {
+            return Err(error);
         }
         if upload_total > 0 {
             log(tx, "Публикация завершена.".to_owned());
@@ -7570,7 +8066,6 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
         }
     }
 
-    let _ = fs::remove_dir_all(&workspace);
     result
 }
 
@@ -8288,17 +8783,7 @@ fn load_extracted_subtitles(
         }
     }
     log(tx, start_message);
-    let workspace = std::env::temp_dir().join(format!(
-        "frame-studio-subtitles-{}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-        WORKSPACE_JOB_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&workspace)
-        .map_err(|error| format!("Не удалось создать временную папку: {error}"))?;
+    let workspace = TempWorkspace::create("subtitles")?;
     let transcript = workspace.join("transcript.srt");
     let result = transcribe(input, &transcript, tx)
         .and_then(|transcript_path| {
@@ -8329,7 +8814,6 @@ fn load_extracted_subtitles(
                 Ok(cues)
             }
         });
-    let _ = fs::remove_dir_all(&workspace);
     result
 }
 
@@ -8816,20 +9300,9 @@ fn apply_generated_description(
 fn run_qwen_description(subtitles: &str, keywords: &str) -> Result<String, String> {
     let script = transcription_script_path("generate_description.py")?;
     let models_dir = models_directory()?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let seq = WORKSPACE_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp_dir = std::env::temp_dir();
-    let subs_file = temp_dir.join(format!(
-        "frame-studio-qwen-subs-{}-{stamp}-{seq}.txt",
-        std::process::id()
-    ));
-    let out_file = temp_dir.join(format!(
-        "frame-studio-qwen-out-{}-{stamp}-{seq}.txt",
-        std::process::id()
-    ));
+    let workspace = TempWorkspace::create("qwen-description")?;
+    let subs_file = workspace.join("subtitles.txt");
+    let out_file = workspace.join("description.txt");
 
     fs::write(&subs_file, subtitles)
         .map_err(|error| format!("Не удалось записать временный файл субтитров: {error}"))?;
@@ -8850,19 +9323,9 @@ fn run_qwen_description(subtitles: &str, keywords: &str) -> Result<String, Strin
 
     let output = command
         .output()
-        .map_err(|error| format!("Не удалось запустить Python для Qwen: {error}"));
-    let _ = fs::remove_file(&subs_file);
-
-    let output = match output {
-        Ok(output) => output,
-        Err(error) => {
-            let _ = fs::remove_file(&out_file);
-            return Err(error);
-        }
-    };
+        .map_err(|error| format!("Не удалось запустить Python для Qwen: {error}"))?;
 
     if !output.status.success() {
-        let _ = fs::remove_file(&out_file);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let details = if !stderr.trim().is_empty() {
@@ -8875,7 +9338,6 @@ fn run_qwen_description(subtitles: &str, keywords: &str) -> Result<String, Strin
 
     let generated = fs::read_to_string(&out_file)
         .map_err(|error| format!("Не удалось прочитать ответ Qwen: {error}"))?;
-    let _ = fs::remove_file(&out_file);
     let trimmed = generated.trim().to_owned();
     if trimmed.is_empty() {
         return Err("Модель Qwen вернула пустое описание.".to_owned());
@@ -8895,20 +9357,12 @@ fn run_qwen_intro_detection(
 ) -> Result<(Vec<CutRange>, Vec<String>), String> {
     let script = transcription_script_path("detect_intro.py")?;
     let models_dir = models_directory()?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let seq = WORKSPACE_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp_dir = std::env::temp_dir();
-    let cues_file = temp_dir.join(format!(
-        "frame-studio-qwen-intro-cues-{}-{stamp}-{seq}.txt",
-        std::process::id()
-    ));
-    let out_file = temp_dir.join(format!(
-        "frame-studio-qwen-intro-out-{}-{stamp}-{seq}.txt",
-        std::process::id()
-    ));
+    let workspace = TempWorkspace::create("qwen-intro")?;
+    let frames_dir = workspace.join("frames");
+    fs::create_dir_all(&frames_dir)
+        .map_err(|error| format!("Не удалось создать временную папку кадров: {error}"))?;
+    let cues_file = workspace.join("cues.txt");
+    let out_file = workspace.join("intro.txt");
 
     let mut body = String::new();
     for (index, cue) in cues.iter().enumerate() {
@@ -8935,6 +9389,8 @@ fn run_qwen_intro_detection(
         .arg(video)
         .arg("--models-dir")
         .arg(&models_dir)
+        .arg("--temp-dir")
+        .arg(&frames_dir)
         .arg("--output")
         .arg(&out_file);
     if duration.is_finite() && duration > 0.0 {
@@ -8943,19 +9399,9 @@ fn run_qwen_intro_detection(
 
     let output = command
         .output()
-        .map_err(|error| format!("Не удалось запустить Python для Qwen: {error}"));
-    let _ = fs::remove_file(&cues_file);
-
-    let output = match output {
-        Ok(output) => output,
-        Err(error) => {
-            let _ = fs::remove_file(&out_file);
-            return Err(error);
-        }
-    };
+        .map_err(|error| format!("Не удалось запустить Python для Qwen: {error}"))?;
 
     if !output.status.success() {
-        let _ = fs::remove_file(&out_file);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let details = if !stderr.trim().is_empty() {
@@ -8968,7 +9414,6 @@ fn run_qwen_intro_detection(
 
     let answer = fs::read_to_string(&out_file)
         .map_err(|error| format!("Не удалось прочитать ответ Qwen: {error}"))?;
-    let _ = fs::remove_file(&out_file);
     let cuts = parse_qwen_intro_segments(&answer)?;
     Ok((cuts, parse_qwen_intro_warnings(&answer)))
 }
@@ -9080,13 +9525,19 @@ impl TempCover {
     fn prepare(target: &PublishTarget, tx: &Sender<WorkerMessage>) -> Option<Self> {
         let source = target.preview.as_ref().filter(|path| path.is_file())?;
         let seq = PREVIEW_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "frame-studio-cover-{}-{seq}.jpg",
-            std::process::id()
-        ));
+        let root = app_temp_root().join("covers");
+        if let Err(error) = fs::create_dir_all(&root) {
+            log(
+                tx,
+                format!("Превью: не удалось создать временную папку обложек ({error}), использую исходную картинку."),
+            );
+            return None;
+        }
+        let path = root.join(format!("cover-{}-{seq}.jpg", std::process::id()));
         match compose_cover(source, target.preview_background, &path) {
             Ok(()) => Some(Self { path }),
             Err(error) => {
+                let _ = fs::remove_file(&path);
                 log(
                     tx,
                     format!("Превью: не удалось собрать обложку ({error}), использую исходную картинку."),
@@ -9120,6 +9571,12 @@ fn uploader_payload(platform: UploadPlatform, video: &Path, target: &PublishTarg
         fields.push(format!(
             "\"cookies_path\": {}",
             json_string(&cookies.to_string_lossy())
+        ));
+    }
+    if let Some(data_dir) = account_data_directory(platform, &target.account_id) {
+        fields.push(format!(
+            "\"data_dir\": {}",
+            json_string(&data_dir.to_string_lossy())
         ));
     }
     if let Some(preview) = &target.preview {
@@ -9171,6 +9628,7 @@ fn run_uploader(
     let mut command = hidden_command(python.to_string_lossy().as_ref());
     command
         .env("VIDEO_STUDIO_INTERNAL", "1")
+        .env("VIDEO_STUDIO_APP_DIR", project_root_directory())
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUTF8", "1")
         .arg("-u")
@@ -9318,6 +9776,14 @@ mod tests {
         ZALIPALKA_BOTTOM_MARGIN_SHARE,
     };
     use eframe::egui::{pos2, Color32, Rect, Vec2};
+
+    /// Уникальная временная папка теста внутри папки приложения (`temp/tests`).
+    fn test_temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = super::app_temp_root().join("tests").join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     fn item_with_parts(slots: &[usize], total: usize) -> QueueItem {
         let mut item = QueueItem::default();
@@ -9483,8 +9949,7 @@ mod tests {
 
     #[test]
     fn centre_text_is_centred_on_both_axes() {
-        let dir = std::env::temp_dir().join(format!("video-studio-center-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_temp_dir(&format!("video-studio-center-{}", std::process::id()));
         let mut filters = Vec::new();
         push_center_filters(
             &mut filters,
@@ -9600,10 +10065,8 @@ mod tests {
 
     #[test]
     fn subtitle_source_is_ready_only_with_a_selected_model_or_existing_file() {
-        let video = std::env::temp_dir().join(format!(
-            "vs-subtitle-source-video-{}.mp4",
-            std::process::id()
-        ));
+        let dir = test_temp_dir(&format!("vs-subtitle-source-{}", std::process::id()));
+        let video = dir.join("video.mp4");
         std::fs::write(&video, b"").unwrap();
         let video_text = video.to_string_lossy().into_owned();
 
@@ -9652,11 +10115,7 @@ mod tests {
         source.gigaam_model = RECOMMENDED_GIGAAM_MODEL.to_owned();
         assert!(source.request("").is_none());
 
-        let subtitles = std::env::temp_dir().join(format!(
-            "vs-subtitle-source-file-{}.srt",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&subtitles);
+        let subtitles = dir.join("file.srt");
         source.mode = SubtitleSourceMode::File;
         source.file = subtitles.to_string_lossy().into_owned();
         assert!(source.request(&video_text).is_none());
@@ -9671,24 +10130,21 @@ mod tests {
         );
         assert!(source.request("").is_none());
 
-        let _ = std::fs::remove_file(&video);
-        let _ = std::fs::remove_file(&subtitles);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn stores_extracted_subtitles_next_to_video_and_rereads_edited_file() {
-        let video =
-            std::env::temp_dir().join(format!("vs-extracted-subtitles-{}.mp4", std::process::id()));
+        let dir = test_temp_dir(&format!("vs-extracted-subtitles-{}", std::process::id()));
+        let video = dir.join("vs-extracted-subtitles.mp4");
         let output = extracted_subtitle_path(&video, RECOMMENDED_WHISPER_MODEL);
         assert_eq!(
             output,
             video.with_file_name(format!(
-                "vs-extracted-subtitles-{}.{}.srt",
-                std::process::id(),
+                "vs-extracted-subtitles.{}.srt",
                 RECOMMENDED_WHISPER_MODEL
             ))
         );
-        let _ = std::fs::remove_file(&output);
         std::fs::write(&output, "1\n00:00:00,000 --> 00:00:01,000\nпривет\n").unwrap();
         let stamp = subtitle_file_stamp(&output);
         assert!(stamp.is_some());
@@ -9702,19 +10158,17 @@ mod tests {
             read_subtitle_file_state(&output, subtitle_file_stamp(&output)),
             SubtitleState::Failed { .. }
         ));
-        let _ = std::fs::remove_file(&output);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn removes_extracted_subtitles_but_keeps_user_subtitle_file() {
         use std::collections::HashMap;
 
-        let dir = std::env::temp_dir().join(format!(
+        let dir = test_temp_dir(&format!(
             "vs-remove-extracted-subtitles-{}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
         let video = dir.join("video.mp4");
         std::fs::write(&video, b"").unwrap();
         let whisper_file = extracted_subtitle_path(&video, RECOMMENDED_WHISPER_MODEL);
@@ -9784,14 +10238,24 @@ mod tests {
         assert_eq!(defaults.youtube.visibility, PublishVisibility::Public);
     }
 
+    fn test_account(platform: UploadPlatform, number: usize) -> super::PublishAccount {
+        super::PublishAccount {
+            id: format!("{}-{number}", platform.key()),
+            name: format!("Аккаунт {number}"),
+            cookies: format!("{}-{number}.txt", platform.key()),
+        }
+    }
+
     #[test]
     fn tiktok_add_music_is_included_only_in_tiktok_payload() {
         let mut pub_settings = super::PublicationSettings::default();
         pub_settings.enabled = true;
         pub_settings.tiktok.enabled = true;
         pub_settings.tiktok.add_music = true;
+        pub_settings.tiktok.accounts = vec![test_account(UploadPlatform::TikTok, 1)];
         pub_settings.youtube.enabled = true;
         pub_settings.youtube.add_music = true;
+        pub_settings.youtube.accounts = vec![test_account(UploadPlatform::YouTube, 1)];
 
         let targets = pub_settings.targets();
         assert_eq!(targets.len(), 2);
@@ -9824,9 +10288,7 @@ mod tests {
     #[test]
     #[ignore = "требует установленный FFmpeg"]
     fn composes_vertical_cover_for_every_background() {
-        let dir = std::env::temp_dir().join(format!("vs-cover-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_temp_dir(&format!("vs-cover-{}", std::process::id()));
         let source = dir.join("wide.jpg");
         let status = std::process::Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
@@ -9853,9 +10315,7 @@ mod tests {
 
     #[test]
     fn selects_the_shared_preview_only_when_the_file_exists() {
-        let dir = std::env::temp_dir().join(format!("vs-preview-selection-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_temp_dir(&format!("vs-preview-selection-{}", std::process::id()));
         let file = dir.join("preview.jpg");
         let missing = dir.join("missing-preview.jpg");
         std::fs::write(&file, b"preview").unwrap();
@@ -9876,7 +10336,9 @@ mod tests {
         settings.enabled = true;
         settings.preview = "C:/previews/shared.jpg".to_owned();
         settings.tiktok.enabled = true;
+        settings.tiktok.accounts = vec![test_account(UploadPlatform::TikTok, 1)];
         settings.youtube.enabled = true;
+        settings.youtube.accounts = vec![test_account(UploadPlatform::YouTube, 1)];
 
         let targets = settings.targets();
         assert_eq!(targets.len(), 2);
@@ -9890,9 +10352,7 @@ mod tests {
 
     #[test]
     fn uploader_payload_includes_preview_image_only_when_file_exists() {
-        let dir = std::env::temp_dir().join(format!("vs-preview-payload-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_temp_dir(&format!("vs-preview-payload-{}", std::process::id()));
         let preview = dir.join("preview.jpg");
         let missing = dir.join("missing.jpg");
         std::fs::write(&preview, b"preview").unwrap();
@@ -9903,6 +10363,8 @@ mod tests {
             visibility: PublishVisibility::Public,
             description: "Описание".to_owned(),
             cookies: None,
+            account_id: String::new(),
+            account_name: String::new(),
             add_music: false,
             preview: Some(preview.clone()),
             preview_background: BackgroundMode::Blur,
@@ -9959,9 +10421,19 @@ mod tests {
             let publication = &mut item.settings.part_settings[0].publication;
             publication.enabled = true;
             publication.tiktok.enabled = true;
+            publication.tiktok.accounts = vec![super::PublishAccount {
+                id: "tiktok-1".to_owned(),
+                name: "Первый TikTok".to_owned(),
+                cookies: "tiktok-1.txt".to_owned(),
+            }];
             publication.tiktok.description = "  Описание TikTok  ".to_owned();
             publication.tiktok.visibility = PublishVisibility::Private;
             publication.youtube.enabled = true;
+            publication.youtube.accounts = vec![super::PublishAccount {
+                id: "youtube-1".to_owned(),
+                name: "Первый YouTube".to_owned(),
+                cookies: "youtube-1.txt".to_owned(),
+            }];
             publication.youtube.description = "  Описание YouTube  ".to_owned();
         }
 
@@ -9998,12 +10470,21 @@ mod tests {
         let mut second = PartSettings::default();
         second.publication.enabled = true;
         second.publication.youtube.enabled = true;
+        second.publication.youtube.accounts = vec![super::PublishAccount {
+            id: "youtube-1".to_owned(),
+            name: "YouTube".to_owned(),
+            cookies: String::new(),
+        }];
         second.publication.youtube.description = "Вторая часть".to_owned();
         let mut first = PartSettings::default();
         first.publication.enabled = true;
         first.publication.tiktok.enabled = true;
         first.publication.tiktok.description = "Первая часть".to_owned();
-        first.publication.tiktok.cookies = "tiktok-cookies.txt".to_owned();
+        first.publication.tiktok.accounts = vec![super::PublishAccount {
+            id: "tiktok-1".to_owned(),
+            name: "TikTok".to_owned(),
+            cookies: "tiktok-cookies.txt".to_owned(),
+        }];
         item.settings.part_settings = vec![first, second];
 
         let job = queue_job(&item, &[]);
@@ -10031,6 +10512,8 @@ mod tests {
         item.settings.part_settings = vec![PartSettings::default(), PartSettings::default()];
         item.settings.part_settings[0].publication.enabled = true;
         item.settings.part_settings[0].publication.tiktok.enabled = true;
+        item.settings.part_settings[0].publication.tiktok.accounts =
+            vec![test_account(UploadPlatform::TikTok, 1)];
 
         let job = queue_job(&item, &[]);
         assert_eq!(job.selected_part, 1);
@@ -10043,6 +10526,8 @@ mod tests {
 
         item.settings.part_settings[1].publication.enabled = true;
         item.settings.part_settings[1].publication.youtube.enabled = true;
+        item.settings.part_settings[1].publication.youtube.accounts =
+            vec![test_account(UploadPlatform::YouTube, 1)];
         let job = queue_job(&item, &[]);
         assert!(job.temp_output);
         assert_eq!(job.publish[1].targets.len(), 1);
@@ -10071,8 +10556,112 @@ mod tests {
         assert!(!super::video_publishes(&settings));
 
         settings.part_settings[1].publication.youtube.enabled = true;
+        assert_eq!(
+            super::video_publication_error(&settings),
+            Some("Публикация включена, но не выбран ни один аккаунт YouTube")
+        );
+        assert!(!super::video_publishes(&settings));
+
+        settings.part_settings[1].publication.youtube.accounts =
+            vec![test_account(UploadPlatform::YouTube, 1)];
         assert!(super::video_publication_error(&settings).is_none());
         assert!(super::video_publishes(&settings));
+
+        settings.part_settings[1].publication.tiktok.enabled = true;
+        assert_eq!(
+            super::video_publication_error(&settings),
+            Some("Публикация включена, но не выбран ни один аккаунт TikTok")
+        );
+        settings.part_settings[1].publication.tiktok.accounts =
+            vec![test_account(UploadPlatform::TikTok, 1)];
+        assert!(super::video_publication_error(&settings).is_none());
+    }
+
+    #[test]
+    fn detects_cookies_platform_by_domains() {
+        assert_eq!(
+            super::detect_cookies_platform(".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc\n"),
+            Some(UploadPlatform::TikTok)
+        );
+        assert_eq!(
+            super::detect_cookies_platform(
+                ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n.google.com\tTRUE\t/\tTRUE\t0\tSAPISID\tabc\n"
+            ),
+            Some(UploadPlatform::YouTube)
+        );
+        assert_eq!(super::detect_cookies_platform("просто текст"), None);
+    }
+
+    #[test]
+    fn parses_accounts_json_in_object_and_string_forms() {
+        let accounts = super::parse_publish_accounts(
+            r#"[{"id":"tiktok-1","name":"Иван","cookies":"C:/c/tiktok-1.txt"}, "C:\\cookies\\youtube.txt"]"#,
+        );
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].id, "tiktok-1");
+        assert_eq!(accounts[0].name, "Иван");
+        assert_eq!(accounts[0].cookies, "C:/c/tiktok-1.txt");
+        assert_eq!(accounts[1].name, "youtube");
+        assert_eq!(accounts[1].cookies, "C:\\cookies\\youtube.txt");
+
+        let escaped = super::parse_publish_accounts(
+            r#"[{"name":"Аккаунт \"1\"","cookies_path":"C:\\path\\file.txt"}]"#,
+        );
+        assert_eq!(escaped.len(), 1);
+        assert_eq!(escaped[0].name, "Аккаунт \"1\"");
+        assert_eq!(escaped[0].cookies, "C:\\path\\file.txt");
+        assert!(super::parse_publish_accounts("не json").is_empty());
+    }
+
+    #[test]
+    fn publication_builds_one_target_per_selected_account_in_order() {
+        let mut settings = super::PublicationSettings::default();
+        settings.enabled = true;
+        settings.tiktok.enabled = true;
+        settings.tiktok.accounts = vec![
+            test_account(UploadPlatform::TikTok, 1),
+            test_account(UploadPlatform::TikTok, 2),
+        ];
+        settings.youtube.enabled = true;
+        settings.youtube.accounts = vec![
+            test_account(UploadPlatform::YouTube, 1),
+            test_account(UploadPlatform::YouTube, 2),
+        ];
+        let targets = settings.targets();
+        assert_eq!(targets.len(), 4);
+        assert_eq!(targets[0].platform, UploadPlatform::TikTok);
+        assert_eq!(targets[0].account_name, "Аккаунт 1");
+        assert_eq!(
+            targets[0].cookies,
+            Some(std::path::PathBuf::from("tiktok-1.txt"))
+        );
+        assert_eq!(targets[1].account_name, "Аккаунт 2");
+        assert_eq!(targets[2].platform, UploadPlatform::YouTube);
+        assert_eq!(targets[2].account_name, "Аккаунт 1");
+        assert_eq!(targets[3].account_name, "Аккаунт 2");
+    }
+
+    #[test]
+    fn uploader_payload_isolates_data_dir_per_account() {
+        let mut target = super::PublishTarget {
+            platform: UploadPlatform::YouTube,
+            visibility: PublishVisibility::Public,
+            description: "Описание".to_owned(),
+            cookies: None,
+            account_id: "youtube-2".to_owned(),
+            account_name: "Второй".to_owned(),
+            add_music: false,
+            preview: None,
+            preview_background: BackgroundMode::Blur,
+        };
+        let video = std::path::Path::new("clip.mp4");
+        let json = super::uploader_payload(UploadPlatform::YouTube, video, &target);
+        assert!(json.contains("\"data_dir\""));
+        assert!(json.contains("youtube-2"));
+
+        target.account_id.clear();
+        let json = super::uploader_payload(UploadPlatform::YouTube, video, &target);
+        assert!(!json.contains("\"data_dir\""));
     }
 
     #[test]
@@ -10169,9 +10758,7 @@ mod tests {
     fn reports_monotonic_progress_with_step_logs() {
         use std::process::Command as Cmd;
 
-        let dir = std::env::temp_dir().join(format!("vs-progress-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_temp_dir(&format!("vs-progress-{}", std::process::id()));
         let source = dir.join("progress.mp4");
         let status = Cmd::new("ffmpeg")
             .args([
@@ -10262,9 +10849,7 @@ mod tests {
     fn renders_centre_text_only_for_the_slot_of_the_selected_part() {
         use std::process::Command as Cmd;
 
-        let dir = std::env::temp_dir().join(format!("vs-centre-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_temp_dir(&format!("vs-centre-{}", std::process::id()));
         let source = dir.join("centre.mp4");
         let status = Cmd::new("ffmpeg")
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
@@ -10523,9 +11108,7 @@ mod tests {
     fn renders_zalipalka_as_separate_configured_runs() {
         use super::zalipalki::{self, export::RunSpec};
 
-        let dir = std::env::temp_dir().join(format!("vs-zalipalka-runs-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_temp_dir(&format!("vs-zalipalka-runs-{}", std::process::id()));
         let output = dir.join("runs.mp4");
         let runs = [
             RunSpec {
@@ -10576,9 +11159,7 @@ mod tests {
     fn renders_zalipalka_over_a_whole_part() {
         use std::process::Command as Cmd;
 
-        let dir = std::env::temp_dir().join(format!("vs-zalipalka-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_temp_dir(&format!("vs-zalipalka-{}", std::process::id()));
         let source = dir.join("source.mp4");
         let status = Cmd::new("ffmpeg")
             .args([
@@ -10668,9 +11249,7 @@ mod tests {
     fn renders_center_pause_banner_once_and_freezes_the_video() {
         use std::process::Command as Cmd;
 
-        let dir = std::env::temp_dir().join(format!("vs-pause-banner-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_temp_dir(&format!("vs-pause-banner-{}", std::process::id()));
         let source = dir.join("source.mp4");
         let banner = dir.join("banner.mp4");
         let status = Cmd::new("ffmpeg")
@@ -10814,10 +11393,7 @@ mod tests {
     fn renders_center_pause_banner_after_speed_up() {
         use std::process::Command as Cmd;
 
-        let dir =
-            std::env::temp_dir().join(format!("vs-pause-banner-speed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_temp_dir(&format!("vs-pause-banner-speed-{}", std::process::id()));
         let source = dir.join("source.mp4");
         let banner = dir.join("banner.mp4");
         let status = Cmd::new("ffmpeg")
@@ -10937,9 +11513,7 @@ mod tests {
     fn renders_bottom_looped_banner_with_audio() {
         use std::process::Command as Cmd;
 
-        let dir = std::env::temp_dir().join(format!("vs-bottom-banner-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_temp_dir(&format!("vs-bottom-banner-{}", std::process::id()));
         let source = dir.join("source.mp4");
         let banner = dir.join("banner.mp4");
         let status = Cmd::new("ffmpeg")
@@ -11061,9 +11635,7 @@ mod tests {
     fn renders_fullscreen_crop_and_removes_green_banner_background() {
         use std::process::Command as Cmd;
 
-        let dir = std::env::temp_dir().join(format!("vs-fullscreen-key-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_temp_dir(&format!("vs-fullscreen-key-{}", std::process::id()));
         let source = dir.join("source.mp4");
         let banner = dir.join("banner.mp4");
         let status = Cmd::new("ffmpeg")

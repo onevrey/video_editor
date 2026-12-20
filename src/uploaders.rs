@@ -1,7 +1,7 @@
 //! Встроенные публикаторы TikTok и YouTube Shorts.
 //!
 //! Python-скрипты лежат в `scripts/` и собираются в бинарник. При публикации
-//! они распаковываются в `%LOCALAPPDATA%\VideoStudio\uploaders` и запускаются
+//! они распаковываются в `<папка приложения>/uploaders` и запускаются
 //! через `pythonw.exe` без окна консоли. Снаружи скрипты отказываются
 //! работать: им нужен `VIDEO_STUDIO_INTERNAL=1` и JSON-задание в stdin,
 //! поэтому запустить их отдельно от приложения и что-то опубликовать нельзя.
@@ -28,13 +28,9 @@ fn script_for(platform: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// Папка с распакованными публикаторами: `%LOCALAPPDATA%\VideoStudio\uploaders`.
+/// Папка с распакованными публикаторами: `<папка приложения>/uploaders`.
 fn root() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("VideoStudio")
-        .join("uploaders")
+    crate::project_root_directory().join("uploaders")
 }
 
 /// Распаковывает встроенный скрипт публикатора и возвращает путь к нему.
@@ -122,8 +118,11 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let base =
-            std::env::temp_dir().join(format!("vs-uploaders-{}-{stamp}", std::process::id()));
+        let base = crate::project_root_directory()
+            .join("temp")
+            .join("tests")
+            .join(format!("vs-uploaders-{}-{stamp}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
         let script = prepare_in(&base, YOUTUBE).unwrap();
         assert_eq!(script.file_name().unwrap(), "publish_youtube.py");
 

@@ -395,6 +395,10 @@ def build_frame_messages(frame_path: Path, candidate: bool = False) -> list[dict
             "причастных к производству сериала или фильма, либо реклама показываются "
             "поверх обычных кадров ролика — это не заставка, не титры и не реклама, "
             "даже если по субтитрам отрезок похож на вступление. "
+            "Водяной знак платформы или автора (логотип TikTok, ник вида @username, "
+            "подпись канала или маленький логотип), постоянно видимый поверх обычной "
+            "сцены в любом месте кадра, — это тоже не заставка, не титры и не "
+            "реклама: отвечай «нет». "
             "Ответь одним словом: «да» или «нет». Не добавляй пояснений."
         )
     else:
@@ -403,12 +407,15 @@ def build_frame_messages(frame_path: Path, candidate: bool = False) -> list[dict
             "Тебе показывают один кадр исходного видео из участка, где нет субтитров "
             f"(речи). Определи, показывает ли он {DEFINITIONS}. "
             "По умолчанию отвечай «нет». Ответь «да» только если ты ясно видишь "
-            "титульную карточку с названием, логотип студии или канала, список имён "
-            "людей на отдельном фоне или рекламный баннер на весь экран или посередине "
+            "титульную карточку с названием на отдельном фоне, заставку студии с "
+            "крупным логотипом на отдельном фоне, список имён людей (титры) на "
+            "отдельном фоне или рекламный баннер на весь экран или посередине "
             "экрана. Обычные кадры основного ролика не считай заставкой, титрами или "
             "рекламой, даже без речи; также это «нет»: музыка без особой картинки, "
             "пустая, тёмная или размытая сцена, пейзаж, разговор без слышимой речи, "
-            "переход между сценами, имена людей или реклама поверх обычных кадров ролика. "
+            "переход между сценами, имена людей, логотип TikTok, ник автора "
+            "(@username), логотип или водяной знак канала поверх обычной сцены, а "
+            "также реклама поверх обычных кадров ролика. "
             "Ответь одним словом: «да» или «нет». Не добавляй пояснений."
         )
     return [
@@ -639,6 +646,7 @@ def detect_intro(
     models_dir: Path,
     video_path: Path | None = None,
     duration: float | None = None,
+    temp_dir: Path | None = None,
 ) -> tuple[list[tuple[float, float]], list[str]]:
     """Возвращает найденные интервалы и список предупреждений (сбои запросов)."""
     if not cues:
@@ -677,7 +685,8 @@ def detect_intro(
             return frame_cache[key]
         if temp_dir_obj is None:
             temp_dir_obj = tempfile.TemporaryDirectory(
-                prefix="video-studio-intro-frames-"
+                prefix="video-studio-intro-frames-",
+                dir=temp_dir,
             )
         frame_path = Path(temp_dir_obj.name) / f"frame{len(frame_cache):06d}.jpg"
         try:
@@ -828,6 +837,15 @@ def main() -> int:
         default=None,
         help="Optional UTF-8 output file for intro timecodes",
     )
+    parser.add_argument(
+        "--temp-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Application temp folder for extracted frames; created inside the "
+            "app folder and removed when detection finishes"
+        ),
+    )
     args = parser.parse_args()
 
     if not args.subtitles_file.is_file():
@@ -843,7 +861,7 @@ def main() -> int:
         if not cues:
             raise RuntimeError("В файле нет реплик субтитров для поиска заставки.")
         found, warnings = detect_intro(
-            cues, args.models_dir, args.video, args.duration
+            cues, args.models_dir, args.video, args.duration, temp_dir=args.temp_dir
         )
     except Exception as error:  # noqa: BLE001
         print(str(error), file=sys.stderr, flush=True)

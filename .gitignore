@@ -1,4 +1,7 @@
 ﻿/target/
 /app.log
 /models/
-/publish-temp/
+/temp/
+/data/
+/uploaders/
+/logs/

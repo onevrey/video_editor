@@ -96,14 +96,20 @@ def _log(message: str) -> None:
     print(message, flush=True)
 
 
+def _app_dir() -> Path:
+    """Папка приложения: путь из VIDEO_STUDIO_APP_DIR или корень проекта."""
+    configured = os.environ.get("VIDEO_STUDIO_APP_DIR", "").strip()
+    if configured:
+        return Path(configured)
+    return Path(__file__).resolve().parent.parent
+
+
 def default_data_dir() -> Path:
-    base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "VideoStudio"
-    return base / "data" / "youtube"
+    return _app_dir() / "data" / "accounts" / "youtube"
 
 
 def default_logs_dir() -> Path:
-    base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "VideoStudio"
-    return base / "logs"
+    return _app_dir() / "logs"
 
 
 def find_browser_exe(browser: str = "chrome") -> str | None:
