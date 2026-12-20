@@ -72,6 +72,14 @@ const ZALIPALKA_FPS: u32 = 30;
 /// Верхний предел вкладок-повторов, чтобы очень длинное видео не плодило
 /// тысячи настроек. Остаток ролика доигрывается последним повтором.
 const MAX_ZALIPALKA_RUNS: usize = 60;
+/// Плавающая карточка шкалы занимает эту долю ширины окна.
+const TIMELINE_WIDTH_FRACTION: f32 = 0.7;
+/// Отступ плавающей карточки шкалы от нижнего края окна.
+const TIMELINE_BOTTOM_MARGIN: f32 = 12.0;
+/// Минимальная длительность видимого участка при максимальном масштабе шкалы.
+const TIMELINE_MIN_VISIBLE_SECS: f64 = 4.0;
+/// Предел масштаба шкалы.
+const TIMELINE_MAX_ZOOM: f64 = 64.0;
 const COLOR_PICKER_GAP: f32 = 17.0;
 const COLOR_PICKER_HEIGHT: f32 = 160.0;
 const PUBLICATION_DESCRIPTION_LIMIT: usize = 1000;
@@ -699,6 +707,12 @@ struct App {
     video_blur_texture: Option<egui::TextureHandle>,
     video_frame_time: f64,
     timeline_dragging: bool,
+    /// Масштаб шкалы времени (1 — вся шкала по ширине карточки).
+    timeline_zoom: f32,
+    /// Горизонтальная прокрутка увеличенной шкалы, в точках.
+    timeline_scroll_x: f32,
+    /// Высота плавающей карточки шкалы: на неё страница удлиняется внизу.
+    timeline_card_height: f32,
     /// Первая точка вырезаемого вручную фрагмента на шкале (секунды исходника).
     pending_cut_start: Option<f64>,
     /// Режим возврата: клик по серому фрагменту шкалы восстанавливает его.
@@ -939,6 +953,9 @@ impl App {
             video_blur_texture: None,
             video_frame_time: 0.0,
             timeline_dragging: false,
+            timeline_zoom: 1.0,
+            timeline_scroll_x: 0.0,
+            timeline_card_height: 0.0,
             pending_cut_start: None,
             restore_mode: false,
             part_settings: vec![PartSettings::default()],
@@ -2672,8 +2689,6 @@ impl App {
                     let color_picker_open = ui.ctx().memory(|memory| memory.any_popup_open());
                     card(ui, |ui| self.draw_preview_card(ui));
                     ui.add_space(10.0);
-                    card(ui, |ui| self.draw_timeline_card(ui));
-                    ui.add_space(10.0);
                     card(ui, |ui| self.draw_queue_card(ui));
                     ui.add_space(10.0);
                     let log_rect = card(ui, |ui| self.draw_log_card(ui));
@@ -2699,6 +2714,72 @@ impl App {
             );
         });
         self.color_picker_position = color_picker_position;
+        // Плавающая карточка шкалы прижата к низу окна и перекрывает страницу:
+        // удлиняем страницу на её высоту, чтобы последние карточки можно было
+        // пролистать выше неё.
+        ui.add_space(self.timeline_card_height + TIMELINE_BOTTOM_MARGIN + 16.0);
+    }
+
+    /// Карточка «Шкала видео»: прижата к низу окна по центру, занимает 70%
+    /// ширины окна, остаётся на месте при прокрутке страницы и лежит поверх
+    /// всех карточек.
+    fn draw_timeline_overlay(&mut self, ctx: &egui::Context) {
+        let screen = ctx.screen_rect();
+        let width = (screen.width() * TIMELINE_WIDTH_FRACTION)
+            .max(320.0)
+            .min((screen.width() - 16.0).max(1.0));
+        let mut card_rect = None;
+        egui::Area::new(egui::Id::new("timeline-overlay"))
+            .order(egui::Order::Foreground)
+            .anchor(
+                egui::Align2::CENTER_BOTTOM,
+                Vec2::new(0.0, -TIMELINE_BOTTOM_MARGIN),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                card_rect = Some(
+                    egui::Frame::none()
+                        .fill(PANEL)
+                        .rounding(egui::Rounding::same(12.0))
+                        .inner_margin(egui::Margin::same(10.0))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(55, 63, 78)))
+                        .shadow(egui::epaint::Shadow {
+                            offset: Vec2::new(0.0, 4.0),
+                            blur: 18.0,
+                            spread: 0.0,
+                            color: Color32::from_black_alpha(140),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width((width - 22.0).max(0.0));
+                            self.draw_timeline_card(ui);
+                        })
+                        .response
+                        .rect,
+                );
+            });
+        if let Some(rect) = card_rect {
+            self.timeline_card_height = rect.height();
+        }
+    }
+
+    /// Меняет масштаб шкалы так, чтобы точка под `anchor_x` (отступ от левого
+    /// края видимой части) осталась на месте.
+    fn set_timeline_zoom(
+        &mut self,
+        new_zoom: f32,
+        max_zoom: f32,
+        viewport_width: f32,
+        anchor_x: f32,
+    ) {
+        let new_zoom = new_zoom.clamp(1.0, max_zoom.max(1.0));
+        self.timeline_scroll_x = timeline_zoom_scroll(
+            self.timeline_zoom,
+            new_zoom,
+            self.timeline_scroll_x,
+            viewport_width,
+            anchor_x,
+        );
+        self.timeline_zoom = new_zoom;
     }
 
     fn draw_media_card(&mut self, ui: &mut egui::Ui) {
@@ -4267,163 +4348,217 @@ impl App {
         let mut drag_started = false;
         let mut drag_stopped = false;
         let mut restore_index: Option<usize> = None;
+        let mut zoom_in_clicked = false;
+        let mut zoom_out_clicked = false;
+
+        let max_zoom = total.map_or(1.0, |total| {
+            timeline_max_zoom(timeline_duration(total, speed))
+        });
+        self.timeline_zoom = self.timeline_zoom.clamp(1.0, max_zoom);
+        let zoom = self.timeline_zoom;
+        let viewport_width = ui.available_width();
 
         if let Some(total) = total {
             ui.add_space(10.0);
-            let timeline_width = ui.available_width();
-            let (rect, response) = ui.allocate_exact_size(
-                Vec2::new(timeline_width, 46.0),
-                egui::Sense::click_and_drag(),
-            );
-            let painter = ui.painter();
-            let line_y = rect.top() + 15.0;
-            let side_inset = 9.0;
-            let label_gap = 8.0;
-            let label_font = egui::FontId::proportional(10.0);
-            let start_label = format_timecode(0.0);
-            let duration_label = format_timecode(effective_duration(total, &cuts) / speed);
-            let measure_label = |text: &str| {
-                ui.fonts(|fonts| {
-                    fonts
-                        .layout_no_wrap(text.to_owned(), label_font.clone(), TEXT)
-                        .size()
-                        .x
-                })
-            };
-            let start_label_width = measure_label(&start_label);
-            let duration_label_width = measure_label(&duration_label);
-            // Слева до подписи «0:00» и справа от итогового времени одинаковые
-            // отступы до краёв, а от подписей до концов шкалы — одинаковые зазоры.
-            let x_left = rect.left() + side_inset + start_label_width + label_gap;
-            let x_right =
-                (rect.right() - side_inset - duration_label_width - label_gap).max(x_left + 1.0);
-            painter.rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(x_left, line_y - 2.0),
-                    egui::pos2(x_right, line_y + 2.0),
-                ),
-                2.0,
-                ACCENT,
-            );
-            let cuts_rects: Vec<(usize, egui::Rect)> = cuts
-                .iter()
-                .enumerate()
-                .filter_map(|(index, cut)| {
-                    let cut = cut.normalized(total)?;
-                    let x0 = timeline_time_to_x(cut.start, total, x_left, x_right);
-                    let x1 = timeline_time_to_x(cut.end, total, x_left, x_right);
-                    Some((
-                        index,
+            let scroll_output = egui::ScrollArea::horizontal()
+                .id_salt("timeline-scroll")
+                .auto_shrink([false, true])
+                .horizontal_scroll_offset(self.timeline_scroll_x)
+                .show(ui, |ui| {
+                    let timeline_width = viewport_width * zoom;
+                    let (rect, response) = ui.allocate_exact_size(
+                        Vec2::new(timeline_width, 46.0),
+                        egui::Sense::click_and_drag(),
+                    );
+                    let painter = ui.painter();
+                    let line_y = rect.top() + 15.0;
+                    let side_inset = 9.0;
+                    let label_gap = 8.0;
+                    let label_font = egui::FontId::proportional(10.0);
+                    let start_label = format_timecode(0.0);
+                    let duration_label = format_timecode(effective_duration(total, &cuts) / speed);
+                    let measure_label = |text: &str| {
+                        ui.fonts(|fonts| {
+                            fonts
+                                .layout_no_wrap(text.to_owned(), label_font.clone(), TEXT)
+                                .size()
+                                .x
+                        })
+                    };
+                    let start_label_width = measure_label(&start_label);
+                    let duration_label_width = measure_label(&duration_label);
+                    // Слева до подписи «0:00» и справа от итогового времени одинаковые
+                    // отступы до краёв, а от подписей до концов шкалы — одинаковые зазоры.
+                    let x_left = rect.left() + side_inset + start_label_width + label_gap;
+                    let x_right = (rect.right() - side_inset - duration_label_width - label_gap)
+                        .max(x_left + 1.0);
+                    painter.rect_filled(
                         egui::Rect::from_min_max(
-                            egui::pos2(x0.min(x1), line_y - 5.0),
-                            egui::pos2(x0.max(x1), line_y + 5.0),
+                            egui::pos2(x_left, line_y - 2.0),
+                            egui::pos2(x_right, line_y + 2.0),
                         ),
-                    ))
-                })
-                .collect();
-            let hover_pos = response.hover_pos();
-            let hovered_cut = if restore_mode {
-                hover_pos.and_then(|pos| {
-                    cuts_rects
+                        2.0,
+                        ACCENT,
+                    );
+                    let cuts_rects: Vec<(usize, egui::Rect)> = cuts
                         .iter()
-                        .find(|(_, cut_rect)| cut_rect.expand2(Vec2::new(4.0, 10.0)).contains(pos))
-                        .map(|(index, _)| *index)
-                })
-            } else {
-                None
-            };
-            for (index, cut_rect) in &cuts_rects {
-                let color = if hovered_cut == Some(*index) {
-                    Color32::from_rgb(160, 166, 180)
-                } else {
-                    CUT_GRAY
-                };
-                painter.rect_filled(*cut_rect, 3.0, color);
-            }
-            if let Some(start) = pending_start {
-                let x = timeline_time_to_x(start, total, x_left, x_right);
-                painter.rect_filled(
-                    egui::Rect::from_min_max(
-                        egui::pos2(x - 1.5, line_y - 11.0),
-                        egui::pos2(x + 1.5, line_y + 11.0),
-                    ),
-                    1.5,
-                    Color32::from_rgb(158, 164, 178),
-                );
-            }
-            let timeline_span = timeline_duration(total, speed);
-            let step = timeline_tick_step(timeline_span);
-            let tick_count = (timeline_span / step).floor().max(0.0) as usize;
-            for index in 1..=tick_count.min(12) {
-                let tick = index as f64 * step;
-                if tick > timeline_span + 1e-6 {
-                    break;
-                }
-                let x = x_left + (x_right - x_left) * (tick / timeline_span).clamp(0.0, 1.0) as f32;
-                painter.line_segment(
-                    [egui::pos2(x, line_y + 4.0), egui::pos2(x, line_y + 8.0)],
-                    Stroke::new(1.0_f32, MUTED),
-                );
-                painter.text(
-                    egui::pos2(x, line_y + 18.0),
-                    egui::Align2::CENTER_CENTER,
-                    format_timecode(tick),
-                    egui::FontId::proportional(9.0),
-                    MUTED,
-                );
-            }
-            painter.text(
-                egui::pos2(x_left - label_gap, line_y),
-                egui::Align2::RIGHT_CENTER,
-                &start_label,
-                label_font.clone(),
-                TEXT,
-            );
-            painter.text(
-                egui::pos2(x_right + label_gap, line_y),
-                egui::Align2::LEFT_CENTER,
-                &duration_label,
-                label_font,
-                TEXT,
-            );
-            let dot_x = timeline_time_to_x(current_time.clamp(0.0, total), total, x_left, x_right);
-            let dot_center = egui::pos2(dot_x, line_y);
-            painter.circle_filled(dot_center, 7.0, Color32::WHITE);
-            painter.circle_stroke(dot_center, 7.0, Stroke::new(3.0_f32, ACCENT));
-
-            if restore_mode {
-                if hovered_cut.is_some() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if response.clicked() {
-                    if let Some(pos) = response.interact_pointer_pos().or(hover_pos) {
-                        restore_index = cuts_rects
-                            .iter()
-                            .find(|(_, cut_rect)| {
-                                cut_rect.expand2(Vec2::new(4.0, 10.0)).contains(pos)
-                            })
-                            .map(|(index, _)| *index);
-                    }
-                }
-            } else {
-                if response.hovered() || response.dragged() {
-                    ui.ctx().set_cursor_icon(if response.dragged() {
-                        egui::CursorIcon::Grabbing
+                        .enumerate()
+                        .filter_map(|(index, cut)| {
+                            let cut = cut.normalized(total)?;
+                            let x0 = timeline_time_to_x(cut.start, total, x_left, x_right);
+                            let x1 = timeline_time_to_x(cut.end, total, x_left, x_right);
+                            Some((
+                                index,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(x0.min(x1), line_y - 5.0),
+                                    egui::pos2(x0.max(x1), line_y + 5.0),
+                                ),
+                            ))
+                        })
+                        .collect();
+                    let hover_pos = response.hover_pos();
+                    let hovered_cut = if restore_mode {
+                        hover_pos.and_then(|pos| {
+                            cuts_rects
+                                .iter()
+                                .find(|(_, cut_rect)| {
+                                    cut_rect.expand2(Vec2::new(4.0, 10.0)).contains(pos)
+                                })
+                                .map(|(index, _)| *index)
+                        })
                     } else {
-                        egui::CursorIcon::Grab
-                    });
-                }
-                if response.drag_started() {
-                    drag_started = true;
-                }
-                if response.drag_stopped() {
-                    drag_stopped = true;
-                }
-                if response.dragged() || response.clicked() {
-                    if let Some(pos) = response.interact_pointer_pos() {
-                        scrub_target = Some(timeline_x_to_time(pos.x, total, x_left, x_right));
-                        scrub_immediate = response.clicked() || response.drag_started();
+                        None
+                    };
+                    for (index, cut_rect) in &cuts_rects {
+                        let color = if hovered_cut == Some(*index) {
+                            Color32::from_rgb(160, 166, 180)
+                        } else {
+                            CUT_GRAY
+                        };
+                        painter.rect_filled(*cut_rect, 3.0, color);
                     }
+                    if let Some(start) = pending_start {
+                        let x = timeline_time_to_x(start, total, x_left, x_right);
+                        painter.rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(x - 1.5, line_y - 11.0),
+                                egui::pos2(x + 1.5, line_y + 11.0),
+                            ),
+                            1.5,
+                            Color32::from_rgb(158, 164, 178),
+                        );
+                    }
+                    let timeline_span = timeline_duration(total, speed);
+                    // Шаг засечек подбирается по видимой части шкалы, поэтому при
+                    // увеличении появляются более частые отметки.
+                    let step = timeline_tick_step(timeline_span / f64::from(zoom));
+                    let tick_count = (timeline_span / step).floor().max(0.0) as usize;
+                    let visible = painter.clip_rect();
+                    for index in 1..=tick_count.min(4000) {
+                        let tick = index as f64 * step;
+                        if tick > timeline_span + 1e-6 {
+                            break;
+                        }
+                        let x = x_left
+                            + (x_right - x_left) * (tick / timeline_span).clamp(0.0, 1.0) as f32;
+                        if x < visible.left() - 40.0 || x > visible.right() + 40.0 {
+                            continue;
+                        }
+                        painter.line_segment(
+                            [egui::pos2(x, line_y + 4.0), egui::pos2(x, line_y + 8.0)],
+                            Stroke::new(1.0_f32, MUTED),
+                        );
+                        painter.text(
+                            egui::pos2(x, line_y + 18.0),
+                            egui::Align2::CENTER_CENTER,
+                            format_timecode(tick),
+                            egui::FontId::proportional(9.0),
+                            MUTED,
+                        );
+                    }
+                    painter.text(
+                        egui::pos2(x_left - label_gap, line_y),
+                        egui::Align2::RIGHT_CENTER,
+                        &start_label,
+                        label_font.clone(),
+                        TEXT,
+                    );
+                    painter.text(
+                        egui::pos2(x_right + label_gap, line_y),
+                        egui::Align2::LEFT_CENTER,
+                        &duration_label,
+                        label_font,
+                        TEXT,
+                    );
+                    let dot_x =
+                        timeline_time_to_x(current_time.clamp(0.0, total), total, x_left, x_right);
+                    let dot_center = egui::pos2(dot_x, line_y);
+                    painter.circle_filled(dot_center, 7.0, Color32::WHITE);
+                    painter.circle_stroke(dot_center, 7.0, Stroke::new(3.0_f32, ACCENT));
+
+                    if restore_mode {
+                        if hovered_cut.is_some() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if response.clicked() {
+                            if let Some(pos) = response.interact_pointer_pos().or(hover_pos) {
+                                restore_index = cuts_rects
+                                    .iter()
+                                    .find(|(_, cut_rect)| {
+                                        cut_rect.expand2(Vec2::new(4.0, 10.0)).contains(pos)
+                                    })
+                                    .map(|(index, _)| *index);
+                            }
+                        }
+                    } else {
+                        if response.hovered() || response.dragged() {
+                            ui.ctx().set_cursor_icon(if response.dragged() {
+                                egui::CursorIcon::Grabbing
+                            } else {
+                                egui::CursorIcon::Grab
+                            });
+                        }
+                        if response.drag_started() {
+                            drag_started = true;
+                        }
+                        if response.drag_stopped() {
+                            drag_stopped = true;
+                        }
+                        if response.dragged() || response.clicked() {
+                            if let Some(pos) = response.interact_pointer_pos() {
+                                scrub_target =
+                                    Some(timeline_x_to_time(pos.x, total, x_left, x_right));
+                                scrub_immediate = response.clicked() || response.drag_started();
+                            }
+                        }
+                    }
+                });
+            self.timeline_scroll_x = scroll_output.state.offset.x;
+            let inner = scroll_output.inner_rect;
+            // Ctrl + колесо масштабирует шкалу вокруг курсора, колесо двигает
+            // увеличенную шкалу по горизонтали.
+            if ui.rect_contains_pointer(inner) {
+                let (wheel_y, zoom_delta, pointer) = ui.input(|input| {
+                    (
+                        input.smooth_scroll_delta.y,
+                        input.zoom_delta(),
+                        input.pointer.hover_pos(),
+                    )
+                });
+                if (zoom_delta - 1.0).abs() > f32::EPSILON {
+                    let anchor_x = pointer.map_or(viewport_width * 0.5, |pos| pos.x - inner.left());
+                    self.set_timeline_zoom(zoom * zoom_delta, max_zoom, viewport_width, anchor_x);
+                } else if zoom > 1.0 && wheel_y != 0.0 {
+                    self.timeline_scroll_x = (self.timeline_scroll_x - wheel_y).max(0.0);
+                }
+            }
+            // Во время воспроизведения увеличенная шкала едет за точкой.
+            if playing && !self.timeline_dragging && self.timeline_zoom > 1.0 {
+                let content_width = viewport_width * self.timeline_zoom;
+                let dot = (current_time / total).clamp(0.0, 1.0) as f32 * content_width;
+                let relative = dot - self.timeline_scroll_x;
+                if relative < 0.0 || relative > viewport_width * 0.95 {
+                    self.timeline_scroll_x = (dot - viewport_width * 0.25).max(0.0);
                 }
             }
         }
@@ -4478,7 +4613,47 @@ impl App {
             if pause_clicked_now {
                 pause_clicked = true;
             }
+            // Масштаб шкалы: «−» «×N» «+» у правого края, как в видеоредакторах.
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let zoom_button = |label: &str| {
+                    egui::Button::new(RichText::new(label).size(18.0).color(TEXT).strong())
+                        .fill(PANEL_LIGHT)
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(55, 63, 78)))
+                        .rounding(8.0)
+                        .min_size(Vec2::new(36.0, button_height))
+                };
+                if ui
+                    .add_enabled(total.is_some() && zoom < max_zoom - 1e-3, zoom_button("+"))
+                    .on_hover_text("Увеличить шкалу")
+                    .clicked()
+                {
+                    zoom_in_clicked = true;
+                }
+                ui.label(
+                    RichText::new(format_zoom(zoom))
+                        .size(11.0)
+                        .color(MUTED)
+                        .strong(),
+                );
+                if ui
+                    .add_enabled(total.is_some() && zoom > 1.0 + 1e-3, zoom_button("-"))
+                    .on_hover_text("Уменьшить шкалу")
+                    .clicked()
+                {
+                    zoom_out_clicked = true;
+                }
+            });
         });
+        if zoom_in_clicked || zoom_out_clicked {
+            let anchor_x = total.map_or(viewport_width * 0.5, |total| {
+                let content_width = viewport_width * zoom;
+                ((current_time / total).clamp(0.0, 1.0) as f32 * content_width
+                    - self.timeline_scroll_x)
+                    .clamp(0.0, viewport_width)
+            });
+            let new_zoom = timeline_zoom_step(zoom, max_zoom, zoom_in_clicked);
+            self.set_timeline_zoom(new_zoom, max_zoom, viewport_width, anchor_x);
+        }
 
         if drag_started {
             self.timeline_dragging = true;
@@ -4890,6 +5065,46 @@ fn timeline_time_to_x(source_time: f64, total: f64, left: f32, right: f32) -> f3
     left + (right - left) * fraction as f32
 }
 
+/// Предельный масштаб шкалы: при нём на видимой части остаётся не меньше
+/// `TIMELINE_MIN_VISIBLE_SECS` секунд, но не больше `TIMELINE_MAX_ZOOM` раз.
+fn timeline_max_zoom(span: f64) -> f32 {
+    (span / TIMELINE_MIN_VISIBLE_SECS).clamp(1.0, TIMELINE_MAX_ZOOM) as f32
+}
+
+/// Следующий масштаб при нажатии «+» (вдвое больше) или «−» (вдвое меньше).
+fn timeline_zoom_step(zoom: f32, max_zoom: f32, zoom_in: bool) -> f32 {
+    let next = if zoom_in { zoom * 2.0 } else { zoom / 2.0 };
+    let next = next.clamp(1.0, max_zoom.max(1.0));
+    if next < 1.01 {
+        1.0
+    } else {
+        next
+    }
+}
+
+/// Новая прокрутка увеличенной шкалы: точка под `anchor_x` (отступ от левого
+/// края видимой части) остаётся на месте при смене масштаба.
+fn timeline_zoom_scroll(
+    old_zoom: f32,
+    new_zoom: f32,
+    old_scroll: f32,
+    viewport_width: f32,
+    anchor_x: f32,
+) -> f32 {
+    let old_content = (viewport_width * old_zoom).max(1.0);
+    let new_content = viewport_width * new_zoom;
+    let anchor_fraction = ((old_scroll + anchor_x) / old_content).clamp(0.0, 1.0);
+    (anchor_fraction * new_content - anchor_x).clamp(0.0, (new_content - viewport_width).max(0.0))
+}
+
+fn format_zoom(zoom: f32) -> String {
+    if (zoom - zoom.round()).abs() < 0.05 {
+        format!("×{}", zoom.round() as u32)
+    } else {
+        format!("×{zoom:.1}")
+    }
+}
+
 /// Переводит координату X на шкале во время исходника.
 fn timeline_x_to_time(x: f32, total: f64, left: f32, right: f32) -> f64 {
     if right <= left || total <= 0.0 {
@@ -5225,6 +5440,7 @@ impl eframe::App for App {
                         );
                     });
             });
+        self.draw_timeline_overlay(ctx);
         // Во время фоновой генерации превью продолжаем перерисовываться: без
         // этого готовое превью и строки журнала появятся на экране только
         // после следующего события ввода, например движения мыши.
@@ -9085,20 +9301,21 @@ mod tests {
         centered_banner_preview_rect, clamp_timecode_input, clip_cues, color_to_ffmpeg,
         compact_log_message, cut_ranges_equal, effective_duration, effective_to_source_time,
         extracted_subtitle_path, fitted_banner_output_size, fitted_banner_preview_rect,
-        footer_bottom_y, format_timecode, is_still_image, kept_ranges, lowercase_first_character,
-        map_cues_through_cuts, merge_new_cut, new_part_settings, parse_ass_cues,
-        parse_qwen_intro_segments, parse_qwen_intro_warnings, parse_srt_cues, parse_timecode,
-        plan_zalipalka_runs, push_center_filters, queue_job, queue_progress,
+        footer_bottom_y, format_timecode, format_zoom, is_still_image, kept_ranges,
+        lowercase_first_character, map_cues_through_cuts, merge_new_cut, new_part_settings,
+        parse_ass_cues, parse_qwen_intro_segments, parse_qwen_intro_warnings, parse_srt_cues,
+        parse_timecode, plan_zalipalka_runs, push_center_filters, queue_job, queue_progress,
         read_subtitle_file_state, remove_extracted_subtitles, remove_processed,
         retain_recent_log_lines, segment_range, subtitle_file_stamp, subtitle_line_baseline,
-        timeline_duration, timeline_tick_step, timeline_time_to_x, timeline_x_to_time,
-        wrap_preview_text, wrap_subtitle_text, zalipalka_preview_rect, BackgroundMode, CutRange,
-        JobConfig, NewCutError, PartSettings, ProcessedRemoval, PublishVisibility, QueueItem,
-        SubtitleCue, SubtitleRequest, SubtitleSourceMode, SubtitleSourceSettings, SubtitleState,
-        UploadPlatform, VideoSettings, WorkerMessage, ZalipalkaRun, ZalipalkiSettings, MAX_PARTS,
-        MAX_QUEUE_ITEMS, MAX_ZALIPALKA_RUNS, QUEUE_TAB_HEIGHT, QUEUE_TAB_WIDTH,
-        RECOMMENDED_GIGAAM_MODEL, RECOMMENDED_WHISPER_MODEL, SUBTITLE_BASELINE_OFFSET,
-        SUBTITLE_LINE_HEIGHT, SUBTITLE_TOP_Y, ZALIPALKA_BOTTOM_MARGIN_SHARE,
+        timeline_duration, timeline_max_zoom, timeline_tick_step, timeline_time_to_x,
+        timeline_x_to_time, timeline_zoom_scroll, timeline_zoom_step, wrap_preview_text,
+        wrap_subtitle_text, zalipalka_preview_rect, BackgroundMode, CutRange, JobConfig,
+        NewCutError, PartSettings, ProcessedRemoval, PublishVisibility, QueueItem, SubtitleCue,
+        SubtitleRequest, SubtitleSourceMode, SubtitleSourceSettings, SubtitleState, UploadPlatform,
+        VideoSettings, WorkerMessage, ZalipalkaRun, ZalipalkiSettings, MAX_PARTS, MAX_QUEUE_ITEMS,
+        MAX_ZALIPALKA_RUNS, QUEUE_TAB_HEIGHT, QUEUE_TAB_WIDTH, RECOMMENDED_GIGAAM_MODEL,
+        RECOMMENDED_WHISPER_MODEL, SUBTITLE_BASELINE_OFFSET, SUBTITLE_LINE_HEIGHT, SUBTITLE_TOP_Y,
+        ZALIPALKA_BOTTOM_MARGIN_SHARE,
     };
     use eframe::egui::{pos2, Color32, Rect, Vec2};
 
@@ -11255,6 +11472,38 @@ mod tests {
             merge_new_cut(&touching, 5.0, 12.0, 100.0),
             Ok((cut(5.0, 30.0), vec![0, 1]))
         );
+    }
+
+    #[test]
+    fn timeline_zoom_keeps_anchor_and_respects_limits() {
+        // Вся шкала (1×) → 2× вокруг центра: левый край видимой части сдвигается.
+        let scroll = timeline_zoom_scroll(1.0, 2.0, 0.0, 800.0, 400.0);
+        assert!((scroll - 400.0).abs() < 1e-3);
+        // Якорь у левого края остаётся у левого края.
+        assert!(timeline_zoom_scroll(1.0, 4.0, 0.0, 800.0, 0.0).abs() < 1e-3);
+        // Якорь у правого края: прокрутка не выходит за конец шкалы.
+        let end = timeline_zoom_scroll(1.0, 4.0, 0.0, 800.0, 800.0);
+        assert!((end - 2400.0).abs() < 1e-3);
+        // Возврат к 1×: прокрутка обнуляется.
+        assert!(timeline_zoom_scroll(4.0, 1.0, 1200.0, 800.0, 400.0).abs() < 1e-3);
+        // Точка под якорем остаётся на месте и при дробном масштабе.
+        let scroll = timeline_zoom_scroll(2.0, 3.0, 500.0, 800.0, 300.0);
+        let before = (500.0 + 300.0) / (800.0 * 2.0);
+        let after = (scroll + 300.0) / (800.0 * 3.0);
+        assert!((before - after).abs() < 1e-4);
+
+        // Предел: на видимой части остаётся не меньше 4 секунд, но не больше 64×.
+        assert_eq!(timeline_max_zoom(2.0), 1.0);
+        assert_eq!(timeline_max_zoom(16.0), 4.0);
+        assert_eq!(timeline_max_zoom(1800.0), 64.0);
+        // Шаги «+» и «−» удваивают и уполовинивают масштаб в пределах 1…max.
+        assert_eq!(timeline_zoom_step(1.0, 16.0, true), 2.0);
+        assert_eq!(timeline_zoom_step(8.0, 10.0, true), 10.0);
+        assert_eq!(timeline_zoom_step(10.0, 10.0, true), 10.0);
+        assert_eq!(timeline_zoom_step(2.0, 16.0, false), 1.0);
+        assert_eq!(timeline_zoom_step(1.0, 16.0, false), 1.0);
+        assert_eq!(format_zoom(4.0), "×4");
+        assert_eq!(format_zoom(2.5), "×2.5");
     }
 
     #[test]
