@@ -2730,7 +2730,9 @@ impl App {
             .min((screen.width() - 16.0).max(1.0));
         let mut card_rect = None;
         egui::Area::new(egui::Id::new("timeline-overlay"))
-            .order(egui::Order::Foreground)
+            // Tooltip-слой выше всплывающих окон (например, выбора цвета):
+            // шкала всегда поверх всего остального.
+            .order(egui::Order::Tooltip)
             .anchor(
                 egui::Align2::CENTER_BOTTOM,
                 Vec2::new(0.0, -TIMELINE_BOTTOM_MARGIN),
@@ -4337,8 +4339,6 @@ impl App {
         let restore_mode = self.restore_mode;
         let current_time = self.preview_time_secs;
         let playing = self.preview_playing;
-
-        section_title(ui, "", "Шкала видео", "Обрезать видео");
 
         let mut cut_clicked = false;
         let mut restore_clicked = false;
