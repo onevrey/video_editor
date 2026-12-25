@@ -1,6 +1,7 @@
-//! Встроенные публикаторы TikTok и YouTube Shorts.
+//! Встроенные публикаторы TikTok и YouTube Shorts, отправка в Telegram через
+//! aiogram и помощник Gemini для догенерации превью.
 //!
-//! Python-скрипты лежат в `scripts/` и собираются в бинарник. При публикации
+//! Python-скрипты лежат в `scripts/` и собираются в бинарник. При запуске
 //! они распаковываются в `<папка приложения>/uploaders` и запускаются
 //! через `pythonw.exe` без окна консоли. Снаружи скрипты отказываются
 //! работать: им нужен `VIDEO_STUDIO_INTERNAL=1` и JSON-задание в stdin,
@@ -13,6 +14,8 @@ use std::{
 
 const TIKTOK: &str = "tiktok";
 const YOUTUBE: &str = "youtube";
+const GEMINI: &str = "gemini";
+const TELEGRAM: &str = "telegram";
 
 fn script_for(platform: &str) -> Option<(&'static str, &'static str)> {
     match platform {
@@ -23,6 +26,14 @@ fn script_for(platform: &str) -> Option<(&'static str, &'static str)> {
         YOUTUBE => Some((
             "publish_youtube.py",
             include_str!("../scripts/publish_youtube.py"),
+        )),
+        GEMINI => Some((
+            "gemini_preview.py",
+            include_str!("../scripts/gemini_preview.py"),
+        )),
+        TELEGRAM => Some((
+            "telegram_send.py",
+            include_str!("../scripts/telegram_send.py"),
         )),
         _ => None,
     }
@@ -72,21 +83,19 @@ pub fn python(platform: &str) -> PathBuf {
 
     let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     if let Some(base) = &local_app_data {
-        let app = match platform {
-            TIKTOK => "TikTokUploader",
-            YOUTUBE => "YouTubeShortsUploader",
-            _ => "VideoStudio",
+        let apps: &[&str] = match platform {
+            TIKTOK => &["TikTokUploader", "VideoStudio"],
+            YOUTUBE => &["YouTubeShortsUploader", "VideoStudio"],
+            GEMINI => &["VideoStudio", "TikTokUploader", "YouTubeShortsUploader"],
+            TELEGRAM => &["VideoStudio"],
+            _ => &["VideoStudio"],
         };
-        for candidate in [
-            base.join(app)
+        for app in apps {
+            let candidate = base
+                .join(app)
                 .join("venv")
                 .join("Scripts")
-                .join("pythonw.exe"),
-            base.join("VideoStudio")
-                .join("venv")
-                .join("Scripts")
-                .join("pythonw.exe"),
-        ] {
+                .join("pythonw.exe");
             if candidate.is_file() {
                 return candidate;
             }
@@ -98,17 +107,23 @@ pub fn python(platform: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{prepare_in, script_for, TIKTOK, YOUTUBE};
+    use super::{prepare_in, script_for, GEMINI, TELEGRAM, TIKTOK, YOUTUBE};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn bundles_both_publishers_as_single_files() {
         let (tiktok_name, tiktok) = script_for(TIKTOK).unwrap();
         let (youtube_name, youtube) = script_for(YOUTUBE).unwrap();
+        let (gemini_name, gemini) = script_for(GEMINI).unwrap();
+        let (telegram_name, telegram) = script_for(TELEGRAM).unwrap();
         assert_eq!(tiktok_name, "publish_tiktok.py");
         assert_eq!(youtube_name, "publish_youtube.py");
+        assert_eq!(gemini_name, "gemini_preview.py");
+        assert_eq!(telegram_name, "telegram_send.py");
         assert!(tiktok.contains("VIDEO_STUDIO_INTERNAL"));
         assert!(youtube.contains("VIDEO_STUDIO_INTERNAL"));
+        assert!(gemini.contains("VIDEO_STUDIO_INTERNAL"));
+        assert!(telegram.contains("VIDEO_STUDIO_INTERNAL"));
         assert!(script_for("unknown").is_none());
     }
 

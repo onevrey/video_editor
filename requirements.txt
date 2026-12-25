@@ -8,3 +8,5 @@ sentencepiece
 torchaudio
 # Локальная генерация описания через Qwen3-VL-4B (GGUF + mmproj в models/)
 llama-cpp-python
+# Отправка готовых роликов через Telegram-бота (режим «Прислать в телеграм»)
+aiogram>=3

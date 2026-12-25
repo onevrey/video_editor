@@ -143,7 +143,34 @@ impl Default for PublishVisibility {
     }
 }
 
-/// Аккаунт площадки: запись из json-списка аккаунтов TikTok или YouTube.
+/// Способ публикации выбранной нарезки. «Прислать в телеграм» отправляет
+/// готовый ролик через Telegram-бота, «парсер» и «эмулятор» используют
+/// браузерных публикаторов площадок.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PublishMode {
+    Telegram,
+    Parser,
+    Emulator,
+}
+
+impl Default for PublishMode {
+    fn default() -> Self {
+        Self::Parser
+    }
+}
+
+impl PublishMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Telegram => "Прислать в телеграм",
+            Self::Parser => "Парсер",
+            Self::Emulator => "Эмулятор",
+        }
+    }
+}
+
+/// Аккаунт площадки: запись из json-списка аккаунтов TikTok, YouTube или
+/// Gemini.
 #[derive(Clone, Debug, PartialEq)]
 struct PublishAccount {
     /// Стабильный идентификатор внутри площадки (например, `tiktok-1`).
@@ -152,6 +179,25 @@ struct PublishAccount {
     name: String,
     /// Путь к файлу cookies этого аккаунта.
     cookies: String,
+}
+
+/// Действие со строкой аккаунта в раскрытом списке выбора аккаунтов.
+enum PlatformAccountAction {
+    /// Удалить аккаунт по идентификатору.
+    Delete(String),
+    /// Сохранить новое имя аккаунта.
+    Rename { id: String, name: String },
+}
+
+/// Черновик переименования аккаунта: имя какого аккаунта сейчас
+/// редактируется в раскрытом списке выбора.
+#[derive(Clone)]
+struct AccountRenameDraft {
+    platform: AccountPlatform,
+    id: String,
+    name: String,
+    /// Нужно ли в следующем кадре передать фокус полю ввода.
+    focus: bool,
 }
 
 /// Настройки публикации на одной площадке: доступ, описание и ключевые слова
@@ -166,6 +212,8 @@ struct PlatformPublication {
     keywords: String,
     /// Только для TikTok: добавить при публикации рекомендованную музыку.
     add_music: bool,
+    /// Аккаунт Telegram для режима «Прислать в телеграм»: @username или ID чата.
+    telegram: String,
 }
 
 impl Default for PlatformPublication {
@@ -177,6 +225,7 @@ impl Default for PlatformPublication {
             description: String::new(),
             keywords: String::new(),
             add_music: false,
+            telegram: String::new(),
         }
     }
 }
@@ -184,23 +233,33 @@ impl Default for PlatformPublication {
 #[derive(Clone, PartialEq)]
 struct PublicationSettings {
     enabled: bool,
+    /// Режим публикации нарезки: Telegram, парсер или эмулятор.
+    mode: PublishMode,
     /// Общее превью для TikTok и YouTube Shorts (своё у каждой нарезки).
     preview: String,
+    /// Надпись на превью, которую Gemini добавляет к картинке.
+    preview_text: String,
     /// Фон превью: как заполняется вертикальный кадр, если картинка
     /// горизонтальная. Работает так же, как фон видео в «Обработке».
     preview_background: BackgroundMode,
     tiktok: PlatformPublication,
     youtube: PlatformPublication,
+    /// Аккаунты Gemini для догенерации превью; в список публикаций видео
+    /// эта площадка не входит.
+    gemini: PlatformPublication,
 }
 
 impl Default for PublicationSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            mode: PublishMode::Parser,
             preview: String::new(),
+            preview_text: String::new(),
             preview_background: BackgroundMode::Blur,
             tiktok: PlatformPublication::default(),
             youtube: PlatformPublication::default(),
+            gemini: PlatformPublication::default(),
         }
     }
 }
@@ -211,13 +270,47 @@ impl PublicationSettings {
     }
 
     /// Проверяет, что публикация настроена: выбрана хотя бы одна площадка и
-    /// для каждой включённой площадки отмечен хотя бы один аккаунт.
+    /// для каждой включённой площадки отмечен хотя бы один аккаунт (или указан
+    /// аккаунт Telegram в режиме «Прислать в телеграм»).
     fn platform_account_error(&self) -> Option<&'static str> {
         if !self.enabled {
             return None;
         }
         if !self.has_any_platform() {
             return Some("Публикация включена, но не выбрана ни одна платформа");
+        }
+        if self.mode == PublishMode::Telegram {
+            if self.tiktok.enabled {
+                match telegram_account_problem(&self.tiktok.telegram) {
+                    Some(TelegramAccountProblem::Missing) => {
+                        return Some(
+                            "Публикация включена, но не указан аккаунт Telegram для TikTok",
+                        );
+                    }
+                    Some(TelegramAccountProblem::Invalid) => {
+                        return Some(
+                            "Аккаунт Telegram для TikTok указан неверно: введите @username или числовой ID",
+                        );
+                    }
+                    None => {}
+                }
+            }
+            if self.youtube.enabled {
+                match telegram_account_problem(&self.youtube.telegram) {
+                    Some(TelegramAccountProblem::Missing) => {
+                        return Some(
+                            "Публикация включена, но не указан аккаунт Telegram для YouTube Shorts",
+                        );
+                    }
+                    Some(TelegramAccountProblem::Invalid) => {
+                        return Some(
+                            "Аккаунт Telegram для YouTube Shorts указан неверно: введите @username или числовой ID",
+                        );
+                    }
+                    None => {}
+                }
+            }
+            return None;
         }
         if self.tiktok.enabled && self.tiktok.accounts.is_empty() {
             return Some("Публикация включена, но не выбран ни один аккаунт TikTok");
@@ -230,9 +323,10 @@ impl PublicationSettings {
 
     /// Список загрузок для этой нарезки: каждая выбранная площадка со своими
     /// доступом, описанием и cookies, по одной загрузке на каждый выбранный
-    /// аккаунт. Ролик публикуется в них по очереди.
+    /// аккаунт. Ролик публикуется в них по очереди. В режиме Telegram
+    /// браузерные загрузчики не запускаются.
     fn targets(&self) -> Vec<PublishTarget> {
-        if !self.enabled {
+        if !self.enabled || self.mode == PublishMode::Telegram {
             return Vec::new();
         }
         let preview = optional_path(&self.preview);
@@ -269,6 +363,52 @@ impl PublicationSettings {
         }
         targets
     }
+
+    /// Получатели Telegram в режиме «Прислать в телеграм»: по одному пакету
+    /// на каждую включённую площадку с указанным аккаунтом. Сначала идёт
+    /// пакет TikTok (подпись «Видео для TikTok», видео, превью и описание
+    /// TikTok), затем пакет YouTube Shorts (подпись «Видео для YouTube Shorts»,
+    /// видео, превью и описание YouTube Shorts). Один и тот же получатель
+    /// может получить оба пакета по очереди.
+    fn telegram_targets(&self) -> Vec<TelegramTarget> {
+        if !self.enabled || self.mode != PublishMode::Telegram {
+            return Vec::new();
+        }
+        let preview = selected_preview_path(self);
+        let mut targets: Vec<TelegramTarget> = Vec::new();
+        for (platform, caption) in [
+            (&self.tiktok, "Видео для TikTok"),
+            (&self.youtube, "Видео для YouTube Shorts"),
+        ] {
+            if !platform.enabled {
+                continue;
+            }
+            let Some(chat_id) = telegram_chat_id(&platform.telegram) else {
+                continue;
+            };
+            let description = platform.description.trim();
+            let descriptions = if description.is_empty() {
+                Vec::new()
+            } else {
+                vec![description.to_owned()]
+            };
+            targets.push(TelegramTarget {
+                chat_id,
+                caption,
+                descriptions,
+                preview: preview.clone(),
+            });
+        }
+        targets
+    }
+
+    fn accounts_mut(&mut self, platform: AccountPlatform) -> &mut Vec<PublishAccount> {
+        match platform {
+            AccountPlatform::TikTok => &mut self.tiktok.accounts,
+            AccountPlatform::YouTube => &mut self.youtube.accounts,
+            AccountPlatform::Gemini => &mut self.gemini.accounts,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -277,11 +417,29 @@ enum UploadPlatform {
     YouTube,
 }
 
+/// Площадка, для аккаунтов которой ведётся отдельный json-список в `json/`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AccountPlatform {
+    TikTok,
+    YouTube,
+    Gemini,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GeneratedTextTarget {
+    /// Описание выбранной площадки TikTok или YouTube Shorts.
+    Platform(UploadPlatform),
+    /// Надпись для общего превью нарезки.
+    PreviewText,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PreviewUiAction {
     ToggleMenu,
     ChoosePhoto,
     Generate,
+    RegenerateWithGemini,
+    GenerateText,
     Clear,
 }
 
@@ -301,6 +459,31 @@ impl UploadPlatform {
     }
 }
 
+impl AccountPlatform {
+    fn label(self) -> &'static str {
+        match self {
+            Self::TikTok => "TikTok",
+            Self::YouTube => "YouTube Shorts",
+            Self::Gemini => "Gemini",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::TikTok => "tiktok",
+            Self::YouTube => "youtube",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    fn from_upload(platform: UploadPlatform) -> Self {
+        match platform {
+            UploadPlatform::TikTok => Self::TikTok,
+            UploadPlatform::YouTube => Self::YouTube,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct PublishTarget {
     platform: UploadPlatform,
@@ -316,9 +499,25 @@ struct PublishTarget {
     preview_background: BackgroundMode,
 }
 
+/// Получатель готового ролика в режиме «Прислать в телеграм».
+#[derive(Clone, Debug, PartialEq)]
+struct TelegramTarget {
+    /// @username или числовой ID чата.
+    chat_id: String,
+    /// Жирная подпись к видео: «Видео для TikTok», «Видео для YouTube Shorts»
+    /// или «Видео для TikTok и YouTube Shorts».
+    caption: &'static str,
+    /// Описания включённых площадок без оформления; отправляются после видео
+    /// и превью.
+    descriptions: Vec<String>,
+    /// Общее превью нарезки, если файл выбран.
+    preview: Option<PathBuf>,
+}
+
 #[derive(Clone, Default)]
 struct PartPublishPlan {
     targets: Vec<PublishTarget>,
+    telegram: Vec<TelegramTarget>,
 }
 
 #[derive(Clone)]
@@ -804,7 +1003,7 @@ struct App {
     /// Длительность выбранного видео, сек. Нужна, чтобы понять, сколько раз
     /// залипалка успеет проиграться в каждой нарезке.
     video_duration_secs: Option<f64>,
-    description_generating: Option<UploadPlatform>,
+    description_generating: Option<GeneratedTextTarget>,
     description_request_id: u64,
     /// Локальная модель ищет заставку и рекламу: кандидатов по субтитрам
     /// проверяет по кадрам и отдельно смотрит кадры участков без текста.
@@ -817,11 +1016,14 @@ struct App {
     /// Горизонтальное превью с размытыми полосами сверху и снизу.
     preview_image_blur_texture: Option<egui::TextureHandle>,
     preview_image_path: Option<PathBuf>,
-    /// Аккаунты публикации из двух json-списков: TikTok и YouTube.
+    /// Аккаунты публикации из json-списков: TikTok, YouTube и Gemini.
     tiktok_accounts: Vec<PublishAccount>,
     youtube_accounts: Vec<PublishAccount>,
+    gemini_accounts: Vec<PublishAccount>,
     /// Открытый в карточке публикации список выбора аккаунтов.
-    account_picker: Option<UploadPlatform>,
+    account_picker: Option<AccountPlatform>,
+    /// Аккаунт, имя которого сейчас редактируется в списке выбора.
+    account_rename: Option<AccountRenameDraft>,
 }
 
 enum WorkerMessage {
@@ -836,12 +1038,13 @@ enum WorkerMessage {
         request: SubtitleRequest,
         result: Result<Vec<SubtitleCue>, String>,
     },
-    /// Фоновая генерация описания через Qwen завершилась.
+    /// Фоновая генерация описания площадки или текста для превью через Qwen
+    /// завершилась.
     DescriptionReady {
         request_id: u64,
         item_id: u64,
         part_index: usize,
-        platform: UploadPlatform,
+        target: GeneratedTextTarget,
         result: Result<String, String>,
     },
     /// Фоновая генерация превью через Qwen завершилась.
@@ -1056,9 +1259,11 @@ impl App {
             preview_image_texture: None,
             preview_image_blur_texture: None,
             preview_image_path: None,
-            tiktok_accounts: load_publish_accounts(UploadPlatform::TikTok),
-            youtube_accounts: load_publish_accounts(UploadPlatform::YouTube),
+            tiktok_accounts: load_publish_accounts(AccountPlatform::TikTok),
+            youtube_accounts: load_publish_accounts(AccountPlatform::YouTube),
+            gemini_accounts: load_publish_accounts(AccountPlatform::Gemini),
             account_picker: None,
+            account_rename: None,
         };
         app.set_log_message(initial_message);
         app
@@ -1244,6 +1449,64 @@ impl App {
                 part_index,
                 result,
             });
+            repaint.request_repaint();
+        });
+    }
+
+    /// Открывает Gemini под выбранным аккаунтом, прикрепляет готовое превью
+    /// и отправляет запрос с надписью из поля «Текст для превью».
+    fn regenerate_preview_with_gemini(&mut self) {
+        let part_index = self
+            .selected_part
+            .min(self.part_settings.len().saturating_sub(1));
+        let Some(publication) = self
+            .part_settings
+            .get(part_index)
+            .map(|part| &part.publication)
+        else {
+            return;
+        };
+        let Some(preview) = selected_preview_path(publication) else {
+            self.set_log_message(
+                "Сначала добавьте превью: без него догенерировать нечего.".to_owned(),
+            );
+            return;
+        };
+        let Some(preview_text) = gemini_preview_text(publication) else {
+            self.set_log_message(
+                "Сначала заполните поле «Текст для превью»: Gemini добавит его на превью."
+                    .to_owned(),
+            );
+            return;
+        };
+        let Some(account) = selected_gemini_account(publication).cloned() else {
+            self.set_log_message("Выберите аккаунт Gemini в карточке «Публикация».".to_owned());
+            return;
+        };
+        let prompt = gemini_preview_prompt(&preview_text);
+        self.preview_menu_open = false;
+        let script = match uploaders::prepare("gemini") {
+            Ok(script) => script,
+            Err(error) => {
+                self.set_log_message(error);
+                return;
+            }
+        };
+        let python = uploaders::python("gemini");
+        self.set_log_message(format!(
+            "Открываю Gemini: отправляю превью и запрос от аккаунта {}…",
+            account.name
+        ));
+        let tx = self.sender.clone();
+        let repaint = self.egui_ctx.clone();
+        thread::spawn(move || {
+            match run_gemini_preview_request(&python, &script, &account, &preview, &prompt, &tx) {
+                Ok(()) => log(
+                    &tx,
+                    format!("Gemini: окно аккаунта {} закрыто.", account.name),
+                ),
+                Err(error) => log(&tx, format!("Gemini [{}]: {error}", account.name)),
+            }
             repaint.request_repaint();
         });
     }
@@ -1677,11 +1940,27 @@ impl App {
         }
     }
 
-    /// Открывает проводник для выбора файла cookies. Площадка (TikTok или
-    /// YouTube) определяется автоматически по содержимому файла.
+    fn platform_accounts(&self, platform: AccountPlatform) -> Vec<PublishAccount> {
+        match platform {
+            AccountPlatform::TikTok => self.tiktok_accounts.clone(),
+            AccountPlatform::YouTube => self.youtube_accounts.clone(),
+            AccountPlatform::Gemini => self.gemini_accounts.clone(),
+        }
+    }
+
+    fn set_platform_accounts(&mut self, platform: AccountPlatform, accounts: Vec<PublishAccount>) {
+        match platform {
+            AccountPlatform::TikTok => self.tiktok_accounts = accounts,
+            AccountPlatform::YouTube => self.youtube_accounts = accounts,
+            AccountPlatform::Gemini => self.gemini_accounts = accounts,
+        }
+    }
+
+    /// Открывает проводник для выбора файла cookies. Площадка (TikTok,
+    /// YouTube или Gemini) определяется автоматически по файлу.
     fn choose_account_cookies(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Cookies TikTok / YouTube", &["txt", "json"])
+            .add_filter("Cookies TikTok / YouTube / Gemini", &["txt", "json"])
             .pick_file()
         {
             self.add_publish_account_from_path(&path);
@@ -1699,17 +1978,14 @@ impl App {
             }
         };
         let content = String::from_utf8_lossy(&bytes);
-        let Some(platform) = detect_cookies_platform(&content) else {
+        let Some(platform) = detect_cookies_platform(&content, Some(source)) else {
             self.set_log_message(
-                "Не удалось определить площадку по файлу cookies: не найдены домены TikTok или YouTube."
+                "Не удалось определить площадку по файлу cookies: не найдены домены TikTok, YouTube или Gemini."
                     .to_owned(),
             );
             return;
         };
-        let mut accounts = match platform {
-            UploadPlatform::TikTok => self.tiktok_accounts.clone(),
-            UploadPlatform::YouTube => self.youtube_accounts.clone(),
-        };
+        let mut accounts = self.platform_accounts(platform);
         if let Some(existing) = accounts.iter().find(|account| {
             fs::read(&account.cookies)
                 .map(|data| data == bytes)
@@ -1766,20 +2042,14 @@ impl App {
             self.set_log_message(error);
             return;
         }
-        match platform {
-            UploadPlatform::TikTok => self.tiktok_accounts = accounts,
-            UploadPlatform::YouTube => self.youtube_accounts = accounts,
-        }
+        self.set_platform_accounts(platform, accounts);
         self.set_log_message(format!("Аккаунт {} добавлен: {name}.", platform.label()));
     }
 
     /// Удаляет аккаунт из json-списка площадки, его файл cookies и выбор во
     /// всех нарезках и роликах очереди.
-    fn delete_publish_account(&mut self, platform: UploadPlatform, id: &str) {
-        let mut accounts = match platform {
-            UploadPlatform::TikTok => self.tiktok_accounts.clone(),
-            UploadPlatform::YouTube => self.youtube_accounts.clone(),
-        };
+    fn delete_publish_account(&mut self, platform: AccountPlatform, id: &str) {
+        let mut accounts = self.platform_accounts(platform);
         let Some(position) = accounts.iter().position(|account| account.id == id) else {
             return;
         };
@@ -1796,13 +2066,9 @@ impl App {
         if let Some(data_dir) = account_data_directory(platform, &removed.id) {
             let _ = fs::remove_dir_all(data_dir);
         }
-        match platform {
-            UploadPlatform::TikTok => self.tiktok_accounts = accounts,
-            UploadPlatform::YouTube => self.youtube_accounts = accounts,
-        }
-        let remove_from = |publication: &mut PublicationSettings| match platform {
-            UploadPlatform::TikTok => publication.tiktok.accounts.retain(|a| a.id != id),
-            UploadPlatform::YouTube => publication.youtube.accounts.retain(|a| a.id != id),
+        self.set_platform_accounts(platform, accounts);
+        let remove_from = |publication: &mut PublicationSettings| {
+            publication.accounts_mut(platform).retain(|a| a.id != id);
         };
         for part in &mut self.part_settings {
             remove_from(&mut part.publication);
@@ -1812,10 +2078,69 @@ impl App {
                 remove_from(&mut part.publication);
             }
         }
+        if self
+            .account_rename
+            .as_ref()
+            .is_some_and(|draft| draft.platform == platform && draft.id == id)
+        {
+            self.account_rename = None;
+        }
         self.set_log_message(format!(
             "Аккаунт {} удалён: {}.",
             platform.label(),
             removed.name
+        ));
+    }
+
+    /// Переименовывает аккаунт в json-списке площадки, сохраняя его
+    /// идентификатор и путь к cookies, и обновляет имя во всех выборах
+    /// аккаунтов у нарезок и роликов очереди.
+    fn rename_publish_account(&mut self, platform: AccountPlatform, id: &str, name: &str) {
+        let mut accounts = self.platform_accounts(platform);
+        let old_name = match rename_publish_account_in_list(&mut accounts, id, name) {
+            Ok(Some(old_name)) => old_name,
+            Ok(None) => {
+                self.account_rename = None;
+                return;
+            }
+            Err(error) => {
+                self.set_log_message(error);
+                return;
+            }
+        };
+        if let Err(error) = save_publish_accounts(platform, &accounts) {
+            self.set_log_message(error);
+            return;
+        }
+        let new_name = accounts
+            .iter()
+            .find(|account| account.id == id)
+            .map(|account| account.name.clone())
+            .unwrap_or_default();
+        self.set_platform_accounts(platform, accounts);
+        let update_selection = |publication: &mut PublicationSettings| {
+            for account in publication
+                .accounts_mut(platform)
+                .iter_mut()
+                .filter(|account| account.id == id)
+            {
+                account.name = new_name.clone();
+            }
+        };
+        for part in &mut self.part_settings {
+            update_selection(&mut part.publication);
+        }
+        for item in &mut self.queue {
+            for part in &mut item.settings.part_settings {
+                update_selection(&mut part.publication);
+            }
+        }
+        self.account_rename = None;
+        self.set_log_message(format!(
+            "Аккаунт {} переименован: {} → {}.",
+            platform.label(),
+            old_name,
+            new_name
         ));
     }
 
@@ -2240,6 +2565,18 @@ impl App {
     }
 
     fn start_description_generation(&mut self, platform: UploadPlatform) {
+        self.start_text_generation(GeneratedTextTarget::Platform(platform));
+    }
+
+    fn start_preview_text_generation(&mut self) {
+        self.start_text_generation(GeneratedTextTarget::PreviewText);
+    }
+
+    /// Генерирует текст в отдельном поле: описание площадки (с хештегами)
+    /// или «Текст для превью» (без хештегов, своим скриптом). Результат
+    /// записывается либо в описание выбранной площадки, либо в «Текст для
+    /// превью».
+    fn start_text_generation(&mut self, target: GeneratedTextTarget) {
         if self.description_generating.is_some() {
             return;
         }
@@ -2253,12 +2590,19 @@ impl App {
         let keywords = self
             .part_settings
             .get(part_index)
-            .map(|settings| match platform {
-                UploadPlatform::TikTok => settings.publication.tiktok.keywords.trim().to_owned(),
-                UploadPlatform::YouTube => settings.publication.youtube.keywords.trim().to_owned(),
+            .map(|settings| match target {
+                GeneratedTextTarget::Platform(UploadPlatform::TikTok) => {
+                    settings.publication.tiktok.keywords.trim().to_owned()
+                }
+                GeneratedTextTarget::Platform(UploadPlatform::YouTube) => {
+                    settings.publication.youtube.keywords.trim().to_owned()
+                }
+                GeneratedTextTarget::PreviewText => {
+                    preview_text_keywords(&settings.publication).unwrap_or_default()
+                }
             })
             .unwrap_or_default();
-        if keywords.is_empty() {
+        if keywords.is_empty() && matches!(target, GeneratedTextTarget::Platform(_)) {
             self.set_log_message("Введите ключевые слова для генерации описания.");
             return;
         }
@@ -2275,26 +2619,31 @@ impl App {
         };
         let subtitles = self.part_subtitle_text(part_index, &cues);
         if subtitles.trim().is_empty() {
-            self.set_log_message("В субтитрах нет текста для генерации описания.");
+            self.set_log_message("В субтитрах нет текста для генерации.");
             return;
         }
 
         self.description_request_id = self.description_request_id.wrapping_add(1);
         let request_id = self.description_request_id;
-        self.description_generating = Some(platform);
-        self.set_log_message(format!(
-            "Генерирую описание для {} через Qwen3-VL…",
-            platform.label()
-        ));
+        self.description_generating = Some(target);
+        match target {
+            GeneratedTextTarget::Platform(platform) => self.set_log_message(format!(
+                "Генерирую описание для {} через Qwen3-VL…",
+                platform.label()
+            )),
+            GeneratedTextTarget::PreviewText => {
+                self.set_log_message("Генерирую текст для превью через Qwen3-VL…".to_owned())
+            }
+        }
         let tx = self.sender.clone();
         let repaint = self.egui_ctx.clone();
         thread::spawn(move || {
-            let result = run_qwen_description(&subtitles, &keywords);
+            let result = run_qwen_generated_text(target, &subtitles, &keywords);
             let _ = tx.send(WorkerMessage::DescriptionReady {
                 request_id,
                 item_id,
                 part_index,
-                platform,
+                target,
                 result,
             });
             repaint.request_repaint();
@@ -2492,7 +2841,7 @@ impl App {
                     request_id,
                     item_id,
                     part_index,
-                    platform,
+                    target,
                     result,
                 } => {
                     if request_id != self.description_request_id {
@@ -2500,8 +2849,8 @@ impl App {
                     }
                     self.description_generating = None;
                     match result {
-                        Ok(description) => {
-                            let char_count = description.chars().count();
+                        Ok(generated) => {
+                            let char_count = generated.chars().count();
                             if self
                                 .queue
                                 .get(self.selected_video_index())
@@ -2509,11 +2858,7 @@ impl App {
                                 .unwrap_or(false)
                             {
                                 if let Some(part) = self.part_settings.get_mut(part_index) {
-                                    apply_generated_description(
-                                        &mut part.publication,
-                                        platform,
-                                        &description,
-                                    );
+                                    apply_generated_text(&mut part.publication, target, &generated);
                                 }
                             }
                             if let Some(item) =
@@ -2521,21 +2866,30 @@ impl App {
                             {
                                 if let Some(part) = item.settings.part_settings.get_mut(part_index)
                                 {
-                                    apply_generated_description(
-                                        &mut part.publication,
-                                        platform,
-                                        &description,
-                                    );
+                                    apply_generated_text(&mut part.publication, target, &generated);
                                 }
                             }
-                            self.set_log_message(format!(
-                                "Описание для {} сгенерировано ({char_count} симв.).",
-                                platform.label()
-                            ));
+                            match target {
+                                GeneratedTextTarget::Platform(platform) => {
+                                    self.set_log_message(format!(
+                                        "Описание для {} сгенерировано ({char_count} симв.).",
+                                        platform.label()
+                                    ));
+                                }
+                                GeneratedTextTarget::PreviewText => {
+                                    self.set_log_message(format!(
+                                        "Текст для превью сгенерирован ({char_count} симв.)."
+                                    ));
+                                }
+                            }
                         }
                         Err(error) => {
+                            let subject = match target {
+                                GeneratedTextTarget::Platform(_) => "описание",
+                                GeneratedTextTarget::PreviewText => "текст для превью",
+                            };
                             self.set_log_message(format!(
-                                "Не удалось сгенерировать описание: {error}"
+                                "Не удалось сгенерировать {subject}: {error}"
                             ));
                         }
                     }
@@ -3150,13 +3504,26 @@ impl App {
             .min(self.part_settings.len().saturating_sub(1));
         let tiktok_accounts = self.tiktok_accounts.clone();
         let youtube_accounts = self.youtube_accounts.clone();
+        let gemini_accounts = self.gemini_accounts.clone();
         let mut account_picker = self.account_picker;
+        let mut account_rename = self.account_rename.clone();
         let mut add_account_clicked = false;
-        let mut delete_account: Option<(UploadPlatform, String)> = None;
+        let mut account_action: Option<(AccountPlatform, PlatformAccountAction)> = None;
         let mut generate_platform = None;
         {
             let publication = &mut self.part_settings[part_index].publication;
             ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                for mode in [
+                    PublishMode::Telegram,
+                    PublishMode::Parser,
+                    PublishMode::Emulator,
+                ] {
+                    selectable_chip(ui, &mut publication.mode, mode, mode.label());
+                }
+            });
+            ui.add_space(8.0);
+            let telegram_mode = publication.mode == PublishMode::Telegram;
             let add_account_button = egui::Button::new(
                 RichText::new("Добавить аккаунт")
                     .size(11.0)
@@ -3170,44 +3537,62 @@ impl App {
                 add_account_clicked = true;
             }
             ui.add_space(8.0);
+            let can_regenerate_preview = gemini_preview_regeneration_ready(publication);
+            let preview_text_generating =
+                description_generating == Some(GeneratedTextTarget::PreviewText);
+            let can_generate_preview_text = description_generating.is_none() && subtitles_ready;
             if let Some(action) = draw_publication_preview_controls(
                 ui,
                 &publication.preview,
+                &mut publication.preview_text,
                 preview_menu_open,
                 preview_generating,
                 source_available,
+                can_regenerate_preview,
+                preview_text_generating,
+                can_generate_preview_text,
             ) {
                 preview_action = Some(action);
             }
             ui.add_space(8.0);
-            if let Some(id) = draw_platform_accounts(
+            if telegram_mode {
+                draw_telegram_platform_accounts(
+                    ui,
+                    "Аккаунты TikTok",
+                    &mut publication.tiktok.enabled,
+                    &mut publication.tiktok.telegram,
+                );
+            } else if let Some(action) = draw_platform_accounts(
                 ui,
-                UploadPlatform::TikTok,
+                AccountPlatform::TikTok,
                 &tiktok_accounts,
                 &mut publication.tiktok.enabled,
                 &mut publication.tiktok.accounts,
                 &mut account_picker,
+                &mut account_rename,
             ) {
-                delete_account = Some((UploadPlatform::TikTok, id));
+                account_action = Some((AccountPlatform::TikTok, action));
             }
             if publication.tiktok.enabled {
                 ui.add_space(8.0);
-                ui.label(RichText::new("Доступ TikTok").size(11.0).color(MUTED));
-                ui.horizontal_wrapped(|ui| {
-                    selectable_chip(
-                        ui,
-                        &mut publication.tiktok.visibility,
-                        PublishVisibility::Public,
-                        "Общедоступное",
-                    );
-                    selectable_chip(
-                        ui,
-                        &mut publication.tiktok.visibility,
-                        PublishVisibility::Private,
-                        "Только для себя",
-                    );
-                });
-                ui.add_space(8.0);
+                if !telegram_mode {
+                    ui.label(RichText::new("Доступ TikTok").size(11.0).color(MUTED));
+                    ui.horizontal_wrapped(|ui| {
+                        selectable_chip(
+                            ui,
+                            &mut publication.tiktok.visibility,
+                            PublishVisibility::Public,
+                            "Общедоступное",
+                        );
+                        selectable_chip(
+                            ui,
+                            &mut publication.tiktok.visibility,
+                            PublishVisibility::Private,
+                            "Только для себя",
+                        );
+                    });
+                    ui.add_space(8.0);
+                }
                 ui.label(RichText::new("Описание TikTok").size(11.0).color(MUTED));
                 ui.add(
                     egui::TextEdit::multiline(&mut publication.tiktok.description)
@@ -3229,7 +3614,9 @@ impl App {
                 let tiktok_can_generate = description_generating.is_none()
                     && subtitles_ready
                     && !publication.tiktok.keywords.trim().is_empty();
-                let tiktok_gen_label = if description_generating == Some(UploadPlatform::TikTok) {
+                let tiktok_gen_label = if description_generating
+                    == Some(GeneratedTextTarget::Platform(UploadPlatform::TikTok))
+                {
                     "Генерация описания…"
                 } else {
                     "Сгенерировать описание"
@@ -3249,42 +3636,54 @@ impl App {
                 {
                     generate_platform = Some(UploadPlatform::TikTok);
                 }
-                ui.add_space(6.0);
-                toggle_chip(ui, &mut publication.tiktok.add_music, "Добавить музыку");
+                if !telegram_mode {
+                    ui.add_space(6.0);
+                    toggle_chip(ui, &mut publication.tiktok.add_music, "Добавить музыку");
+                }
             }
             ui.add_space(10.0);
-            if let Some(id) = draw_platform_accounts(
+            if telegram_mode {
+                draw_telegram_platform_accounts(
+                    ui,
+                    "Аккаунты YouTube",
+                    &mut publication.youtube.enabled,
+                    &mut publication.youtube.telegram,
+                );
+            } else if let Some(action) = draw_platform_accounts(
                 ui,
-                UploadPlatform::YouTube,
+                AccountPlatform::YouTube,
                 &youtube_accounts,
                 &mut publication.youtube.enabled,
                 &mut publication.youtube.accounts,
                 &mut account_picker,
+                &mut account_rename,
             ) {
-                delete_account = Some((UploadPlatform::YouTube, id));
+                account_action = Some((AccountPlatform::YouTube, action));
             }
             if publication.youtube.enabled {
                 ui.add_space(8.0);
-                ui.label(
-                    RichText::new("Доступ YouTube Shorts")
-                        .size(11.0)
-                        .color(MUTED),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    selectable_chip(
-                        ui,
-                        &mut publication.youtube.visibility,
-                        PublishVisibility::Public,
-                        "Общедоступное",
+                if !telegram_mode {
+                    ui.label(
+                        RichText::new("Доступ YouTube Shorts")
+                            .size(11.0)
+                            .color(MUTED),
                     );
-                    selectable_chip(
-                        ui,
-                        &mut publication.youtube.visibility,
-                        PublishVisibility::Private,
-                        "Только для себя",
-                    );
-                });
-                ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        selectable_chip(
+                            ui,
+                            &mut publication.youtube.visibility,
+                            PublishVisibility::Public,
+                            "Общедоступное",
+                        );
+                        selectable_chip(
+                            ui,
+                            &mut publication.youtube.visibility,
+                            PublishVisibility::Private,
+                            "Только для себя",
+                        );
+                    });
+                    ui.add_space(8.0);
+                }
                 ui.label(
                     RichText::new("Описание YouTube Shorts")
                         .size(11.0)
@@ -3310,7 +3709,9 @@ impl App {
                 let youtube_can_generate = description_generating.is_none()
                     && subtitles_ready
                     && !publication.youtube.keywords.trim().is_empty();
-                let youtube_gen_label = if description_generating == Some(UploadPlatform::YouTube) {
+                let youtube_gen_label = if description_generating
+                    == Some(GeneratedTextTarget::Platform(UploadPlatform::YouTube))
+                {
                     "Генерация описания…"
                 } else {
                     "Сгенерировать описание"
@@ -3331,22 +3732,44 @@ impl App {
                     generate_platform = Some(UploadPlatform::YouTube);
                 }
             }
+            ui.add_space(10.0);
+            if let Some(action) = draw_platform_accounts(
+                ui,
+                AccountPlatform::Gemini,
+                &gemini_accounts,
+                &mut publication.gemini.enabled,
+                &mut publication.gemini.accounts,
+                &mut account_picker,
+                &mut account_rename,
+            ) {
+                account_action = Some((AccountPlatform::Gemini, action));
+            }
         }
         self.account_picker = account_picker;
+        self.account_rename = account_rename;
         if let Some(platform) = generate_platform {
             self.start_description_generation(platform);
         }
         if add_account_clicked {
             self.choose_account_cookies();
         }
-        if let Some((platform, id)) = delete_account {
-            self.delete_publish_account(platform, &id);
+        if let Some((platform, action)) = account_action {
+            match action {
+                PlatformAccountAction::Delete(id) => self.delete_publish_account(platform, &id),
+                PlatformAccountAction::Rename { id, name } => {
+                    self.rename_publish_account(platform, &id, &name);
+                }
+            }
         }
         if let Some(action) = preview_action {
             match action {
                 PreviewUiAction::ToggleMenu => self.toggle_preview_menu(),
                 PreviewUiAction::ChoosePhoto => self.choose_preview_photo(),
                 PreviewUiAction::Generate => self.start_preview_generation(),
+                PreviewUiAction::RegenerateWithGemini => {
+                    self.regenerate_preview_with_gemini();
+                }
+                PreviewUiAction::GenerateText => self.start_preview_text_generation(),
                 PreviewUiAction::Clear => self.clear_preview(),
             }
         }
@@ -5495,7 +5918,10 @@ fn video_publication_error(settings: &VideoSettings) -> Option<&'static str> {
 /// Готова ли выбранная нарезка к публикации.
 fn video_publishes(settings: &VideoSettings) -> bool {
     active_part(settings)
-        .map(|part| !part.publication.targets().is_empty())
+        .map(|part| {
+            !part.publication.targets().is_empty()
+                || !part.publication.telegram_targets().is_empty()
+        })
         .unwrap_or(false)
 }
 
@@ -5533,11 +5959,12 @@ fn queue_job(item: &QueueItem, subtitle_cues: &[SubtitleCue]) -> JobConfig {
         .iter()
         .map(|settings| PartPublishPlan {
             targets: settings.publication.targets(),
+            telegram: settings.publication.telegram_targets(),
         })
         .collect();
     let has_publish = publish
         .get(selected_part)
-        .map(|plan| !plan.targets.is_empty())
+        .map(|plan| !plan.targets.is_empty() || !plan.telegram.is_empty())
         .unwrap_or(false);
     // Баннер и папка экспорта у каждой нарезки свои.
     let selected = &part_settings[selected_part];
@@ -5582,6 +6009,52 @@ fn optional_path(value: &str) -> Option<PathBuf> {
     }
 }
 
+/// Что не так с аккаунтом Telegram в поле площадки.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TelegramAccountProblem {
+    Missing,
+    Invalid,
+}
+
+fn telegram_account_problem(value: &str) -> Option<TelegramAccountProblem> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Some(TelegramAccountProblem::Missing);
+    }
+    if telegram_chat_id(value).is_some() {
+        None
+    } else {
+        Some(TelegramAccountProblem::Invalid)
+    }
+}
+
+/// Приводит аккаунт Telegram к виду, который принимает Bot API: числовой ID
+/// (в том числе отрицательный для групп и каналов) оставляем как есть, а
+/// username получает ведущий `@`. Некорректное значение — `None`.
+fn telegram_chat_id(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let numeric = value
+        .strip_prefix('-')
+        .unwrap_or(value)
+        .chars()
+        .all(|character| character.is_ascii_digit());
+    if numeric && value != "-" {
+        return Some(value.to_owned());
+    }
+    let username = value.strip_prefix('@').unwrap_or(value);
+    if username.is_empty()
+        || !username
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+    {
+        return None;
+    }
+    Some(format!("@{username}"))
+}
+
 /// Выбирает превью для встраивания в итоговый ролик: одно общее превью
 /// нарезки для TikTok и YouTube Shorts.
 fn selected_preview_path(publication: &PublicationSettings) -> Option<PathBuf> {
@@ -5591,6 +6064,66 @@ fn selected_preview_path(publication: &PublicationSettings) -> Option<PathBuf> {
     }
     let path = PathBuf::from(path);
     path.is_file().then_some(path)
+}
+
+/// Ключевые слова для генерации текста превью: сначала берём первую
+/// включённую площадку (TikTok, затем YouTube Shorts) с заполненными
+/// ключевыми словами, а если таких нет — первые заполненные ключевые слова.
+/// Пустой результат допустим: Qwen сгенерирует текст по одним субтитрам.
+fn preview_text_keywords(publication: &PublicationSettings) -> Option<String> {
+    for platform in [&publication.tiktok, &publication.youtube] {
+        if !platform.enabled {
+            continue;
+        }
+        let keywords = platform.keywords.trim();
+        if !keywords.is_empty() {
+            return Some(keywords.to_owned());
+        }
+    }
+    for platform in [&publication.tiktok, &publication.youtube] {
+        let keywords = platform.keywords.trim();
+        if !keywords.is_empty() {
+            return Some(keywords.to_owned());
+        }
+    }
+    None
+}
+
+/// Надпись для превью из поля «Текст для превью». Если она пустая,
+/// догенерировать превью нельзя.
+fn gemini_preview_text(publication: &PublicationSettings) -> Option<String> {
+    let text = publication.preview_text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+/// Выбранный аккаунт Gemini: для догенерации превью используется ровно один
+/// аккаунт, а без отмеченного аккаунта кнопка недоступна.
+fn selected_gemini_account(publication: &PublicationSettings) -> Option<&PublishAccount> {
+    if !publication.gemini.enabled {
+        return None;
+    }
+    publication.gemini.accounts.first()
+}
+
+/// Готова ли догенерация превью через Gemini: нужно готовое превью, непустой
+/// текст для превью и выбранный аккаунт Gemini.
+fn gemini_preview_regeneration_ready(publication: &PublicationSettings) -> bool {
+    selected_preview_path(publication).is_some()
+        && gemini_preview_text(publication).is_some()
+        && selected_gemini_account(publication).is_some()
+}
+
+/// Запрос к Gemini: просит красивое превью на основе прикреплённой картинки
+/// и добавляет в него текст из поля «Текст для превью».
+fn gemini_preview_prompt(description: &str) -> String {
+    let text = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!(
+        "Сгенерируй красивое превью для этого видео на основе прикреплённого изображения и верни готовую картинку. Добавь на превью текст: {text}"
+    )
 }
 
 /// Сгенерированные превью храним отдельно от пользовательских файлов, во
@@ -5686,14 +6219,18 @@ fn accounts_json_directory() -> PathBuf {
     project_root_directory().join("json")
 }
 
-/// Один из двух json-списков аккаунтов: `json/tiktok_accounts.json` или
-/// `json/youtube_accounts.json`.
-fn accounts_list_path(platform: UploadPlatform) -> PathBuf {
-    accounts_json_directory().join(format!("{}_accounts.json", platform.key()))
+/// Json-список аккаунтов площадки: `json/tiktok_accounts.json`,
+/// `json/youtube_accounts.json` или `json/gemini.json`.
+fn accounts_list_path(platform: AccountPlatform) -> PathBuf {
+    if platform == AccountPlatform::Gemini {
+        accounts_json_directory().join("gemini.json")
+    } else {
+        accounts_json_directory().join(format!("{}_accounts.json", platform.key()))
+    }
 }
 
 /// Папка с копиями файлов cookies добавленных аккаунтов площадки.
-fn accounts_cookies_directory(platform: UploadPlatform) -> PathBuf {
+fn accounts_cookies_directory(platform: AccountPlatform) -> PathBuf {
     accounts_json_directory()
         .join("accounts")
         .join(platform.key())
@@ -5712,18 +6249,47 @@ fn account_name_from_path(path: &Path) -> String {
     }
 }
 
-/// Определяет площадку по содержимому файла cookies: TikTok или YouTube.
-fn detect_cookies_platform(content: &str) -> Option<UploadPlatform> {
+/// Определяет площадку по файлу cookies: TikTok, YouTube или Gemini.
+/// У YouTube и Gemini общие Google-cookies, поэтому Gemini узнаём по домену
+/// `gemini.google.com` или слову `gemini` в имени файла, YouTube — по
+/// `youtube.com` или слову `youtube` в имени; файл только с `google.com`
+/// без подсказок в имени считаем Gemini.
+fn detect_cookies_platform(content: &str, source: Option<&Path>) -> Option<AccountPlatform> {
     let lower = content.to_lowercase();
+    let source_name = source
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_lowercase();
     let tiktok = lower.matches("tiktok.com").count();
-    let youtube = lower.matches("youtube.com").count() + lower.matches("google.com").count();
+    let google = lower.matches("google.com").count();
+    let youtube_domain = lower.matches("youtube.com").count();
+    let gemini_domain = lower.matches("gemini.google.com").count() > 0;
+    let named_gemini = source_name.contains("gemini");
+    let named_youtube = source_name.contains("youtube")
+        || source_name.contains("yutube")
+        || source_name
+            .split(|ch: char| !ch.is_alphanumeric())
+            .any(|part| part == "yt");
+    if tiktok == 0 {
+        if gemini_domain || (named_gemini && (google > 0 || youtube_domain > 0)) {
+            return Some(AccountPlatform::Gemini);
+        }
+        if named_youtube && (google > 0 || youtube_domain > 0) {
+            return Some(AccountPlatform::YouTube);
+        }
+        if google > 0 && youtube_domain == 0 {
+            return Some(AccountPlatform::Gemini);
+        }
+    }
+    let youtube = youtube_domain + google;
     match (tiktok > 0, youtube > 0) {
-        (true, false) => Some(UploadPlatform::TikTok),
-        (false, true) => Some(UploadPlatform::YouTube),
+        (true, false) => Some(AccountPlatform::TikTok),
+        (false, true) => Some(AccountPlatform::YouTube),
         (true, true) => Some(if tiktok >= youtube {
-            UploadPlatform::TikTok
+            AccountPlatform::TikTok
         } else {
-            UploadPlatform::YouTube
+            AccountPlatform::YouTube
         }),
         (false, false) => None,
     }
@@ -5797,7 +6363,35 @@ fn parse_publish_accounts(json: &str) -> Vec<PublishAccount> {
     accounts
 }
 
-fn load_publish_accounts(platform: UploadPlatform) -> Vec<PublishAccount> {
+/// Меняет имя аккаунта в списке площадки. Пустое имя и имя, уже занятое
+/// другим аккаунтом, отклоняются. Возвращает прежнее имя, если оно изменилось.
+fn rename_publish_account_in_list(
+    accounts: &mut [PublishAccount],
+    id: &str,
+    new_name: &str,
+) -> Result<Option<String>, String> {
+    let new_name = new_name.trim();
+    if new_name.is_empty() {
+        return Err("Имя аккаунта не может быть пустым.".to_owned());
+    }
+    let Some(position) = accounts.iter().position(|account| account.id == id) else {
+        return Ok(None);
+    };
+    if accounts
+        .iter()
+        .any(|account| account.id != id && account.name == new_name)
+    {
+        return Err(format!("Аккаунт с именем «{new_name}» уже есть."));
+    }
+    let old_name = accounts[position].name.clone();
+    if old_name == new_name {
+        return Ok(None);
+    }
+    accounts[position].name = new_name.to_owned();
+    Ok(Some(old_name))
+}
+
+fn load_publish_accounts(platform: AccountPlatform) -> Vec<PublishAccount> {
     let path = accounts_list_path(platform);
     let Ok(text) = fs::read_to_string(&path) else {
         return Vec::new();
@@ -5806,7 +6400,7 @@ fn load_publish_accounts(platform: UploadPlatform) -> Vec<PublishAccount> {
 }
 
 fn save_publish_accounts(
-    platform: UploadPlatform,
+    platform: AccountPlatform,
     accounts: &[PublishAccount],
 ) -> Result<(), String> {
     let path = accounts_list_path(platform);
@@ -5837,7 +6431,7 @@ fn save_publish_accounts(
 /// Отдельная папка данных браузера для каждого аккаунта площадки внутри
 /// папки приложения, чтобы сессии разных аккаунтов при публикации по очереди
 /// не смешивались.
-fn account_data_directory(platform: UploadPlatform, account_id: &str) -> Option<PathBuf> {
+fn account_data_directory(platform: AccountPlatform, account_id: &str) -> Option<PathBuf> {
     let account_id = account_id.trim();
     if account_id.is_empty() {
         return None;
@@ -6195,20 +6789,78 @@ fn path_input(
     (clicked, changed)
 }
 
+/// Обновляет выбор аккаунта в списке площадки. Для Gemini допускается только
+/// один выбранный аккаунт: отметка другого заменяет предыдущий.
+fn update_account_selection(
+    platform: AccountPlatform,
+    selected: &mut Vec<PublishAccount>,
+    account: &PublishAccount,
+    checked: bool,
+) {
+    if !checked {
+        selected.retain(|item| item.id != account.id);
+        return;
+    }
+    if platform == AccountPlatform::Gemini {
+        selected.clear();
+    } else {
+        selected.retain(|item| item.id != account.id);
+    }
+    selected.push(account.clone());
+}
+
+/// Блок площадки в режиме «Прислать в телеграм»: галочка включения и поле
+/// «Введите аккаунт телеграм» вместо списка браузерных аккаунтов. Доступ
+/// площадки в Telegram не используется и не показывается.
+fn draw_telegram_platform_accounts(
+    ui: &mut egui::Ui,
+    title: &str,
+    enabled: &mut bool,
+    telegram: &mut String,
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(11.0).color(MUTED));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.checkbox(enabled, "");
+        });
+    });
+    if !*enabled {
+        return;
+    }
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new("Введите аккаунт телеграм")
+            .size(11.0)
+            .color(MUTED),
+    );
+    ui.add(
+        egui::TextEdit::singleline(telegram)
+            .hint_text(RichText::new("@username или числовой ID").color(INPUT_HINT))
+            .text_color(INPUT_TEXT)
+            .desired_width(f32::INFINITY),
+    );
+}
+
 /// Заголовок площадки с галочкой включения и кнопкой «Выберите аккаунты».
 /// Список аккаунтов раскрывается под кнопкой: у каждого аккаунта галочка
-/// выбора и кнопка «Удалить». Возвращает идентификатор аккаунта на удаление.
+/// выбора, кнопки «Переименовать» (с полем ввода нового имени) и «Удалить».
+/// Возвращает действие, выбранное в строке аккаунта за этот кадр.
 fn draw_platform_accounts(
     ui: &mut egui::Ui,
-    platform: UploadPlatform,
+    platform: AccountPlatform,
     available: &[PublishAccount],
     enabled: &mut bool,
     selected: &mut Vec<PublishAccount>,
-    picker_open: &mut Option<UploadPlatform>,
-) -> Option<String> {
+    picker_open: &mut Option<AccountPlatform>,
+    rename: &mut Option<AccountRenameDraft>,
+) -> Option<PlatformAccountAction> {
+    if platform == AccountPlatform::Gemini && selected.len() > 1 {
+        selected.truncate(1);
+    }
     let title = match platform {
-        UploadPlatform::TikTok => "Аккаунты TikTok",
-        UploadPlatform::YouTube => "Аккаунты YouTube",
+        AccountPlatform::TikTok => "Аккаунты TikTok",
+        AccountPlatform::YouTube => "Аккаунты YouTube",
+        AccountPlatform::Gemini => "Аккаунты Gemini",
     };
     ui.horizontal(|ui| {
         ui.label(RichText::new(title).size(11.0).color(MUTED));
@@ -6235,9 +6887,15 @@ fn draw_platform_accounts(
         } else {
             Some(platform)
         };
+        if rename
+            .as_ref()
+            .is_some_and(|draft| Some(draft.platform) != *picker_open)
+        {
+            *rename = None;
+        }
     }
     ui.add_space(4.0);
-    let mut delete_account = None;
+    let mut action = None;
     if *picker_open == Some(platform) && !available.is_empty() {
         ui.add_space(4.0);
         egui::Frame::none()
@@ -6249,28 +6907,103 @@ fn draw_platform_accounts(
                     ui.horizontal(|ui| {
                         let mut checked = selected.iter().any(|item| item.id == account.id);
                         if ui.checkbox(&mut checked, "").changed() {
-                            if checked {
-                                selected.push(account.clone());
-                            } else {
-                                selected.retain(|item| item.id != account.id);
-                            }
+                            update_account_selection(platform, selected, account, checked);
                         }
-                        ui.label(RichText::new(&account.name).size(11.0).color(TEXT));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let delete_button = egui::Button::new(
-                                RichText::new("Удалить").size(10.0).color(INPUT_TEXT),
-                            )
-                            .fill(Color32::WHITE)
-                            .rounding(7.0);
-                            if ui.add(delete_button).clicked() {
-                                delete_account = Some(account.id.clone());
-                            }
+                        let is_renaming = rename.as_ref().is_some_and(|draft| {
+                            draft.platform == platform && draft.id == account.id
                         });
+                        if is_renaming {
+                            let mut commit_name: Option<String> = None;
+                            let mut cancel = false;
+                            {
+                                let draft =
+                                    rename.as_mut().expect("черновик переименования открыт");
+                                let text_id = ui.make_persistent_id((
+                                    "account_rename",
+                                    platform.key(),
+                                    account.id.as_str(),
+                                ));
+                                let response = ui.add(
+                                    egui::TextEdit::singleline(&mut draft.name)
+                                        .id(text_id)
+                                        .desired_width(150.0)
+                                        .text_color(INPUT_TEXT),
+                                );
+                                if draft.focus {
+                                    response.request_focus();
+                                    draft.focus = false;
+                                }
+                                if response.lost_focus()
+                                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                                    && !draft.name.trim().is_empty()
+                                {
+                                    commit_name = Some(draft.name.trim().to_owned());
+                                }
+                                if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                                    cancel = true;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let cancel_button = egui::Button::new(
+                                        RichText::new("Отмена").size(10.0).color(INPUT_TEXT),
+                                    )
+                                    .fill(Color32::WHITE)
+                                    .rounding(7.0);
+                                    if ui.add(cancel_button).clicked() {
+                                        cancel = true;
+                                    }
+                                    let save_button = egui::Button::new(
+                                        RichText::new("Сохранить").size(10.0).color(INPUT_TEXT),
+                                    )
+                                    .fill(Color32::WHITE)
+                                    .rounding(7.0);
+                                    if ui
+                                        .add_enabled(!draft.name.trim().is_empty(), save_button)
+                                        .clicked()
+                                    {
+                                        commit_name = Some(draft.name.trim().to_owned());
+                                    }
+                                });
+                            }
+                            if cancel {
+                                *rename = None;
+                            } else if let Some(name) = commit_name {
+                                action = Some(PlatformAccountAction::Rename {
+                                    id: account.id.clone(),
+                                    name,
+                                });
+                            }
+                        } else {
+                            ui.label(RichText::new(&account.name).size(11.0).color(TEXT));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let delete_button = egui::Button::new(
+                                    RichText::new("Удалить").size(10.0).color(INPUT_TEXT),
+                                )
+                                .fill(Color32::WHITE)
+                                .rounding(7.0);
+                                if ui.add(delete_button).clicked() {
+                                    action =
+                                        Some(PlatformAccountAction::Delete(account.id.clone()));
+                                }
+                                let rename_button = egui::Button::new(
+                                    RichText::new("Переименовать").size(10.0).color(INPUT_TEXT),
+                                )
+                                .fill(Color32::WHITE)
+                                .rounding(7.0);
+                                if ui.add(rename_button).clicked() {
+                                    *rename = Some(AccountRenameDraft {
+                                        platform,
+                                        id: account.id.clone(),
+                                        name: account.name.clone(),
+                                        focus: true,
+                                    });
+                                }
+                            });
+                        }
                     });
                 }
             });
     }
-    delete_account
+    action
 }
 
 /// Секция превью площадки в карточке публикации: выбранный файл, кнопка
@@ -6279,9 +7012,13 @@ fn draw_platform_accounts(
 fn draw_publication_preview_controls(
     ui: &mut egui::Ui,
     preview: &str,
+    preview_text: &mut String,
     menu_open: bool,
     generating: bool,
     source_available: bool,
+    can_regenerate: bool,
+    text_generating: bool,
+    can_generate_text: bool,
 ) -> Option<PreviewUiAction> {
     let mut action = None;
     let trimmed = preview.trim();
@@ -6333,7 +7070,7 @@ fn draw_publication_preview_controls(
             }
             ui.add_space(4.0);
             let generate_button = egui::Button::new(
-                RichText::new("Сгенерировать")
+                RichText::new("Взять из видео")
                     .size(11.0)
                     .color(INPUT_TEXT)
                     .strong(),
@@ -6343,6 +7080,51 @@ fn draw_publication_preview_controls(
             .min_size(Vec2::new(width, 28.0));
             if ui.add_enabled(source_available, generate_button).clicked() {
                 action = Some(PreviewUiAction::Generate);
+            }
+            ui.add_space(4.0);
+            let regenerate_button = egui::Button::new(
+                RichText::new("Догенерировать превью")
+                    .size(11.0)
+                    .color(INPUT_TEXT)
+                    .strong(),
+            )
+            .fill(Color32::WHITE)
+            .rounding(7.0)
+            .min_size(Vec2::new(width, 28.0));
+            if ui.add_enabled(can_regenerate, regenerate_button).clicked() {
+                action = Some(PreviewUiAction::RegenerateWithGemini);
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new("Текст для превью").size(11.0).color(MUTED));
+            ui.add_space(2.0);
+            ui.add(
+                egui::TextEdit::multiline(preview_text)
+                    .char_limit(PUBLICATION_DESCRIPTION_LIMIT)
+                    .hint_text(RichText::new("Надпись на превью…").color(INPUT_HINT))
+                    .text_color(INPUT_TEXT)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(4.0);
+            let generate_text_label = if text_generating {
+                "Генерация текста…"
+            } else {
+                "Сгенерировать текст"
+            };
+            let generate_text_button = egui::Button::new(
+                RichText::new(generate_text_label)
+                    .size(11.0)
+                    .color(INPUT_TEXT)
+                    .strong(),
+            )
+            .fill(Color32::WHITE)
+            .rounding(7.0)
+            .min_size(Vec2::new(width, 28.0));
+            if ui
+                .add_enabled(can_generate_text, generate_text_button)
+                .clicked()
+            {
+                action = Some(PreviewUiAction::GenerateText);
             }
             ui.add_space(4.0);
             let cancel_button = egui::Button::new(RichText::new("Отмена").size(11.0).color(MUTED))
@@ -7623,7 +8405,10 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
         .get(selected_part)
         .cloned()
         .unwrap_or_default()];
-    let upload_total: usize = part_plans.iter().map(|plan| plan.targets.len()).sum();
+    let upload_total: usize = part_plans
+        .iter()
+        .map(|plan| plan.targets.len() + plan.telegram.len())
+        .sum();
     let render_share = if upload_total > 0 {
         1.0 / (1.0 + upload_total as f32)
     } else {
@@ -8031,6 +8816,42 @@ fn process_video(config: JobConfig, tx: &Sender<WorkerMessage>) -> Result<PathBu
                             format!(
                                 "Публикация {completed}/{upload_total}: {}{account_label} не удалась: {error}",
                                 target.platform.label()
+                            ),
+                        );
+                        if upload_error.is_none() {
+                            upload_error = Some(error);
+                        }
+                    }
+                }
+                progress.report(render_share * (1.0 + completed as f32));
+            }
+            for target in &plan.telegram {
+                completed += 1;
+                let file_name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("video");
+                log(
+                    tx,
+                    format!(
+                        "Публикация {completed}/{upload_total}: Telegram [{}] — {file_name}…",
+                        target.chat_id
+                    ),
+                );
+                match run_telegram_send(path, target, tx) {
+                    Ok(()) => log(
+                        tx,
+                        format!(
+                            "Публикация {completed}/{upload_total}: Telegram [{}] завершена.",
+                            target.chat_id
+                        ),
+                    ),
+                    Err(error) => {
+                        log(
+                            tx,
+                            format!(
+                                "Публикация {completed}/{upload_total}: Telegram [{}] не удалась: {error}",
+                                target.chat_id
                             ),
                         );
                         if upload_error.is_none() {
@@ -9295,14 +10116,67 @@ fn apply_generated_description(
     }
 }
 
+/// Записывает сгенерированный текст в поле «Текст для превью».
+fn apply_generated_preview_text(publication: &mut PublicationSettings, text: &str) {
+    publication.preview_text = text
+        .trim()
+        .chars()
+        .take(PUBLICATION_DESCRIPTION_LIMIT)
+        .collect();
+}
+
+/// Раскладывает результат генерации Qwen по выбранному полю.
+fn apply_generated_text(
+    publication: &mut PublicationSettings,
+    target: GeneratedTextTarget,
+    text: &str,
+) {
+    match target {
+        GeneratedTextTarget::Platform(platform) => {
+            apply_generated_description(publication, platform, text);
+        }
+        GeneratedTextTarget::PreviewText => apply_generated_preview_text(publication, text),
+    }
+}
+
+/// Скрипт Qwen для выбранного поля: описание площадки генерирует
+/// `generate_description.py` (с хештегами), а текст для превью — отдельный
+/// `generate_preview_text.py` (без хештегов).
+fn generated_text_script(target: GeneratedTextTarget) -> &'static str {
+    match target {
+        GeneratedTextTarget::Platform(_) => "generate_description.py",
+        GeneratedTextTarget::PreviewText => "generate_preview_text.py",
+    }
+}
+
+/// Запускает для поля соответствующий скрипт Qwen.
+fn run_qwen_generated_text(
+    target: GeneratedTextTarget,
+    subtitles: &str,
+    keywords: &str,
+) -> Result<String, String> {
+    let script_name = generated_text_script(target);
+    let kind = match target {
+        GeneratedTextTarget::Platform(_) => "description",
+        GeneratedTextTarget::PreviewText => "preview-text",
+    };
+    run_qwen_text_script(script_name, kind, subtitles, keywords)
+}
+
 /// Запускает локальную модель Qwen3-VL-4B через Python-скрипт для генерации
-/// описания и хештегов по субтитрам и ключевым словам.
-fn run_qwen_description(subtitles: &str, keywords: &str) -> Result<String, String> {
-    let script = transcription_script_path("generate_description.py")?;
+/// описания с хештегами или текста для превью без хештегов по субтитрам и
+/// ключевым словам.
+fn run_qwen_text_script(
+    script_name: &str,
+    workspace_kind: &str,
+    subtitles: &str,
+    keywords: &str,
+) -> Result<String, String> {
+    let script = transcription_script_path(script_name)?;
     let models_dir = models_directory()?;
-    let workspace = TempWorkspace::create("qwen-description")?;
+    let workspace = TempWorkspace::create(&format!("qwen-{workspace_kind}"))?;
     let subs_file = workspace.join("subtitles.txt");
-    let out_file = workspace.join("description.txt");
+    let out_file = workspace.join("result.txt");
 
     fs::write(&subs_file, subtitles)
         .map_err(|error| format!("Не удалось записать временный файл субтитров: {error}"))?;
@@ -9340,7 +10214,7 @@ fn run_qwen_description(subtitles: &str, keywords: &str) -> Result<String, Strin
         .map_err(|error| format!("Не удалось прочитать ответ Qwen: {error}"))?;
     let trimmed = generated.trim().to_owned();
     if trimmed.is_empty() {
-        return Err("Модель Qwen вернула пустое описание.".to_owned());
+        return Err("Модель Qwen вернула пустой текст.".to_owned());
     }
     Ok(trimmed)
 }
@@ -9573,7 +10447,9 @@ fn uploader_payload(platform: UploadPlatform, video: &Path, target: &PublishTarg
             json_string(&cookies.to_string_lossy())
         ));
     }
-    if let Some(data_dir) = account_data_directory(platform, &target.account_id) {
+    if let Some(data_dir) =
+        account_data_directory(AccountPlatform::from_upload(platform), &target.account_id)
+    {
         fields.push(format!(
             "\"data_dir\": {}",
             json_string(&data_dir.to_string_lossy())
@@ -9598,6 +10474,222 @@ fn uploader_payload(platform: UploadPlatform, video: &Path, target: &PublishTarg
         fields.push(format!("\"title\": {}", json_string(title)));
     }
     format!("{{{}}}", fields.join(", "))
+}
+
+/// Собирает JSON-задание для встроенной отправки в Telegram.
+fn telegram_payload(video: &Path, target: &TelegramTarget) -> String {
+    let descriptions: Vec<String> = target
+        .descriptions
+        .iter()
+        .map(|description| json_string(description))
+        .collect();
+    let mut fields = vec![
+        format!("\"video\": {}", json_string(&video.to_string_lossy())),
+        format!("\"chat_id\": {}", json_string(&target.chat_id)),
+        format!("\"caption\": {}", json_string(target.caption)),
+        format!("\"descriptions\": [{}]", descriptions.join(", ")),
+    ];
+    if let Some(preview) = &target.preview {
+        if preview.is_file() {
+            fields.push(format!(
+                "\"preview_image\": {}",
+                json_string(&preview.to_string_lossy())
+            ));
+        }
+    }
+    format!("{{{}}}", fields.join(", "))
+}
+
+/// Запускает встроенного Telegram-бота (aiogram) на одну отправку: видео с
+/// жирной подписью, затем превью и описания. Процесс завершается сразу после
+/// отправки, бот не следит за чатом и не отвечает на сообщения.
+fn run_telegram_send(
+    video: &Path,
+    target: &TelegramTarget,
+    tx: &Sender<WorkerMessage>,
+) -> Result<(), String> {
+    let script = uploaders::prepare("telegram")?;
+    let python = uploaders::python("telegram");
+    let payload = telegram_payload(video, target);
+    let mut command = hidden_command(python.to_string_lossy().as_ref());
+    command
+        .env("VIDEO_STUDIO_INTERNAL", "1")
+        .env("VIDEO_STUDIO_APP_DIR", project_root_directory())
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .arg("-u")
+        .arg(&script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| {
+        format!(
+            "Telegram: не удалось запустить Python ({}): {error}",
+            python.display()
+        )
+    })?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Telegram: не удалось передать задание боту".to_owned())?;
+    if let Err(error) = stdin.write_all(payload.as_bytes()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "Telegram: не удалось передать задание боту: {error}"
+        ));
+    }
+    drop(stdin);
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Telegram: не удалось читать вывод бота".to_owned())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Telegram: не удалось читать ошибки бота".to_owned())?;
+    let log_tx = tx.clone();
+    let stdout_thread = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let line = line.trim();
+            if !line.is_empty() {
+                log(&log_tx, line.to_owned());
+            }
+        }
+    });
+    let error_tx = tx.clone();
+    let stderr_thread = thread::spawn(move || {
+        let mut buffer = String::new();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let line = line.trim();
+            if !line.is_empty() {
+                log(&error_tx, line.to_owned());
+                buffer.push_str(line);
+                buffer.push('\n');
+            }
+        }
+        buffer
+    });
+    let status = child.wait().map_err(|error| format!("Telegram: {error}"))?;
+    let _ = stdout_thread.join();
+    let errors = stderr_thread.join().unwrap_or_default();
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Telegram: {}", tail(&errors, 1200)))
+    }
+}
+
+/// Собирает JSON-задание для встроенного помощника Gemini.
+fn gemini_preview_payload(account: &PublishAccount, preview: &Path, prompt: &str) -> String {
+    let mut fields = vec![
+        format!("\"cookies_path\": {}", json_string(&account.cookies)),
+        format!(
+            "\"preview_image\": {}",
+            json_string(&preview.to_string_lossy())
+        ),
+        format!("\"prompt\": {}", json_string(prompt)),
+        format!(
+            "\"logs_dir\": {}",
+            json_string(&project_root_directory().join("logs").to_string_lossy())
+        ),
+    ];
+    if let Some(data_dir) = account_data_directory(AccountPlatform::Gemini, &account.id) {
+        fields.push(format!(
+            "\"data_dir\": {}",
+            json_string(&data_dir.to_string_lossy())
+        ));
+    }
+    format!("{{{}}}", fields.join(", "))
+}
+
+/// Запускает встроенный помощник Gemini: он открывает сайт Gemini под
+/// cookies выбранного аккаунта, прикрепляет превью и отправляет запрос.
+fn run_gemini_preview_request(
+    python: &Path,
+    script: &Path,
+    account: &PublishAccount,
+    preview: &Path,
+    prompt: &str,
+    tx: &Sender<WorkerMessage>,
+) -> Result<(), String> {
+    let payload = gemini_preview_payload(account, preview, prompt);
+    let mut command = hidden_command(python.to_string_lossy().as_ref());
+    command
+        .env("VIDEO_STUDIO_INTERNAL", "1")
+        .env("VIDEO_STUDIO_APP_DIR", project_root_directory())
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .arg("-u")
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| {
+        format!(
+            "не удалось запустить Python ({}): {error}",
+            python.display()
+        )
+    })?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "не удалось передать задание Gemini".to_owned())?;
+    if let Err(error) = stdin.write_all(payload.as_bytes()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("не удалось передать задание Gemini: {error}"));
+    }
+    drop(stdin);
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "не удалось читать вывод Gemini".to_owned())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "не удалось читать ошибки Gemini".to_owned())?;
+    let log_tx = tx.clone();
+    let stdout_thread = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let line = line.trim();
+            if !line.is_empty() {
+                log(&log_tx, line.to_owned());
+            }
+        }
+    });
+    let error_tx = tx.clone();
+    let stderr_thread = thread::spawn(move || {
+        let mut buffer = String::new();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let line = line.trim();
+            if !line.is_empty() {
+                log(&error_tx, line.to_owned());
+                buffer.push_str(line);
+                buffer.push('\n');
+            }
+        }
+        buffer
+    });
+    let status = child.wait();
+    if status.is_ok() {
+        // Сессия Gemini удаляется после генерации: профиль браузера нужен
+        // только на время работы окна, cookies аккаунта остаются в json/accounts.
+        if let Some(data_dir) = account_data_directory(AccountPlatform::Gemini, &account.id) {
+            let _ = fs::remove_dir_all(data_dir);
+        }
+    }
+    let status = status.map_err(|error| format!("ошибка ожидания Gemini: {error}"))?;
+    let _ = stdout_thread.join();
+    let errors = stderr_thread.join().unwrap_or_default();
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "не удалось отправить запрос: {}",
+            tail(&errors, 1200)
+        ))
+    }
 }
 
 /// Запускает встроенный публикатор без окна консоли и транслирует его вывод
@@ -10238,6 +11330,192 @@ mod tests {
         assert_eq!(defaults.youtube.visibility, PublishVisibility::Public);
     }
 
+    #[test]
+    fn publication_defaults_to_parser_mode() {
+        let defaults = PartSettings::default().publication;
+        assert_eq!(defaults.mode, super::PublishMode::Parser);
+        assert_eq!(super::PublishMode::Telegram.label(), "Прислать в телеграм");
+        assert_eq!(super::PublishMode::Parser.label(), "Парсер");
+        assert_eq!(super::PublishMode::Emulator.label(), "Эмулятор");
+    }
+
+    #[test]
+    fn telegram_mode_validates_recipient_and_uses_it_for_temporary_output() {
+        let mut settings = VideoSettings::default();
+        {
+            let publication = &mut settings.part_settings[0].publication;
+            publication.enabled = true;
+            publication.mode = super::PublishMode::Telegram;
+            publication.tiktok.enabled = true;
+        }
+        assert_eq!(
+            super::video_publication_error(&settings),
+            Some("Публикация включена, но не указан аккаунт Telegram для TikTok")
+        );
+        assert!(!super::video_publishes(&settings));
+
+        settings.part_settings[0].publication.tiktok.telegram = "плохой аккаунт".to_owned();
+        assert_eq!(
+            super::video_publication_error(&settings),
+            Some("Аккаунт Telegram для TikTok указан неверно: введите @username или числовой ID")
+        );
+        assert!(!super::video_publishes(&settings));
+
+        // В режиме Telegram браузерные аккаунты TikTok не нужны.
+        settings.part_settings[0].publication.tiktok.telegram = "  @tiktok_rec  ".to_owned();
+        assert!(super::video_publication_error(&settings).is_none());
+        assert!(super::video_publishes(&settings));
+        assert!(settings.part_settings[0].publication.targets().is_empty());
+
+        settings.part_settings[0].publication.youtube.enabled = true;
+        assert_eq!(
+            super::video_publication_error(&settings),
+            Some("Публикация включена, но не указан аккаунт Telegram для YouTube Shorts")
+        );
+        settings.part_settings[0].publication.youtube.telegram = "-1001234567890".to_owned();
+        assert!(super::video_publication_error(&settings).is_none());
+        assert!(super::video_publishes(&settings));
+
+        // В режиме парсера аккаунт Telegram не заменяет выбранные аккаунты.
+        settings.part_settings[0].publication.mode = super::PublishMode::Emulator;
+        assert_eq!(
+            super::video_publication_error(&settings),
+            Some("Публикация включена, но не выбран ни один аккаунт TikTok")
+        );
+        assert!(!super::video_publishes(&settings));
+    }
+
+    #[test]
+    fn telegram_targets_send_tiktok_then_youtube_packages_with_their_own_content() {
+        let dir = test_temp_dir(&format!("vs-telegram-plan-{}", std::process::id()));
+        let preview = dir.join("preview.jpg");
+        std::fs::write(&preview, b"preview").unwrap();
+
+        let mut publication = super::PublicationSettings::default();
+        publication.enabled = true;
+        publication.mode = super::PublishMode::Telegram;
+        publication.preview = preview.to_string_lossy().into_owned();
+        publication.tiktok.enabled = true;
+        publication.tiktok.telegram = "@same_user".to_owned();
+        publication.tiktok.description = "  Описание TikTok  ".to_owned();
+        publication.youtube.enabled = true;
+        publication.youtube.telegram = "SAME_USER".to_owned();
+        publication.youtube.description = "Описание YouTube".to_owned();
+
+        // Один и тот же получатель получает сначала пакет TikTok, затем YouTube.
+        let targets = publication.telegram_targets();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].chat_id, "@same_user");
+        assert_eq!(targets[0].caption, "Видео для TikTok");
+        assert_eq!(targets[0].descriptions, vec!["Описание TikTok".to_owned()]);
+        assert_eq!(targets[0].preview.as_deref(), Some(preview.as_path()));
+        assert_eq!(targets[1].chat_id, "@SAME_USER");
+        assert_eq!(targets[1].caption, "Видео для YouTube Shorts");
+        assert_eq!(targets[1].descriptions, vec!["Описание YouTube".to_owned()]);
+        assert_eq!(targets[1].preview.as_deref(), Some(preview.as_path()));
+
+        // Разные получатели: каждому уходит только пакет его площадки.
+        publication.tiktok.telegram = "tiktok_rec".to_owned();
+        publication.youtube.telegram = "@youtube_rec".to_owned();
+        let targets = publication.telegram_targets();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].chat_id, "@tiktok_rec");
+        assert_eq!(targets[0].caption, "Видео для TikTok");
+        assert_eq!(targets[0].descriptions, vec!["Описание TikTok".to_owned()]);
+        assert_eq!(targets[1].chat_id, "@youtube_rec");
+        assert_eq!(targets[1].caption, "Видео для YouTube Shorts");
+        assert_eq!(targets[1].descriptions, vec!["Описание YouTube".to_owned()]);
+
+        // Пустое описание площадки не отправляется, но подпись и видео остаются.
+        publication.youtube.description = "   ".to_owned();
+        let targets = publication.telegram_targets();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[1].caption, "Видео для YouTube Shorts");
+        assert!(targets[1].descriptions.is_empty());
+
+        publication.youtube.enabled = false;
+        let targets = publication.telegram_targets();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].caption, "Видео для TikTok");
+        assert_eq!(targets[0].descriptions, vec!["Описание TikTok".to_owned()]);
+
+        publication.tiktok.enabled = false;
+        publication.youtube.enabled = true;
+        publication.youtube.description = "Описание YouTube".to_owned();
+        let targets = publication.telegram_targets();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].caption, "Видео для YouTube Shorts");
+        assert_eq!(targets[0].descriptions, vec!["Описание YouTube".to_owned()]);
+
+        // Несуществующее превью не попадает в задание.
+        std::fs::remove_file(&preview).unwrap();
+        assert!(publication.telegram_targets()[0].preview.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn telegram_queue_job_plans_recipients_without_browser_uploaders() {
+        let mut item = QueueItem::default();
+        item.path = "video.mp4".to_owned();
+        let publication = &mut item.settings.part_settings[0].publication;
+        publication.enabled = true;
+        publication.mode = super::PublishMode::Telegram;
+        publication.tiktok.enabled = true;
+        publication.tiktok.telegram = "123456".to_owned();
+        publication.youtube.enabled = true;
+        publication.youtube.telegram = "@channel".to_owned();
+
+        let job = queue_job(&item, &[]);
+        assert!(job.temp_output);
+        assert!(job.publish[0].targets.is_empty());
+        assert_eq!(job.publish[0].telegram.len(), 2);
+        assert_eq!(job.publish[0].telegram[0].chat_id, "123456");
+        assert_eq!(job.publish[0].telegram[0].caption, "Видео для TikTok");
+        assert_eq!(job.publish[0].telegram[1].chat_id, "@channel");
+        assert_eq!(
+            job.publish[0].telegram[1].caption,
+            "Видео для YouTube Shorts"
+        );
+    }
+
+    #[test]
+    fn telegram_payload_includes_only_existing_preview_and_plain_descriptions() {
+        let dir = test_temp_dir(&format!("vs-telegram-payload-{}", std::process::id()));
+        let preview = dir.join("preview.jpg");
+        let missing = dir.join("missing.jpg");
+        std::fs::write(&preview, b"preview").unwrap();
+
+        let video = std::path::Path::new("clip_edited.mp4");
+        let mut target = super::TelegramTarget {
+            chat_id: "@recipient".to_owned(),
+            caption: "Видео для TikTok",
+            descriptions: vec!["Описание TikTok".to_owned()],
+            preview: Some(preview.clone()),
+        };
+        let json = super::telegram_payload(video, &target);
+        assert!(json.contains(&format!(
+            "\"video\": {}",
+            super::json_string(&video.to_string_lossy())
+        )));
+        assert!(json.contains("\"chat_id\": \"@recipient\""));
+        assert!(json.contains("\"caption\": \"Видео для TikTok\""));
+        assert!(json.contains("\"descriptions\": [\"Описание TikTok\"]"));
+        assert!(json.contains(&format!(
+            "\"preview_image\": {}",
+            super::json_string(&preview.to_string_lossy())
+        )));
+        // Описание передаётся отдельным полем без разметки и подписи.
+        assert!(!json.contains("<b>"));
+        assert!(!json.contains("parse_mode"));
+
+        target.preview = Some(missing);
+        let json = super::telegram_payload(video, &target);
+        assert!(!json.contains("preview_image"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn test_account(platform: UploadPlatform, number: usize) -> super::PublishAccount {
         super::PublishAccount {
             id: format!("{}-{number}", platform.key()),
@@ -10580,16 +11858,155 @@ mod tests {
     #[test]
     fn detects_cookies_platform_by_domains() {
         assert_eq!(
-            super::detect_cookies_platform(".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc\n"),
-            Some(UploadPlatform::TikTok)
+            super::detect_cookies_platform(".tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tabc\n", None),
+            Some(super::AccountPlatform::TikTok)
         );
         assert_eq!(
             super::detect_cookies_platform(
-                ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n.google.com\tTRUE\t/\tTRUE\t0\tSAPISID\tabc\n"
+                ".youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n.google.com\tTRUE\t/\tTRUE\t0\tSAPISID\tabc\n",
+                None
             ),
-            Some(UploadPlatform::YouTube)
+            Some(super::AccountPlatform::YouTube)
         );
-        assert_eq!(super::detect_cookies_platform("просто текст"), None);
+        assert_eq!(
+            super::detect_cookies_platform(
+                ".google.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n",
+                Some(std::path::Path::new("gemini.google.com_cookies.txt"))
+            ),
+            Some(super::AccountPlatform::Gemini)
+        );
+        assert_eq!(
+            super::detect_cookies_platform("gemini.google.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n", None),
+            Some(super::AccountPlatform::Gemini)
+        );
+        assert_eq!(
+            super::detect_cookies_platform(
+                ".google.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n",
+                Some(std::path::Path::new("cookies.txt"))
+            ),
+            Some(super::AccountPlatform::Gemini)
+        );
+        assert_eq!(
+            super::detect_cookies_platform(
+                ".google.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n",
+                Some(std::path::Path::new("youtube_cookies.txt"))
+            ),
+            Some(super::AccountPlatform::YouTube)
+        );
+        assert_eq!(
+            super::detect_cookies_platform(
+                ".google.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n",
+                Some(std::path::Path::new("yt_cookies.txt"))
+            ),
+            Some(super::AccountPlatform::YouTube)
+        );
+        assert_eq!(
+            super::detect_cookies_platform(
+                ".google.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n",
+                Some(std::path::Path::new("gemini_cookies.txt"))
+            ),
+            Some(super::AccountPlatform::Gemini)
+        );
+        assert_eq!(super::detect_cookies_platform("просто текст", None), None);
+    }
+
+    #[test]
+    fn gemini_prompt_uses_preview_text_field() {
+        let mut settings = super::PublicationSettings::default();
+        assert!(super::gemini_preview_text(&settings).is_none());
+        settings.tiktok.enabled = true;
+        settings.tiktok.description = "Описание не должно попасть на превью".to_owned();
+        assert!(super::gemini_preview_text(&settings).is_none());
+        settings.preview_text = "  Текст для превью  ".to_owned();
+        assert_eq!(
+            super::gemini_preview_text(&settings).as_deref(),
+            Some("Текст для превью")
+        );
+        let prompt = super::gemini_preview_prompt("Текст\nдля превью");
+        assert!(prompt.contains("Сгенерируй красивое превью"));
+        assert!(prompt.contains("верни готовую картинку"));
+        assert!(prompt.contains("Добавь на превью текст: Текст для превью"));
+    }
+
+    #[test]
+    fn preview_text_keywords_come_from_first_enabled_platform_or_any_filled_one() {
+        let mut settings = super::PublicationSettings::default();
+        settings.tiktok.keywords = "Стример".to_owned();
+        settings.youtube.keywords = "Фильм".to_owned();
+        assert_eq!(
+            super::preview_text_keywords(&settings).as_deref(),
+            Some("Стример")
+        );
+
+        settings.youtube.enabled = true;
+        assert_eq!(
+            super::preview_text_keywords(&settings).as_deref(),
+            Some("Фильм")
+        );
+        settings.tiktok.enabled = true;
+        assert_eq!(
+            super::preview_text_keywords(&settings).as_deref(),
+            Some("Стример")
+        );
+        settings.tiktok.keywords.clear();
+        assert_eq!(
+            super::preview_text_keywords(&settings).as_deref(),
+            Some("Фильм")
+        );
+        settings.youtube.keywords.clear();
+        assert!(super::preview_text_keywords(&settings).is_none());
+    }
+
+    #[test]
+    fn generated_preview_text_is_trimmed_and_applied_to_shared_preview() {
+        let mut settings = super::PublicationSettings::default();
+        settings.tiktok.description = "Описание TikTok".to_owned();
+        super::apply_generated_text(
+            &mut settings,
+            super::GeneratedTextTarget::PreviewText,
+            "  Стример злится из-за доната  ",
+        );
+        assert_eq!(settings.preview_text, "Стример злится из-за доната");
+        assert!(!settings.preview_text.contains('#'));
+        assert_eq!(settings.tiktok.description, "Описание TikTok");
+
+        super::apply_generated_text(
+            &mut settings,
+            super::GeneratedTextTarget::Platform(UploadPlatform::YouTube),
+            "  Описание YouTube  ",
+        );
+        assert_eq!(settings.youtube.description, "Описание YouTube");
+        assert_eq!(settings.preview_text, "Стример злится из-за доната");
+    }
+
+    #[test]
+    fn preview_text_generation_uses_dedicated_script_without_hashtags() {
+        assert_eq!(
+            super::generated_text_script(super::GeneratedTextTarget::Platform(
+                UploadPlatform::TikTok
+            )),
+            "generate_description.py"
+        );
+        assert_eq!(
+            super::generated_text_script(super::GeneratedTextTarget::Platform(
+                UploadPlatform::YouTube
+            )),
+            "generate_description.py"
+        );
+        assert_eq!(
+            super::generated_text_script(super::GeneratedTextTarget::PreviewText),
+            "generate_preview_text.py"
+        );
+
+        let script = include_str!("../scripts/generate_preview_text.py");
+        assert!(script.contains("--subtitles-file"));
+        assert!(script.contains("--keywords"));
+        assert!(script.contains("--output"));
+        assert!(!script.contains("FALLBACK_HASHTAGS"));
+        assert!(!script.contains("_keyword_hashtags"));
+        assert!(!script.contains("#shorts"));
+        let path = super::transcription_script_path("generate_preview_text.py").unwrap();
+        assert!(path.is_file());
     }
 
     #[test]
@@ -10611,6 +12028,30 @@ mod tests {
         assert_eq!(escaped[0].name, "Аккаунт \"1\"");
         assert_eq!(escaped[0].cookies, "C:\\path\\file.txt");
         assert!(super::parse_publish_accounts("не json").is_empty());
+    }
+
+    #[test]
+    fn renames_account_keeping_id_and_cookies() {
+        let first = test_account(UploadPlatform::TikTok, 1);
+        let second = test_account(UploadPlatform::TikTok, 2);
+        let mut accounts = vec![first.clone(), second.clone()];
+
+        assert!(super::rename_publish_account_in_list(&mut accounts, &first.id, "   ").is_err());
+        assert!(
+            super::rename_publish_account_in_list(&mut accounts, &first.id, &second.name).is_err()
+        );
+        assert_eq!(
+            super::rename_publish_account_in_list(&mut accounts, &first.id, &first.name),
+            Ok(None)
+        );
+        assert_eq!(
+            super::rename_publish_account_in_list(&mut accounts, &first.id, "  Новое имя  "),
+            Ok(Some(first.name.clone()))
+        );
+        assert_eq!(accounts[0].id, first.id);
+        assert_eq!(accounts[0].cookies, first.cookies);
+        assert_eq!(accounts[0].name, "Новое имя");
+        assert_eq!(accounts[1], second);
     }
 
     #[test]
@@ -10639,6 +12080,126 @@ mod tests {
         assert_eq!(targets[2].platform, UploadPlatform::YouTube);
         assert_eq!(targets[2].account_name, "Аккаунт 1");
         assert_eq!(targets[3].account_name, "Аккаунт 2");
+    }
+
+    #[test]
+    fn gemini_accounts_are_not_video_publish_targets() {
+        let mut settings = super::PublicationSettings::default();
+        settings.enabled = true;
+        settings.gemini.enabled = true;
+        settings.gemini.accounts = vec![super::PublishAccount {
+            id: "gemini-1".to_owned(),
+            name: "Gemini".to_owned(),
+            cookies: "gemini-1.txt".to_owned(),
+        }];
+        assert!(settings.targets().is_empty());
+        assert!(super::gemini_preview_text(&settings).is_none());
+
+        assert_eq!(
+            super::accounts_list_path(super::AccountPlatform::Gemini),
+            super::accounts_json_directory().join("gemini.json")
+        );
+        assert_eq!(
+            super::accounts_list_path(super::AccountPlatform::TikTok),
+            super::accounts_json_directory().join("tiktok_accounts.json")
+        );
+        assert_eq!(
+            super::accounts_list_path(super::AccountPlatform::YouTube),
+            super::accounts_json_directory().join("youtube_accounts.json")
+        );
+    }
+
+    #[test]
+    fn gemini_preview_regeneration_requires_preview_text_and_selected_account() {
+        let dir = test_temp_dir("gemini_regenerate_ready");
+        let preview = dir.join("preview.png");
+        std::fs::write(&preview, b"png").unwrap();
+        let mut settings = super::PublicationSettings::default();
+        settings.gemini.enabled = true;
+        settings.gemini.accounts = vec![super::PublishAccount {
+            id: "gemini-1".to_owned(),
+            name: "Gemini".to_owned(),
+            cookies: "gemini-1.txt".to_owned(),
+        }];
+        settings.preview_text = "Надпись".to_owned();
+        assert!(!super::gemini_preview_regeneration_ready(&settings));
+
+        settings.preview = preview.to_string_lossy().into_owned();
+        assert!(super::gemini_preview_regeneration_ready(&settings));
+
+        settings.gemini.accounts.clear();
+        assert!(super::selected_gemini_account(&settings).is_none());
+        assert!(!super::gemini_preview_regeneration_ready(&settings));
+
+        settings.gemini.accounts = vec![super::PublishAccount {
+            id: "gemini-1".to_owned(),
+            name: "Gemini".to_owned(),
+            cookies: "gemini-1.txt".to_owned(),
+        }];
+        settings.gemini.enabled = false;
+        assert!(super::selected_gemini_account(&settings).is_none());
+        assert!(!super::gemini_preview_regeneration_ready(&settings));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gemini_account_selection_keeps_only_one_account() {
+        let first = super::PublishAccount {
+            id: "gemini-1".to_owned(),
+            name: "Первый".to_owned(),
+            cookies: "gemini-1.txt".to_owned(),
+        };
+        let second = super::PublishAccount {
+            id: "gemini-2".to_owned(),
+            name: "Второй".to_owned(),
+            cookies: "gemini-2.txt".to_owned(),
+        };
+        let mut selected = Vec::new();
+        super::update_account_selection(
+            super::AccountPlatform::Gemini,
+            &mut selected,
+            &first,
+            true,
+        );
+        super::update_account_selection(
+            super::AccountPlatform::Gemini,
+            &mut selected,
+            &second,
+            true,
+        );
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "gemini-2");
+        super::update_account_selection(
+            super::AccountPlatform::Gemini,
+            &mut selected,
+            &second,
+            false,
+        );
+        assert!(selected.is_empty());
+
+        let mut tiktok = Vec::new();
+        super::update_account_selection(super::AccountPlatform::TikTok, &mut tiktok, &first, true);
+        super::update_account_selection(super::AccountPlatform::TikTok, &mut tiktok, &second, true);
+        assert_eq!(tiktok.len(), 2);
+    }
+
+    #[test]
+    fn gemini_preview_payload_carries_preview_prompt_and_account_data_dir() {
+        let account = super::PublishAccount {
+            id: "gemini-2".to_owned(),
+            name: "Gemini 2".to_owned(),
+            cookies: "json/accounts/gemini/gemini-2.txt".to_owned(),
+        };
+        let preview = std::path::Path::new("preview.png");
+        let json = super::gemini_preview_payload(&account, preview, "Сделай красивое превью");
+        assert!(json.contains("\"cookies_path\""));
+        assert!(json.contains("gemini-2.txt"));
+        assert!(json.contains("\"preview_image\""));
+        assert!(json.contains("preview.png"));
+        assert!(json.contains("\"prompt\""));
+        assert!(json.contains("Сделай красивое превью"));
+        assert!(json.contains("\"data_dir\""));
+        assert!(json.contains("gemini-2"));
     }
 
     #[test]
