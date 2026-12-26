@@ -84,6 +84,7 @@ const COLOR_PICKER_GAP: f32 = 17.0;
 const COLOR_PICKER_HEIGHT: f32 = 160.0;
 const PUBLICATION_DESCRIPTION_LIMIT: usize = 1000;
 const PUBLICATION_KEYWORDS_LIMIT: usize = 120;
+const PREVIEW_TEXT_WORD_LIMIT: usize = 2;
 const PREVIEW_CANDIDATE_COUNT: usize = 10;
 const PREVIEW_CANDIDATE_WIDTH: u32 = 320;
 const BANNER_IMAGE_DISPLAY_SECS: f64 = 3.0;
@@ -946,7 +947,7 @@ struct App {
     /// Звук предпросмотра включён.
     preview_sound_on: bool,
     /// Процесс воспроизведения звука предпросмотра (ffplay).
-    preview_audio_child: Option<Child>,
+    preview_audio_child: Option<PreviewAudioProcess>,
     /// Скорость, с которой запущен текущий процесс звука.
     preview_audio_speed: f32,
     /// Сообщение об отсутствии ffplay уже показано (чтобы не повторять его).
@@ -2252,11 +2253,47 @@ impl App {
 
     /// Останавливает процесс звука предпросмотра.
     fn stop_preview_audio(&mut self) {
-        if let Some(mut child) = self.preview_audio_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(mut process) = self.preview_audio_child.take() {
+            let _ = process.child.kill();
+            let _ = process.child.wait();
+            if let Some(reader) = process.stderr_reader.take() {
+                let _ = reader.join();
+            }
         }
         self.preview_audio_speed = 0.0;
+    }
+
+    /// Проверяет завершившийся процесс ffplay: если он упал или вывел ошибку,
+    /// записывает причину в журнал, чтобы потеря звука не оставалась незамеченной.
+    fn poll_preview_audio(&mut self) {
+        let Some(process) = self.preview_audio_child.as_mut() else {
+            return;
+        };
+        match process.child.try_wait() {
+            Ok(Some(status)) => {
+                let Some(mut process) = self.preview_audio_child.take() else {
+                    return;
+                };
+                self.preview_audio_speed = 0.0;
+                let stderr_text = process
+                    .stderr_reader
+                    .take()
+                    .and_then(|reader| reader.join().ok())
+                    .unwrap_or_default();
+                if let Some(message) =
+                    format_preview_audio_exit_error(status.success(), &stderr_text)
+                {
+                    self.set_log_message(message);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.stop_preview_audio();
+                self.set_log_message(format!(
+                    "Ошибка контроля звука предпросмотра (ffplay): {error}"
+                ));
+            }
+        }
     }
 
     /// Запускает звук предпросмотра с позиции `start` (секунды исходника)
@@ -2289,28 +2326,24 @@ impl App {
         let speed = self.current_part().speed.clamp(1.0, 5.0) as f64;
         let mut command = hidden_command("ffplay");
         command
-            .args([
-                "-nodisp",
-                "-autoexit",
-                "-loglevel",
-                "error",
-                "-vn",
-                "-sn",
-                "-dn",
-            ])
-            .args(["-ss", &format!("{start:.3}")]);
-        if let Some(filter) = audio_tempo_filter(speed) {
-            command.args(["-af", &filter]);
-        }
-        command
-            .arg("-i")
-            .arg(&path)
+            .args(preview_audio_args(&path, start, speed))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Ok(child) = command.spawn() {
-            self.preview_audio_child = Some(child);
-            self.preview_audio_speed = speed as f32;
+            .stderr(Stdio::piped());
+        match command.spawn() {
+            Ok(mut child) => {
+                let stderr_reader = child.stderr.take().map(spawn_preview_audio_stderr_reader);
+                self.preview_audio_child = Some(PreviewAudioProcess {
+                    child,
+                    stderr_reader,
+                });
+                self.preview_audio_speed = speed as f32;
+            }
+            Err(error) => {
+                self.set_log_message(format!(
+                    "Не удалось запустить звук предпросмотра (ffplay): {error}"
+                ));
+            }
         }
     }
 
@@ -2454,6 +2487,7 @@ impl App {
     /// Продвигает предпросмотр во времени с учётом скорости и пропускает
     /// вырезанные фрагменты.
     fn advance_preview_playback(&mut self, ctx: &egui::Context) {
+        self.poll_preview_audio();
         let now = Instant::now();
         let dt = now
             .duration_since(self.preview_last_tick)
@@ -6239,14 +6273,51 @@ fn preview_text_keywords(publication: &PublicationSettings) -> Option<String> {
     None
 }
 
+/// Ограничивает текст для превью до 2 слов для отправки в Gemini или записи
+/// ответа Qwen.
+fn limit_preview_text_words(text: &str) -> String {
+    text.split_whitespace()
+        .take(PREVIEW_TEXT_WORD_LIMIT)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(|c| matches!(c, ',' | ';' | ':' | '—' | '-' | '–'))
+        .trim()
+        .to_owned()
+}
+
+/// Ограничивает текст в поле ввода «Текст для превью» до 2 слов, сохраняя
+/// пробел после первого слова, чтобы пользователь мог набрать второе.
+fn clamp_preview_text_input(text: &mut String) {
+    let mut words = 0usize;
+    let mut in_word = false;
+    let mut cutoff = None;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if in_word {
+                in_word = false;
+                if words >= PREVIEW_TEXT_WORD_LIMIT {
+                    cutoff = Some(idx);
+                    break;
+                }
+            }
+        } else if !in_word {
+            in_word = true;
+            words += 1;
+        }
+    }
+    if let Some(end) = cutoff {
+        text.truncate(end);
+    }
+}
+
 /// Надпись для превью из поля «Текст для превью». Если она пустая,
 /// догенерировать превью нельзя.
 fn gemini_preview_text(publication: &PublicationSettings) -> Option<String> {
-    let text = publication.preview_text.trim();
+    let text = limit_preview_text_words(&publication.preview_text);
     if text.is_empty() {
         None
     } else {
-        Some(text.to_owned())
+        Some(text)
     }
 }
 
@@ -6270,7 +6341,7 @@ fn gemini_preview_regeneration_ready(publication: &PublicationSettings) -> bool 
 /// Запрос к Gemini: просит красивое превью на основе прикреплённой картинки
 /// и добавляет в него текст из поля «Текст для превью».
 fn gemini_preview_prompt(description: &str) -> String {
-    let text = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = limit_preview_text_words(description);
     format!(
         "Сгенерируй красивое превью для этого видео на основе прикреплённого изображения и верни готовую картинку. Добавь на превью текст: {text}"
     )
@@ -7357,6 +7428,7 @@ fn draw_publication_preview_controls(
                     .desired_rows(2)
                     .desired_width(f32::INFINITY),
             );
+            clamp_preview_text_input(preview_text);
             ui.add_space(4.0);
             ui.add(
                 egui::TextEdit::singleline(preview_keywords)
@@ -8557,6 +8629,71 @@ fn decode_preview_rgba(
         ));
     }
     Ok(output.stdout)
+}
+
+/// Запущенный процесс ffplay и поток чтения его stderr для показа ошибок в журнале.
+struct PreviewAudioProcess {
+    child: Child,
+    stderr_reader: Option<thread::JoinHandle<String>>,
+}
+
+/// Аргументы запуска ffplay для звука предпросмотра (без ключа `-dn`, которого нет у ffplay).
+fn preview_audio_args(path: &Path, start: f64, speed: f64) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "-nodisp".into(),
+        "-autoexit".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-vn".into(),
+        "-sn".into(),
+        "-ss".into(),
+        format!("{start:.3}").into(),
+    ];
+    if let Some(filter) = audio_tempo_filter(speed) {
+        args.push("-af".into());
+        args.push(filter.into());
+    }
+    args.push("-i".into());
+    args.push(path.as_os_str().to_owned());
+    args
+}
+
+fn spawn_preview_audio_stderr_reader(
+    mut stderr: std::process::ChildStderr,
+) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut collected = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stderr.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    const MAX_BYTES: usize = 8192;
+                    let remaining = MAX_BYTES.saturating_sub(collected.len());
+                    if remaining > 0 {
+                        collected.extend_from_slice(&chunk[..read.min(remaining)]);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&collected).trim().to_owned()
+    })
+}
+
+/// Формирует текст ошибки ffplay для журнала. Проверяет также непустой stderr,
+/// так как ffplay может выйти с кодом 0 даже при ошибке открытия или фильтрации.
+fn format_preview_audio_exit_error(success: bool, stderr: &str) -> Option<String> {
+    let details = stderr.trim();
+    if !details.is_empty() {
+        Some(format!(
+            "Звук предпросмотра не запустился (ffplay): {}",
+            tail(details, 500)
+        ))
+    } else if !success {
+        Some("Звук предпросмотра не запустился (ffplay завершился с ошибкой).".to_owned())
+    } else {
+        None
+    }
 }
 
 /// ffplay (звук предпросмотра) найден в PATH; проверяется один раз за запуск.
@@ -10384,8 +10521,7 @@ fn apply_generated_description(
 
 /// Записывает сгенерированный текст в поле «Текст для превью».
 fn apply_generated_preview_text(publication: &mut PublicationSettings, text: &str) {
-    publication.preview_text = text
-        .trim()
+    publication.preview_text = limit_preview_text_words(text)
         .chars()
         .take(PUBLICATION_DESCRIPTION_LIMIT)
         .collect();
@@ -12262,12 +12398,12 @@ mod tests {
         settings.preview_text = "  Текст для превью  ".to_owned();
         assert_eq!(
             super::gemini_preview_text(&settings).as_deref(),
-            Some("Текст для превью")
+            Some("Текст для")
         );
         let prompt = super::gemini_preview_prompt("Текст\nдля превью");
         assert!(prompt.contains("Сгенерируй красивое превью"));
         assert!(prompt.contains("верни готовую картинку"));
-        assert!(prompt.contains("Добавь на превью текст: Текст для превью"));
+        assert!(prompt.contains("Добавь на превью текст: Текст для"));
     }
 
     #[test]
@@ -12379,13 +12515,10 @@ mod tests {
             super::GeneratedTextTarget::PreviewText,
             "  Текст для превью  ",
         ));
-        assert_eq!(
-            selected_parts[0].publication.preview_text,
-            "Текст для превью"
-        );
+        assert_eq!(selected_parts[0].publication.preview_text, "Текст для");
         assert_eq!(
             queue[1].settings.part_settings[0].publication.preview_text,
-            "Текст для превью"
+            "Текст для"
         );
         assert!(queue[0].settings.part_settings[1]
             .publication
@@ -12498,7 +12631,7 @@ mod tests {
             super::GeneratedTextTarget::PreviewText,
             "  Стример злится из-за доната  ",
         );
-        assert_eq!(settings.preview_text, "Стример злится из-за доната");
+        assert_eq!(settings.preview_text, "Стример злится");
         assert!(!settings.preview_text.contains('#'));
         assert_eq!(settings.tiktok.description, "Описание TikTok");
 
@@ -12508,7 +12641,58 @@ mod tests {
             "  Описание YouTube  ",
         );
         assert_eq!(settings.youtube.description, "Описание YouTube");
-        assert_eq!(settings.preview_text, "Стример злится из-за доната");
+        assert_eq!(settings.preview_text, "Стример злится");
+    }
+
+    #[test]
+    fn preview_text_input_and_gemini_are_limited_to_two_words() {
+        let mut input = "Слово1 ".to_owned();
+        super::clamp_preview_text_input(&mut input);
+        assert_eq!(input, "Слово1 ");
+
+        let mut input = "Слово1 Слово2".to_owned();
+        super::clamp_preview_text_input(&mut input);
+        assert_eq!(input, "Слово1 Слово2");
+
+        let mut input = "Слово1 Слово2 ".to_owned();
+        super::clamp_preview_text_input(&mut input);
+        assert_eq!(input, "Слово1 Слово2");
+
+        let mut input = "Один два три четыре".to_owned();
+        super::clamp_preview_text_input(&mut input);
+        assert_eq!(input, "Один два");
+
+        assert_eq!(
+            super::limit_preview_text_words("  Стример — в полном шоке  "),
+            "Стример"
+        );
+        assert_eq!(
+            super::limit_preview_text_words("  Бешеный   донат, срочно! "),
+            "Бешеный донат"
+        );
+    }
+
+    #[test]
+    fn ffplay_args_omit_dn_and_errors_are_formatted_for_log() {
+        let path = std::path::Path::new("C:/video/clip.mp4");
+        let args: Vec<String> = super::preview_audio_args(path, 12.5, 1.5)
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|arg| arg == "-dn"));
+        assert!(args.contains(&"-nodisp".to_owned()));
+        assert!(args.contains(&"-vn".to_owned()));
+        assert!(args.contains(&"-sn".to_owned()));
+        assert!(args.contains(&"-af".to_owned()));
+        assert_eq!(args.last().map(String::as_str), Some("C:/video/clip.mp4"));
+
+        assert_eq!(super::format_preview_audio_exit_error(true, ""), None);
+        assert!(
+            super::format_preview_audio_exit_error(true, "Audio device error")
+                .unwrap()
+                .contains("Audio device error")
+        );
+        assert!(super::format_preview_audio_exit_error(false, "").is_some());
     }
 
     #[test]

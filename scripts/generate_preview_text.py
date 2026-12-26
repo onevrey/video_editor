@@ -23,6 +23,7 @@ DEFAULT_GPU_LAYERS = 20
 GPU_LAYERS_ENV = "VIDEO_STUDIO_QWEN_GPU_LAYERS"
 MAX_SUBTITLES_CHARS = 3500
 MAX_PREVIEW_TEXT_CHARS = 120
+MAX_PREVIEW_TEXT_WORDS = 2
 FALLBACK_PREVIEW_TEXT = "Яркий момент"
 
 
@@ -132,8 +133,14 @@ def _strip_labels(line: str) -> str:
     return cleaned.strip()
 
 
+def limit_preview_words(text: str, max_words: int = MAX_PREVIEW_TEXT_WORDS) -> str:
+    """Оставляет не более `max_words` слов текста для превью."""
+    words = [word for word in re.split(r"\s+", text.strip()) if word]
+    return " ".join(words[:max_words]).rstrip(" ,;:—-–").strip()
+
+
 def normalize_generated_output(raw_text: str, keywords: str) -> str:
-    """Очищает ответ модели: одна строка короткого текста, без хештегов."""
+    """Очищает ответ модели: одна строка короткого текста, не более 2 слов, без хештегов."""
     text = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL | re.IGNORECASE)
     text = re.sub(r"<think>.*$", "", text, flags=re.DOTALL | re.IGNORECASE)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -157,9 +164,9 @@ def normalize_generated_output(raw_text: str, keywords: str) -> str:
         result = re.sub(r"\s{2,}", " ", line)
         break
 
-    result = result.strip("«»\"'` ")
+    result = limit_preview_words(result.strip("«»\"'` "))
     if not result:
-        result = keywords.strip() or FALLBACK_PREVIEW_TEXT
+        result = limit_preview_words(keywords) or FALLBACK_PREVIEW_TEXT
     result = re.sub(r"\s{2,}", " ", result).strip()
     if len(result) > MAX_PREVIEW_TEXT_CHARS:
         result = result[:MAX_PREVIEW_TEXT_CHARS].rstrip(" ,;:—-–")
@@ -174,10 +181,10 @@ def build_messages(subtitles: str, keywords: str) -> list[dict]:
     system_prompt = (
         "Ты помогаешь автору оформлять короткие вертикальные видео для TikTok и YouTube Shorts. "
         "Придумай короткий, живой и цепляющий текст для превью (обложки) ролика на русском языке "
-        "(2–6 слов) на основе субтитров ролика и ключевых слов (имени стримера, ютубера или названия фильма). "
-        "Пример: если стример злится из-за доната, текст для превью может быть «Стример злится из-за доната».\n"
+        "(максимум 2 слова) на основе субтитров ролика и ключевых слов (имени стримера, ютубера или названия фильма). "
+        "Пример: если стример злится из-за доната, текст для превью может быть «Злой стример» или «Бешеный донат».\n"
         "Правила:\n"
-        "1. Верни только одну строку — сам текст для превью, без кавычек и без слова «Превью:».\n"
+        "1. Верни только одну строку — сам текст для превью, строго не более 2 слов, без кавычек и без слова «Превью:».\n"
         "2. Не добавляй хештеги, знаки #, эмодзи и никаких пояснений."
     )
     user_prompt = (
