@@ -1320,11 +1320,30 @@ class GeminiAssistant:
         if (!img.complete || w < minSide || h < minSide) continue;
         const src = img.currentSrc || img.src || '';
         if (!src) continue;
-        if (!best || w * h >= best.w * best.h) best = {src, w, h};
+        const box = img.getBoundingClientRect();
+        if (!best || w * h >= best.w * best.h) {
+          best = {src, w, h, x: box.x, y: box.y, width: box.width, height: box.height};
+        }
       }
       return best;
     }
     """
+
+    # Кнопка «⋯» в углу картинки (появляется при наведении) и пункт «Скачать»
+    # в её меню.
+    IMAGE_MENU_BUTTON_SELECTORS = (
+        "button:has(mat-icon[fonticon='more_horiz'])",
+        "button:has(mat-icon[fonticon='more_vert'])",
+        "button:has(mat-icon[data-mat-icon-name='more_horiz'])",
+        "button:has(mat-icon[data-mat-icon-name='more_vert'])",
+    )
+    DOWNLOAD_MENU_ITEM_SELECTORS = (
+        "[role='menuitem']:has-text('Скачать')",
+        "button:has-text('Скачать')",
+        "[role='menuitem']:has-text('Download')",
+        "button:has-text('Download')",
+        "[data-test-id*='download' i]",
+    )
 
     DOWNLOAD_BUTTON_SELECTORS = (
         "button[data-test-id*='download' i]",
@@ -1365,8 +1384,64 @@ class GeminiAssistant:
                 return None
         return None
 
-    def _download_via_button(self, page, target: Path) -> bool:
-        """Нажимает кнопку «Скачать» у картинки ответа и сохраняет файл."""
+    def _download_via_image_menu(self, page, target: Path, rect: dict) -> bool:
+        """Наводит мышь на картинку, открывает «⋯» → «Скачать» и сохраняет файл."""
+        try:
+            center_x = rect["x"] + rect["width"] / 2
+            center_y = rect["y"] + rect["height"] / 2
+            page.mouse.move(center_x, center_y)
+            page.wait_for_timeout(500)
+        except Exception:  # noqa: BLE001
+            return False
+        left, top = rect["x"] - 4, rect["y"] - 4
+        right, bottom = left + rect["width"] + 8, top + rect["height"] + 8
+        candidates = []
+        for selector in self.IMAGE_MENU_BUTTON_SELECTORS:
+            try:
+                locator = page.locator(selector)
+                for index in range(min(locator.count(), 12)):
+                    button = locator.nth(index)
+                    if not button.is_visible():
+                        continue
+                    box = button.bounding_box()
+                    if not box:
+                        continue
+                    # Кнопка должна лежать внутри картинки.
+                    if left <= box["x"] and box["x"] + box["width"] <= right and (
+                        top <= box["y"] and box["y"] + box["height"] <= bottom
+                    ):
+                        candidates.append((box["x"], button))
+            except Exception:  # noqa: BLE001
+                continue
+        # Самая правая кнопка в картинке — «⋯» (слева от неё «Изменить»).
+        for _x, button in sorted(candidates, key=lambda item: -item[0]):
+            try:
+                button.click(timeout=3000)
+                page.wait_for_timeout(500)
+            except Exception:  # noqa: BLE001
+                continue
+            for selector in self.DOWNLOAD_MENU_ITEM_SELECTORS:
+                try:
+                    item = self._first_visible(page.locator(selector), 6)
+                    if item is None:
+                        continue
+                    with page.expect_download(timeout=30_000) as info:
+                        item.click(timeout=3000)
+                    info.value.save_as(str(target))
+                    if target.is_file() and target.stat().st_size > 0:
+                        return True
+                except Exception:  # noqa: BLE001
+                    continue
+            try:
+                page.keyboard.press("Escape")
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+    def _download_via_button(self, page, target: Path, rect: dict | None = None) -> bool:
+        """Скачивает картинку ответа кнопкой «Скачать» и сохраняет файл."""
+        if rect and self._download_via_image_menu(page, target, rect):
+            return True
         try:
             page.mouse.move(700, 450)
         except Exception:  # noqa: BLE001
@@ -1457,7 +1532,12 @@ class GeminiAssistant:
         if found is None:
             _log("[!] Gemini не вернул картинку за отведённое время — превью не заменено.")
             return False
-        saved = self._download_via_button(page, target)
+        # Положение картинки могло измениться (прокрутка): берём свежее.
+        found = self._find_result_image(page) or found
+        rect = None
+        if all(key in found for key in ("x", "y", "width", "height")):
+            rect = {key: found[key] for key in ("x", "y", "width", "height")}
+        saved = self._download_via_button(page, target, rect)
         if not saved:
             _log("[i] Кнопка скачивания не сработала — скачиваю картинку напрямую.")
             saved = self._download_via_fetch(page, found["src"], target)
