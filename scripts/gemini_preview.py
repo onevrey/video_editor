@@ -1293,6 +1293,11 @@ class GeminiAssistant:
             _log("[OK] Запрос с превью отправлен в Gemini.")
             try:
                 self.image_saved = self.download_result(page)
+                if self.image_saved:
+                    try:
+                        self.delete_conversation(page)
+                    except Exception as error:  # noqa: BLE001
+                        _log(f"[!] Ошибка при удалении диалога Gemini: {error}")
             except Exception as error:  # noqa: BLE001
                 _log(f"[!] Ошибка при скачивании картинки Gemini: {error}")
         except GeminiError:
@@ -1470,6 +1475,96 @@ class GeminiAssistant:
         _log("[OK] Итоговая картинка Gemini скачана и стала превью.")
         return True
 
+    CONVERSATION_MENU_SELECTORS = (
+        "button[data-test-id='actions-menu-button']",
+        "button[aria-label*='меню' i]",
+        "button[aria-label*='menu' i]",
+        "button[aria-label*='ещё' i]",
+        "button[aria-label*='more' i]",
+    )
+    DELETE_MENU_ITEM_SELECTORS = (
+        "[data-test-id='delete-button']",
+        "button[role='menuitem']:has-text('Удалить')",
+        "[role='menuitem']:has-text('Удалить')",
+        "button:has-text('Удалить')",
+        "[role='menuitem']:has-text('Delete')",
+        "button:has-text('Delete')",
+    )
+    DELETE_CONFIRM_SELECTORS = (
+        "mat-dialog-container [data-test-id='confirm-button']",
+        "mat-dialog-container button:has-text('Удалить')",
+        "[role='dialog'] button:has-text('Удалить')",
+        "mat-dialog-container button:has-text('Delete')",
+        "[role='dialog'] button:has-text('Delete')",
+    )
+
+    def _click_first(self, page, selectors, scope=None) -> bool:
+        root = scope if scope is not None else page
+        for selector in selectors:
+            try:
+                target = self._first_visible(root.locator(selector), 6)
+                if target is not None:
+                    target.click(timeout=4000, force=True)
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
+
+    def delete_conversation(self, page) -> bool:
+        """Удаляет текущий диалог в Gemini, чтобы не копились чаты приложения.
+
+        Удаляется только диалог, адрес которого содержит идентификатор чата
+        (/app/<id>) и который есть в списке слева; иначе ничего не трогаем.
+        """
+        try:
+            match = re.search(r"/app/([A-Za-z0-9_-]{6,})", page.url or "")
+        except Exception:  # noqa: BLE001
+            return False
+        if not match:
+            _log("[i] Диалог Gemini не удалён: не найден идентификатор чата в адресе.")
+            return False
+        chat_id = match.group(1)
+        try:
+            entry = page.locator(f"a[href*='{chat_id}']").first
+            entry.wait_for(state="attached", timeout=8000)
+            entry.hover(timeout=3000, force=True)
+            container = entry.locator(
+                "xpath=ancestor::*[contains(@class,'conversation')][1]"
+            )
+            if container.count() == 0:
+                container = entry.locator("xpath=..")
+            container.hover(timeout=3000, force=True)
+        except Exception:  # noqa: BLE001
+            _log("[i] Диалог Gemini не удалён: его нет в списке слева.")
+            return False
+        if not self._click_first(page, self.CONVERSATION_MENU_SELECTORS, container):
+            _log("[i] Диалог Gemini не удалён: не найдено меню диалога.")
+            return False
+        try:
+            page.wait_for_timeout(500)
+        except Exception:  # noqa: BLE001
+            pass
+        if not self._click_first(page, self.DELETE_MENU_ITEM_SELECTORS):
+            _log("[i] Диалог Gemini не удалён: в меню нет пункта «Удалить».")
+            return False
+        try:
+            page.wait_for_timeout(700)
+        except Exception:  # noqa: BLE001
+            pass
+        self._click_first(page, self.DELETE_CONFIRM_SELECTORS)
+        # Ждём, пока диалог пропадёт из списка слева.
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            try:
+                if page.locator(f"a[href*='{chat_id}']").count() == 0:
+                    _log("[OK] Диалог Gemini удалён.")
+                    return True
+                page.wait_for_timeout(400)
+            except Exception:  # noqa: BLE001
+                return False
+        _log("[!] Не удалось подтвердить удаление диалога Gemini.")
+        return False
+
     def keep_open(self) -> None:
         """Держит окно открытым, пока пользователь сам его не закроет."""
         deadline = time.time() + 24 * 60 * 60
@@ -1536,7 +1631,7 @@ def run_request(payload: dict) -> int:
     try:
         assistant.send(preview_path.resolve(), prompt)
         if assistant.image_saved:
-            _log("[i] Картинка сохранена — закрываю браузер Gemini.")
+            _log("[i] Картинка сохранена, диалог обработан — закрываю браузер Gemini.")
         else:
             # Картинку скачать не удалось: окно остаётся открытым, чтобы её
             # можно было сохранить вручную, пока пользователь его не закроет.
