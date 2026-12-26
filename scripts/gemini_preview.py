@@ -49,6 +49,19 @@ LOGIN_LINK_SELECTORS = (
     'a[href*="accounts.google.com/AccountChooser"]',
 )
 
+# Через сколько секунд после открытия Gemini страница перезагружается: при
+# первом открытии кнопка входа часто не успевает прогрузиться, и Gemini
+# остаётся «разлогиненным», хотя cookies в порядке.
+FIRST_LOAD_RELOAD_DELAY_SECS = 4.0
+# Сколько секунд ждём готовую картинку в ответе Gemini.
+IMAGE_RESULT_TIMEOUT_SECS = 240.0
+# Картинка считается готовой, если её адрес не менялся столько секунд.
+IMAGE_RESULT_STABLE_SECS = 3.0
+# Строка, по которой приложение узнаёт, что итоговая картинка сохранена.
+IMAGE_SAVED_MARKER = "GEMINI_IMAGE_SAVED:"
+# Минимальный размер стороны картинки-ответа (отсекаем иконки и аватары).
+MIN_RESULT_IMAGE_SIDE = 256
+
 COOKIE_DOMAIN_HINTS = (
     "google.com",
     "googleusercontent.com",
@@ -320,7 +333,9 @@ class GeminiAssistant:
         browser: str = "chrome",
         cookies: list[dict] | None = None,
         cookies_path: Path | None = None,
+        output_path: Path | None = None,
     ):
+        self.output_path = output_path
         self.data_dir = data_dir
         self.profile_dir = data_dir / "chrome-profile"
         self.logs_dir = logs_dir
@@ -671,6 +686,14 @@ class GeminiAssistant:
             "в окне Gemini и повторите догенерацию превью."
         )
 
+    def _reload_after_first_load(self, page) -> None:
+        try:
+            page.wait_for_timeout(int(FIRST_LOAD_RELOAD_DELAY_SECS * 1000))
+            page.reload(wait_until="domcontentloaded", timeout=90_000)
+            _log("[i] Страница Gemini перезагружена после первого открытия.")
+        except Exception as error:  # noqa: BLE001
+            _log(f"[!] Не удалось перезагрузить страницу Gemini: {error}")
+
     def _open_gemini(self):
         attempts = 3 if self.cookies else 1
         page = None
@@ -689,6 +712,10 @@ class GeminiAssistant:
                     )
                     continue
                 raise GeminiError(f"Не удалось открыть Gemini: {error}") from error
+
+            # Кнопка входа при первом открытии часто не грузится: через пару
+            # секунд перезагружаем страницу и только потом работаем с ней.
+            self._reload_after_first_load(page)
 
             # При удачном входе поле запроса появляется почти сразу. Если
             # Google перебросил на страницу входа или оставил незалогиненную
@@ -1189,12 +1216,184 @@ class GeminiAssistant:
             self._send_prompt(page, prompt_input)
             self._save_refreshed_cookies()
             _log("[OK] Запрос с превью отправлен в Gemini.")
+            try:
+                self.download_result(page)
+            except Exception as error:  # noqa: BLE001
+                _log(f"[!] Ошибка при скачивании картинки Gemini: {error}")
         except GeminiError:
             self._save_debug(page, "error")
             raise
         except Exception as error:
             self._save_debug(page, "error")
             raise GeminiError(f"Ошибка при работе с Gemini: {error}") from error
+
+    # Картинки ответа Gemini: всё, что лежит вне сообщения пользователя и
+    # вложений. Возвращает адрес и размеры самой большой подходящей картинки.
+    _FIND_RESULT_IMAGE_JS = """
+    (minSide) => {
+      const skip = 'user-query, .user-query, uploader-file-preview, .attachment-preview-wrapper, '
+        + '.text-input-field, input-area-v2, .input-area-container';
+      let best = null;
+      for (const img of document.querySelectorAll('img')) {
+        if (img.closest(skip)) continue;
+        const w = img.naturalWidth, h = img.naturalHeight;
+        if (!img.complete || w < minSide || h < minSide) continue;
+        const src = img.currentSrc || img.src || '';
+        if (!src) continue;
+        if (!best || w * h >= best.w * best.h) best = {src, w, h};
+      }
+      return best;
+    }
+    """
+
+    DOWNLOAD_BUTTON_SELECTORS = (
+        "button[data-test-id*='download' i]",
+        "[data-test-id*='download' i] button",
+        "button[aria-label*='Скачать' i]",
+        "button[aria-label*='Download' i]",
+    )
+
+    def _find_result_image(self, page):
+        try:
+            return page.evaluate(self._FIND_RESULT_IMAGE_JS, MIN_RESULT_IMAGE_SIDE)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _wait_result_image(self, page, timeout: float):
+        """Ждёт готовую картинку в ответе: адрес не меняется IMAGE_RESULT_STABLE_SECS."""
+        deadline = time.time() + timeout
+        last_src = None
+        stable_since = 0.0
+        while time.time() < deadline:
+            try:
+                if page.is_closed():
+                    return None
+            except Exception:  # noqa: BLE001
+                return None
+            found = self._find_result_image(page)
+            src = found["src"] if found else None
+            if src is None:
+                last_src = None
+            elif src != last_src:
+                last_src = src
+                stable_since = time.time()
+            elif time.time() - stable_since >= IMAGE_RESULT_STABLE_SECS:
+                return found
+            try:
+                page.wait_for_timeout(1000)
+            except Exception:  # noqa: BLE001
+                return None
+        return None
+
+    def _download_via_button(self, page, target: Path) -> bool:
+        """Нажимает кнопку «Скачать» у картинки ответа и сохраняет файл."""
+        try:
+            page.mouse.move(700, 450)
+        except Exception:  # noqa: BLE001
+            pass
+        for selector in self.DOWNLOAD_BUTTON_SELECTORS:
+            try:
+                locator = page.locator(selector)
+                count = min(locator.count(), 6)
+            except Exception:  # noqa: BLE001
+                continue
+            # Берём последние кнопки: они относятся к последнему ответу.
+            for index in range(count - 1, -1, -1):
+                button = locator.nth(index)
+                try:
+                    button.scroll_into_view_if_needed(timeout=2000)
+                    button.hover(timeout=2000)
+                    with page.expect_download(timeout=30_000) as info:
+                        button.click(timeout=3000, force=True)
+                    info.value.save_as(str(target))
+                    if target.is_file() and target.stat().st_size > 0:
+                        return True
+                except Exception:  # noqa: BLE001
+                    continue
+        return False
+
+    def _download_via_fetch(self, page, src: str, target: Path) -> bool:
+        """Запасной способ: скачивает картинку из страницы тем же сеансом."""
+        import base64
+
+        try:
+            encoded = page.evaluate(
+                """async (src) => {
+                  const response = await fetch(src);
+                  if (!response.ok) return null;
+                  const blob = await response.blob();
+                  return await new Promise((resolve) => {
+                    const reader = new FileReader();
+                    reader.onloadend = () => resolve(String(reader.result).split(',')[1] || null);
+                    reader.readAsDataURL(blob);
+                  });
+                }""",
+                src,
+            )
+        except Exception:  # noqa: BLE001
+            return False
+        if not encoded:
+            return False
+        try:
+            target.write_bytes(base64.b64decode(encoded))
+        except Exception:  # noqa: BLE001
+            return False
+        return target.is_file() and target.stat().st_size > 0
+
+    def _download_via_screenshot(self, page, target: Path) -> bool:
+        """Последний запасной способ: скриншот самой картинки."""
+        try:
+            handle = page.evaluate_handle(
+                """(minSide) => {
+                  const skip = 'user-query, .user-query, uploader-file-preview, '
+                    + '.attachment-preview-wrapper, .text-input-field';
+                  let best = null, area = 0;
+                  for (const img of document.querySelectorAll('img')) {
+                    if (img.closest(skip)) continue;
+                    if (img.naturalWidth < minSide || img.naturalHeight < minSide) continue;
+                    const a = img.naturalWidth * img.naturalHeight;
+                    if (a >= area) { best = img; area = a; }
+                  }
+                  return best;
+                }""",
+                MIN_RESULT_IMAGE_SIDE,
+            )
+            element = handle.as_element()
+            if element is None:
+                return False
+            element.screenshot(path=str(target))
+        except Exception:  # noqa: BLE001
+            return False
+        return target.is_file() and target.stat().st_size > 0
+
+    def download_result(self, page) -> bool:
+        """Ждёт итоговую картинку Gemini и сохраняет её в self.output_path."""
+        if self.output_path is None:
+            return False
+        target = self.output_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _log("[i] Жду итоговую картинку от Gemini…")
+        found = self._wait_result_image(page, IMAGE_RESULT_TIMEOUT_SECS)
+        if found is None:
+            _log("[!] Gemini не вернул картинку за отведённое время — превью не заменено.")
+            return False
+        saved = self._download_via_button(page, target)
+        if not saved:
+            _log("[i] Кнопка скачивания не сработала — скачиваю картинку напрямую.")
+            saved = self._download_via_fetch(page, found["src"], target)
+        if not saved:
+            _log("[i] Прямое скачивание не удалось — делаю снимок картинки.")
+            saved = self._download_via_screenshot(page, target)
+        if not saved:
+            _log("[!] Не удалось сохранить картинку Gemini — превью не заменено.")
+            try:
+                target.unlink()
+            except OSError:
+                pass
+            return False
+        print(f"{IMAGE_SAVED_MARKER}{target}", flush=True)
+        _log("[OK] Итоговая картинка Gemini скачана и стала превью.")
+        return True
 
     def keep_open(self) -> None:
         """Держит окно открытым, пока пользователь сам его не закроет."""
@@ -1245,6 +1444,8 @@ def run_request(payload: dict) -> int:
         )
         return 1
 
+    raw_output = str(payload.get("output_image") or "").strip()
+    output_path = Path(raw_output) if raw_output else None
     data_dir = Path(payload.get("data_dir") or default_data_dir())
     logs_dir = Path(payload.get("logs_dir") or default_logs_dir())
     _log(f"[i] Открываю Gemini под выбранным аккаунтом, cookies: {len(cookies)}")
@@ -1255,6 +1456,7 @@ def run_request(payload: dict) -> int:
         browser=detect_browser(),
         cookies=cookies,
         cookies_path=Path(raw_cookies),
+        output_path=output_path,
     )
     try:
         assistant.send(preview_path.resolve(), prompt)

@@ -1068,6 +1068,13 @@ enum WorkerMessage {
         part_slot: usize,
         result: Result<PathBuf, String>,
     },
+    /// Gemini вернул итоговую картинку, и она скачана: она становится превью.
+    GeminiPreviewReady {
+        item_id: u64,
+        /// Стабильный номер нарезки (`PartSettings::slot`), для которой шёл запрос.
+        part_slot: usize,
+        path: PathBuf,
+    },
     /// Локальная модель нашла заставки и рекламные вставки: кандидаты по
     /// субтитрам подтверждены кадрами, плюс проверены участки без текста.
     IntroReady {
@@ -1512,6 +1519,15 @@ impl App {
             return;
         };
         let prompt = gemini_preview_prompt(&preview_text);
+        let Some(item_id) = self
+            .queue
+            .get(self.selected_video_index())
+            .map(|item| item.id)
+        else {
+            return;
+        };
+        let part_slot = self.current_part().slot;
+        let output_image = new_gemini_preview_path();
         self.preview_menu_open = false;
         let script = match uploaders::prepare("gemini") {
             Ok(script) => script,
@@ -1528,7 +1544,14 @@ impl App {
         let tx = self.sender.clone();
         let repaint = self.egui_ctx.clone();
         thread::spawn(move || {
-            match run_gemini_preview_request(&python, &script, &account, &preview, &prompt, &tx) {
+            let request = GeminiPreviewRequest {
+                item_id,
+                part_slot,
+                output_image,
+            };
+            match run_gemini_preview_request(
+                &python, &script, &account, &preview, &prompt, &request, &tx,
+            ) {
                 Ok(()) => log(
                     &tx,
                     format!("Gemini: окно аккаунта {} закрыто.", account.name),
@@ -3030,6 +3053,33 @@ impl App {
                                 "Не удалось сгенерировать {subject}: {error}"
                             ));
                         }
+                    }
+                }
+                WorkerMessage::GeminiPreviewReady {
+                    item_id,
+                    part_slot,
+                    path,
+                } => {
+                    let preview_path = path.to_string_lossy().into_owned();
+                    let selected_id = self
+                        .queue
+                        .get(self.selected_video_index())
+                        .map(|item| item.id);
+                    let applied = store_generated_preview(
+                        &mut self.queue,
+                        selected_id,
+                        &mut self.part_settings,
+                        item_id,
+                        part_slot,
+                        &preview_path,
+                    );
+                    if applied {
+                        self.set_log_message(format!(
+                            "Превью заменено картинкой Gemini: {}",
+                            path.display()
+                        ));
+                    } else {
+                        remove_generated_preview(&preview_path);
                     }
                 }
                 WorkerMessage::PreviewImageReady {
@@ -11058,8 +11108,48 @@ fn run_telegram_send(
     }
 }
 
+/// Для какой нарезки идёт догенерация превью через Gemini и куда сохранить
+/// итоговую картинку.
+struct GeminiPreviewRequest {
+    item_id: u64,
+    part_slot: usize,
+    output_image: PathBuf,
+}
+
+/// Уникальный путь для картинки Gemini в папке сгенерированных превью
+/// (временная папка приложения), чтобы она удалялась вместе с остальными.
+fn new_gemini_preview_path() -> PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or_default();
+    previews_directory().join(format!(
+        "preview-gemini-{}-{}.png",
+        std::process::id(),
+        stamp
+    ))
+}
+
+/// Строка вывода помощника Gemini, которой он сообщает путь к скачанной картинке.
+const GEMINI_IMAGE_SAVED_MARKER: &str = "GEMINI_IMAGE_SAVED:";
+
+/// Путь к картинке из строки-сигнала помощника Gemini.
+fn parse_gemini_image_marker(line: &str) -> Option<PathBuf> {
+    let path = line.trim().strip_prefix(GEMINI_IMAGE_SAVED_MARKER)?.trim();
+    if path.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path))
+    }
+}
+
 /// Собирает JSON-задание для встроенного помощника Gemini.
-fn gemini_preview_payload(account: &PublishAccount, preview: &Path, prompt: &str) -> String {
+fn gemini_preview_payload(
+    account: &PublishAccount,
+    preview: &Path,
+    prompt: &str,
+    output_image: &Path,
+) -> String {
     let mut fields = vec![
         format!("\"cookies_path\": {}", json_string(&account.cookies)),
         format!(
@@ -11067,6 +11157,10 @@ fn gemini_preview_payload(account: &PublishAccount, preview: &Path, prompt: &str
             json_string(&preview.to_string_lossy())
         ),
         format!("\"prompt\": {}", json_string(prompt)),
+        format!(
+            "\"output_image\": {}",
+            json_string(&output_image.to_string_lossy())
+        ),
         format!(
             "\"logs_dir\": {}",
             json_string(&project_root_directory().join("logs").to_string_lossy())
@@ -11089,9 +11183,14 @@ fn run_gemini_preview_request(
     account: &PublishAccount,
     preview: &Path,
     prompt: &str,
+    request: &GeminiPreviewRequest,
     tx: &Sender<WorkerMessage>,
 ) -> Result<(), String> {
-    let payload = gemini_preview_payload(account, preview, prompt);
+    if let Some(parent) = request.output_image.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("не удалось создать папку превью: {error}"))?;
+    }
+    let payload = gemini_preview_payload(account, preview, prompt, &request.output_image);
     let mut command = hidden_command(python.to_string_lossy().as_ref());
     command
         .env("VIDEO_STUDIO_INTERNAL", "1")
@@ -11128,10 +11227,20 @@ fn run_gemini_preview_request(
         .take()
         .ok_or_else(|| "не удалось читать ошибки Gemini".to_owned())?;
     let log_tx = tx.clone();
+    let item_id = request.item_id;
+    let part_slot = request.part_slot;
     let stdout_thread = thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             let line = line.trim();
-            if !line.is_empty() {
+            if let Some(path) = parse_gemini_image_marker(line) {
+                if path.is_file() {
+                    let _ = log_tx.send(WorkerMessage::GeminiPreviewReady {
+                        item_id,
+                        part_slot,
+                        path,
+                    });
+                }
+            } else if !line.is_empty() {
                 log(&log_tx, line.to_owned());
             }
         }
@@ -12907,7 +13016,11 @@ mod tests {
             cookies: "json/accounts/gemini/gemini-2.txt".to_owned(),
         };
         let preview = std::path::Path::new("preview.png");
-        let json = super::gemini_preview_payload(&account, preview, "Сделай красивое превью");
+        let output = std::path::Path::new("temp/previews/preview-gemini-1.png");
+        let json =
+            super::gemini_preview_payload(&account, preview, "Сделай красивое превью", output);
+        assert!(json.contains("\"output_image\""));
+        assert!(json.contains("preview-gemini-1.png"));
         assert!(json.contains("\"cookies_path\""));
         assert!(json.contains("gemini-2.txt"));
         assert!(json.contains("\"preview_image\""));
@@ -12916,6 +13029,22 @@ mod tests {
         assert!(json.contains("Сделай красивое превью"));
         assert!(json.contains("\"data_dir\""));
         assert!(json.contains("gemini-2"));
+    }
+
+    #[test]
+    fn gemini_image_marker_is_parsed() {
+        assert_eq!(
+            super::parse_gemini_image_marker("GEMINI_IMAGE_SAVED: temp/previews/a.png "),
+            Some(std::path::PathBuf::from("temp/previews/a.png"))
+        );
+        assert_eq!(
+            super::parse_gemini_image_marker("GEMINI_IMAGE_SAVED:  "),
+            None
+        );
+        assert_eq!(
+            super::parse_gemini_image_marker("[OK] запрос отправлен"),
+            None
+        );
     }
 
     #[test]
