@@ -349,6 +349,8 @@ class GeminiAssistant:
         output_path: Path | None = None,
     ):
         self.output_path = output_path
+        # Итоговая картинка скачана: окно после этого закрывается само.
+        self.image_saved = False
         self.data_dir = data_dir
         self.profile_dir = data_dir / "chrome-profile"
         self.logs_dir = logs_dir
@@ -1290,7 +1292,7 @@ class GeminiAssistant:
             self._save_refreshed_cookies()
             _log("[OK] Запрос с превью отправлен в Gemini.")
             try:
-                self.download_result(page)
+                self.image_saved = self.download_result(page)
             except Exception as error:  # noqa: BLE001
                 _log(f"[!] Ошибка при скачивании картинки Gemini: {error}")
         except GeminiError:
@@ -1533,7 +1535,12 @@ def run_request(payload: dict) -> int:
     )
     try:
         assistant.send(preview_path.resolve(), prompt)
-        assistant.keep_open()
+        if assistant.image_saved:
+            _log("[i] Картинка сохранена — закрываю браузер Gemini.")
+        else:
+            # Картинку скачать не удалось: окно остаётся открытым, чтобы её
+            # можно было сохранить вручную, пока пользователь его не закроет.
+            assistant.keep_open()
     except AuthError as error:
         print(str(error), file=sys.stderr, flush=True)
         return 2
