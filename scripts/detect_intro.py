@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Поиск заставок (вступлений) и рекламы ролика через локальную Qwen3-VL-4B.
+"""Поиск заставок (вступлений) и рекламы ролика через локальную Qwen3.5-9B.
 
 Сначала модель получает субтитры (TSV: номер, начало_сек, конец_сек, текст) и
 ищет заставки и рекламные вставки по репликам. Каждый найденный по субтитрам
 отрезок-кандидат затем проверяется по кадрам (по одному кадру с каждой секунды),
 чтобы обычный разговор или приветствие не вырезались вслепую. Дополнительно
 ищутся участки, где более 5 секунд подряд нет текста: из каждого такого участка
-тоже извлекается по одному кадру с каждой секунды. Каждый кадр Qwen3-VL оценивает
+тоже извлекается по одному кадру с каждой секунды. Каждый кадр Qwen3.5 оценивает
 отдельным запросом «да/нет» (заставка, титры или реклама); участок вырезается,
 только если «да» набралось минимум на двух кадрах подряд.
 
@@ -29,8 +29,13 @@ import tempfile
 from pathlib import Path
 
 DEFAULT_MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
-DEFAULT_MODEL_NAME = "Qwen3-VL-4B-Instruct-Q4_K_M.gguf"
-DEFAULT_MMPROJ_NAME = "mmproj-Qwen3-VL-4B-F16.gguf"
+DEFAULT_MODEL_NAME = "Qwen3.5-9B-Q4_K_M.gguf"
+DEFAULT_MMPROJ_NAME = "mmproj-F16.gguf"
+# На 6 ГБ видеопамяти 9B-модель целиком не помещается: по умолчанию на GPU
+# выгружается часть слоёв, остальные считает CPU. Можно переопределить
+# переменной окружения VIDEO_STUDIO_QWEN_GPU_LAYERS (-1 — все слои, 0 — CPU).
+DEFAULT_GPU_LAYERS = 20
+GPU_LAYERS_ENV = "VIDEO_STUDIO_QWEN_GPU_LAYERS"
 QWEN_CONTEXT_SIZE = 16384
 # Слова склеиваются во фразы: новая фраза начинается после паузы длиннее
 # PHRASE_PAUSE_SECS или когда в текущей уже PHRASE_MAX_WORDS слов.
@@ -53,17 +58,21 @@ FRAME_STEP_SECS = 1
 
 
 def locate_qwen_files(models_dir: Path) -> tuple[Path, Path]:
-    """Находит основную модель Qwen3-VL и mmproj в папке models."""
+    """Находит основную модель Qwen3.5 и mmproj в папке models."""
     if not models_dir.is_dir():
         raise FileNotFoundError(f"Папка моделей не найдена: {models_dir}")
 
     model_path = models_dir / DEFAULT_MODEL_NAME
     if not model_path.is_file():
-        candidates = sorted(
-            path
-            for path in models_dir.glob("*Qwen3-VL*.gguf")
-            if "mmproj" not in path.name.lower()
-        )
+        candidates: list[Path] = []
+        seen: set[str] = set()
+        for pattern in ("*Qwen3.5*.gguf", "*Qwen3*.gguf"):
+            for path in sorted(models_dir.glob(pattern)):
+                key = path.name.lower()
+                if not path.is_file() or "mmproj" in key or key in seen:
+                    continue
+                seen.add(key)
+                candidates.append(path)
         if not candidates:
             raise FileNotFoundError(
                 f"Не найден файл модели {DEFAULT_MODEL_NAME} в {models_dir}"
@@ -72,7 +81,19 @@ def locate_qwen_files(models_dir: Path) -> tuple[Path, Path]:
 
     mmproj_path = models_dir / DEFAULT_MMPROJ_NAME
     if not mmproj_path.is_file():
-        candidates = sorted(models_dir.glob("*mmproj*Qwen3-VL*.gguf"))
+        candidates = []
+        seen = set()
+        for pattern in (
+            "*mmproj*Qwen3.5*.gguf",
+            "*mmproj*Qwen3*.gguf",
+            "*mmproj*.gguf",
+        ):
+            for path in sorted(models_dir.glob(pattern)):
+                key = path.name.lower()
+                if not path.is_file() or key in seen:
+                    continue
+                seen.add(key)
+                candidates.append(path)
         if not candidates:
             raise FileNotFoundError(
                 f"Не найден mmproj-файл {DEFAULT_MMPROJ_NAME} в {models_dir}"
@@ -80,6 +101,35 @@ def locate_qwen_files(models_dir: Path) -> tuple[Path, Path]:
         mmproj_path = candidates[0]
 
     return model_path, mmproj_path
+
+
+def _configured_gpu_layers() -> int:
+    raw = os.environ.get(GPU_LAYERS_ENV, "").strip()
+    if not raw:
+        return DEFAULT_GPU_LAYERS
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_GPU_LAYERS
+    return max(-1, value)
+
+
+def _supports_gpu_offload() -> bool:
+    try:
+        from llama_cpp import llama_cpp as llama_backend
+
+        return bool(llama_backend.llama_supports_gpu_offload())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _offload_attempts() -> list[int]:
+    layers = _configured_gpu_layers()
+    attempts: list[int] = []
+    if layers != 0 and _supports_gpu_offload():
+        attempts.append(layers)
+    attempts.append(0)
+    return attempts
 
 
 def parse_cues(path: Path) -> list[tuple[int, float, float, str]]:
@@ -383,7 +433,7 @@ DEFINITIONS = (
 
 
 def build_frame_messages(frame_path: Path, candidate: bool = False) -> list[dict]:
-    """Промпт для Qwen3-VL: один кадр и вопрос «да/нет»."""
+    """Промпт для Qwen3.5: один кадр и вопрос «да/нет»."""
     if candidate:
         system_prompt = (
             "Ты — монтажёр коротких вертикальных видео для TikTok и YouTube Shorts. "
@@ -732,13 +782,24 @@ def detect_intro(
 
     try:
         last_error: Exception | None = None
-        for use_gpu, gpu_layers in ((True, -1), (False, 0)):
+
+        class NoThinkMTMDChatHandler(MTMDChatHandler):
+            """Передаёт шаблону Qwen3.5 enable_thinking=False."""
+
+            def __call__(self, **kwargs):
+                kwargs.setdefault("enable_thinking", False)
+                return super().__call__(**kwargs)
+
+        for gpu_layers in _offload_attempts():
             llm = None
+            use_gpu = gpu_layers != 0
             try:
-                chat_handler = MTMDChatHandler(
+                chat_handler = NoThinkMTMDChatHandler(
                     clip_model_path=str(mmproj_path),
                     verbose=False,
-                    use_gpu=use_gpu,
+                    # Проектор остаётся на CPU: так видеопамять 6-ГБ карты
+                    # достаётся слоям языковой модели.
+                    use_gpu=False,
                 )
                 llm = Llama(
                     model_path=str(model_path),
@@ -790,7 +851,7 @@ def detect_intro(
                     except Exception:  # noqa: BLE001
                         pass
 
-        raise RuntimeError(f"Не удалось выполнить запрос к Qwen3-VL-4B: {last_error}")
+        raise RuntimeError(f"Не удалось выполнить запрос к Qwen3.5-9B: {last_error}")
     finally:
         if temp_dir_obj is not None:
             temp_dir_obj.cleanup()
@@ -799,7 +860,7 @@ def detect_intro(
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Find intro and ad timecodes via local Qwen3-VL-4B: subtitle "
+            "Find intro and ad timecodes via local Qwen3.5-9B: subtitle "
             "candidates are verified by frames, and frames from no-text gaps "
             "longer than 5 seconds are checked as well."
         )
@@ -829,7 +890,7 @@ def main() -> int:
         "--models-dir",
         type=Path,
         default=DEFAULT_MODELS_DIR,
-        help="Directory containing Qwen3-VL-4B GGUF and mmproj files",
+        help="Directory containing Qwen3.5-9B GGUF and mmproj files",
     )
     parser.add_argument(
         "--output",

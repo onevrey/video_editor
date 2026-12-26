@@ -239,6 +239,8 @@ struct PublicationSettings {
     preview: String,
     /// Надпись на превью, которую Gemini добавляет к картинке.
     preview_text: String,
+    /// Ключевые слова для генерации надписи на превью (отдельно от площадок).
+    preview_keywords: String,
     /// Фон превью: как заполняется вертикальный кадр, если картинка
     /// горизонтальная. Работает так же, как фон видео в «Обработке».
     preview_background: BackgroundMode,
@@ -256,6 +258,7 @@ impl Default for PublicationSettings {
             mode: PublishMode::Parser,
             preview: String::new(),
             preview_text: String::new(),
+            preview_keywords: String::new(),
             preview_background: BackgroundMode::Blur,
             tiktok: PlatformPublication::default(),
             youtube: PlatformPublication::default(),
@@ -940,6 +943,12 @@ struct App {
     preview_stream_epoch: Arc<AtomicU64>,
     preview_stream_generation: u64,
     preview_decoder_child: Option<Child>,
+    /// Звук предпросмотра включён.
+    preview_sound_on: bool,
+    /// Процесс воспроизведения звука предпросмотра (ffplay).
+    preview_audio_child: Option<Child>,
+    /// Скорость, с которой запущен текущий процесс звука.
+    preview_audio_speed: f32,
     preview_frame_dimensions: Option<(usize, usize)>,
     preview_last_stream_started_at: Instant,
     preview_last_tick: Instant,
@@ -1043,7 +1052,8 @@ enum WorkerMessage {
     DescriptionReady {
         request_id: u64,
         item_id: u64,
-        part_index: usize,
+        /// Стабильный номер нарезки (`PartSettings::slot`), для которой шёл запрос.
+        part_slot: usize,
         target: GeneratedTextTarget,
         result: Result<String, String>,
     },
@@ -1051,7 +1061,8 @@ enum WorkerMessage {
     PreviewImageReady {
         request_id: u64,
         item_id: u64,
-        part_index: usize,
+        /// Стабильный номер нарезки (`PartSettings::slot`), для которой шёл запрос.
+        part_slot: usize,
         result: Result<PathBuf, String>,
     },
     /// Локальная модель нашла заставки и рекламные вставки: кандидаты по
@@ -1197,6 +1208,9 @@ impl App {
             preview_stream_epoch: Arc::new(AtomicU64::new(0)),
             preview_stream_generation: 0,
             preview_decoder_child: None,
+            preview_sound_on: true,
+            preview_audio_child: None,
+            preview_audio_speed: 0.0,
             preview_frame_dimensions: None,
             preview_last_stream_started_at: Instant::now(),
             preview_last_tick: Instant::now(),
@@ -1316,6 +1330,15 @@ impl App {
         self.preview_generating = false;
     }
 
+    /// Отменяет ожидание результата генерации текста: ответ прежнего запроса
+    /// будет проигнорирован по номеру запроса, а кнопки снова станут активны.
+    fn cancel_text_generation(&mut self) {
+        if self.description_generating.is_some() {
+            self.description_request_id = self.description_request_id.wrapping_add(1);
+            self.description_generating = None;
+        }
+    }
+
     fn sync_preview_image_texture(&mut self, ctx: &egui::Context) {
         let target = self.current_publication_preview_path();
         if self.preview_image_path == target {
@@ -1429,6 +1452,7 @@ impl App {
         let Some(part) = self.part_settings.get(part_index).cloned() else {
             return;
         };
+        let part_slot = part.slot;
         let segments_total = self.segments_total.max(self.parts).max(part.slot + 1);
         let cuts = self.cuts.clone();
 
@@ -1437,7 +1461,7 @@ impl App {
         self.preview_generating = true;
         self.preview_menu_open = false;
         self.set_log_message(
-            "Генерирую превью: беру 10 случайных кадров из выбранной нарезки исходного видео, Qwen3-VL выбирает лучший…".to_owned(),
+            "Генерирую превью: беру 10 случайных кадров из выбранной нарезки исходного видео, Qwen3.5-9B выбирает лучший…".to_owned(),
         );
         let tx = self.sender.clone();
         let repaint = self.egui_ctx.clone();
@@ -1446,7 +1470,7 @@ impl App {
             let _ = tx.send(WorkerMessage::PreviewImageReady {
                 request_id,
                 item_id,
-                part_index,
+                part_slot,
                 result,
             });
             repaint.request_repaint();
@@ -1676,6 +1700,8 @@ impl App {
             return;
         }
         self.sync_current_video_settings();
+        self.cancel_text_generation();
+        self.cancel_preview_generation();
         self.cancel_intro_detection();
         self.selected_video = index;
         self.load_video_settings(index);
@@ -1737,6 +1763,8 @@ impl App {
         if index == self.selected_part {
             return;
         }
+        self.cancel_text_generation();
+        self.cancel_preview_generation();
         let old_banner = self.current_part().banner_path.trim().to_owned();
         self.selected_part = index;
         self.preview_menu_open = false;
@@ -1916,9 +1944,8 @@ impl App {
         if let Some(path) = selected {
             match kind {
                 "video" => {
-                    if self.preview_generating {
-                        self.cancel_preview_generation();
-                    }
+                    self.cancel_text_generation();
+                    self.cancel_preview_generation();
                     let index = self.selected_video_index();
                     self.queue[index].path = path.to_string_lossy().into_owned();
                     self.queue[index].status = QueueStatus::Idle;
@@ -2207,7 +2234,7 @@ impl App {
         }
     }
 
-    /// Останавливает фоновый декодер кадров предпросмотра.
+    /// Останавливает фоновый декодер кадров предпросмотра и звук.
     fn stop_preview_video_stream(&mut self) {
         self.preview_stream_epoch.fetch_add(1, Ordering::Relaxed);
         // Кадры старого потока не должны приниматься как кадры нового.
@@ -2216,7 +2243,63 @@ impl App {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.stop_preview_audio();
         self.pending_seek_target = None;
+    }
+
+    /// Останавливает процесс звука предпросмотра.
+    fn stop_preview_audio(&mut self) {
+        if let Some(mut child) = self.preview_audio_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.preview_audio_speed = 0.0;
+    }
+
+    /// Запускает звук предпросмотра с позиции `start` (секунды исходника)
+    /// отдельным процессом ffplay синхронно с потоком кадров. Если звук выключен,
+    /// предпросмотр на паузе или идёт перетаскивание шкалы, звук не играет.
+    fn restart_preview_audio(&mut self, start: f64) {
+        self.stop_preview_audio();
+        if !self.preview_sound_on || !self.preview_playing || self.timeline_dragging {
+            return;
+        }
+        let Some(path) = self.selected_video_file().filter(|path| path.is_file()) else {
+            return;
+        };
+        let Some(total) = self.video_duration_secs.filter(|total| *total > 0.0) else {
+            return;
+        };
+        let start = start.clamp(0.0, total);
+        if start >= total - 0.02 {
+            return;
+        }
+        let speed = self.current_part().speed.clamp(1.0, 5.0) as f64;
+        let mut command = hidden_command("ffplay");
+        command
+            .args([
+                "-nodisp",
+                "-autoexit",
+                "-loglevel",
+                "error",
+                "-vn",
+                "-sn",
+                "-dn",
+            ])
+            .args(["-ss", &format!("{start:.3}")]);
+        if let Some(filter) = audio_tempo_filter(speed) {
+            command.args(["-af", &filter]);
+        }
+        command
+            .arg("-i")
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Ok(child) = command.spawn() {
+            self.preview_audio_child = Some(child);
+            self.preview_audio_speed = speed as f32;
+        }
     }
 
     fn selected_video_file(&self) -> Option<PathBuf> {
@@ -2231,6 +2314,7 @@ impl App {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.stop_preview_audio();
         self.pending_seek_target = None;
         let Some((width, height)) = self.preview_frame_dimensions else {
             return;
@@ -2330,6 +2414,7 @@ impl App {
                 repaint.request_repaint();
             }
         });
+        self.restart_preview_audio(start);
     }
 
     /// Ставит предпросмотр на указанное время исходника и при необходимости
@@ -2384,7 +2469,10 @@ impl App {
             return;
         }
         if self.preview_playing && !self.timeline_dragging {
-            let speed = self.current_part().speed.clamp(1.0, 5.0) as f64;
+            let speed_value = self.current_part().speed.clamp(1.0, 5.0);
+            let speed = speed_value as f64;
+            let audio_speed_changed = self.preview_audio_child.is_some()
+                && (self.preview_audio_speed - speed_value).abs() > 0.001;
             let effective = effective_duration(total, &self.cuts);
             if effective > 0.05 {
                 let mut time = self.preview_time_secs + dt * speed;
@@ -2415,6 +2503,8 @@ impl App {
                     .store(time.to_bits(), Ordering::Relaxed);
                 if let Some(start) = restart_stream {
                     self.start_preview_video_stream(start);
+                } else if audio_speed_changed {
+                    self.restart_preview_audio(time);
                 }
             }
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -2587,6 +2677,11 @@ impl App {
         let part_index = self
             .selected_part
             .min(self.part_settings.len().saturating_sub(1));
+        let part_slot = self
+            .part_settings
+            .get(part_index)
+            .map(|settings| settings.slot)
+            .unwrap_or(part_index);
         let keywords = self
             .part_settings
             .get(part_index)
@@ -2628,11 +2723,11 @@ impl App {
         self.description_generating = Some(target);
         match target {
             GeneratedTextTarget::Platform(platform) => self.set_log_message(format!(
-                "Генерирую описание для {} через Qwen3-VL…",
+                "Генерирую описание для {} через Qwen3.5-9B…",
                 platform.label()
             )),
             GeneratedTextTarget::PreviewText => {
-                self.set_log_message("Генерирую текст для превью через Qwen3-VL…".to_owned())
+                self.set_log_message("Генерирую текст для превью через Qwen3.5-9B…".to_owned())
             }
         }
         let tx = self.sender.clone();
@@ -2642,7 +2737,7 @@ impl App {
             let _ = tx.send(WorkerMessage::DescriptionReady {
                 request_id,
                 item_id,
-                part_index,
+                part_slot,
                 target,
                 result,
             });
@@ -2840,7 +2935,7 @@ impl App {
                 WorkerMessage::DescriptionReady {
                     request_id,
                     item_id,
-                    part_index,
+                    part_slot,
                     target,
                     result,
                 } => {
@@ -2851,35 +2946,32 @@ impl App {
                     match result {
                         Ok(generated) => {
                             let char_count = generated.chars().count();
-                            if self
+                            let selected_id = self
                                 .queue
                                 .get(self.selected_video_index())
-                                .map(|item| item.id == item_id)
-                                .unwrap_or(false)
-                            {
-                                if let Some(part) = self.part_settings.get_mut(part_index) {
-                                    apply_generated_text(&mut part.publication, target, &generated);
-                                }
-                            }
-                            if let Some(item) =
-                                self.queue.iter_mut().find(|item| item.id == item_id)
-                            {
-                                if let Some(part) = item.settings.part_settings.get_mut(part_index)
-                                {
-                                    apply_generated_text(&mut part.publication, target, &generated);
-                                }
-                            }
-                            match target {
-                                GeneratedTextTarget::Platform(platform) => {
-                                    self.set_log_message(format!(
-                                        "Описание для {} сгенерировано ({char_count} симв.).",
-                                        platform.label()
-                                    ));
-                                }
-                                GeneratedTextTarget::PreviewText => {
-                                    self.set_log_message(format!(
-                                        "Текст для превью сгенерирован ({char_count} симв.)."
-                                    ));
+                                .map(|item| item.id);
+                            let applied = store_generated_text(
+                                &mut self.queue,
+                                selected_id,
+                                &mut self.part_settings,
+                                item_id,
+                                part_slot,
+                                target,
+                                &generated,
+                            );
+                            if applied {
+                                match target {
+                                    GeneratedTextTarget::Platform(platform) => {
+                                        self.set_log_message(format!(
+                                            "Описание для {} сгенерировано ({char_count} симв.).",
+                                            platform.label()
+                                        ));
+                                    }
+                                    GeneratedTextTarget::PreviewText => {
+                                        self.set_log_message(format!(
+                                            "Текст для превью сгенерирован ({char_count} симв.)."
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -2897,7 +2989,7 @@ impl App {
                 WorkerMessage::PreviewImageReady {
                     request_id,
                     item_id,
-                    part_index,
+                    part_slot,
                     result,
                 } => {
                     if request_id != self.preview_request_id {
@@ -2910,27 +3002,23 @@ impl App {
                     match result {
                         Ok(path) => {
                             let preview_path = path.to_string_lossy().into_owned();
-                            if self
+                            let selected_id = self
                                 .queue
                                 .get(self.selected_video_index())
-                                .map(|item| item.id == item_id)
-                                .unwrap_or(false)
-                            {
-                                if let Some(part) = self.part_settings.get_mut(part_index) {
-                                    remove_generated_preview(&part.publication.preview);
-                                    part.publication.preview = preview_path.clone();
-                                }
+                                .map(|item| item.id);
+                            let applied = store_generated_preview(
+                                &mut self.queue,
+                                selected_id,
+                                &mut self.part_settings,
+                                item_id,
+                                part_slot,
+                                &preview_path,
+                            );
+                            if applied {
+                                self.set_log_message(format!("Превью готово: {}", path.display()));
+                            } else {
+                                remove_generated_preview(&preview_path);
                             }
-                            if let Some(item) =
-                                self.queue.iter_mut().find(|item| item.id == item_id)
-                            {
-                                if let Some(part) = item.settings.part_settings.get_mut(part_index)
-                                {
-                                    remove_generated_preview(&part.publication.preview);
-                                    part.publication.preview = preview_path;
-                                }
-                            }
-                            self.set_log_message(format!("Превью готово: {}", path.display()));
                         }
                         Err(error) => {
                             self.set_log_message(format!(
@@ -3340,9 +3428,8 @@ impl App {
             true,
         );
         if video_path_changed {
-            if self.preview_generating {
-                self.cancel_preview_generation();
-            }
+            self.cancel_text_generation();
+            self.cancel_preview_generation();
             // Вырезанные фрагменты относятся к прежнему файлу.
             self.reset_cuts_for_new_source();
             let index = self.selected_video_index();
@@ -3545,6 +3632,7 @@ impl App {
                 ui,
                 &publication.preview,
                 &mut publication.preview_text,
+                &mut publication.preview_keywords,
                 preview_menu_open,
                 preview_generating,
                 source_available,
@@ -4419,11 +4507,14 @@ impl App {
             self.select_part(index);
         }
         if add_part {
+            self.cancel_text_generation();
+            self.cancel_preview_generation();
             self.parts = (self.parts + 1).clamp(1, MAX_PARTS);
             self.sync_part_settings();
             self.reset_slots();
             self.select_part(self.parts - 1);
             self.zalipalka_built = None;
+            self.sync_current_video_settings();
         }
         if self.parts > 1 {
             ui.horizontal(|ui| {
@@ -4448,6 +4539,7 @@ impl App {
                 .selected_part
                 .min(self.part_settings.len().saturating_sub(1));
             if self.parts > 1 && index < self.part_settings.len() {
+                self.cancel_text_generation();
                 let removed = self.part_settings.remove(index);
                 remove_generated_preview(&removed.publication.preview);
                 self.parts = self.parts.saturating_sub(1);
@@ -4459,6 +4551,7 @@ impl App {
                 self.selected_part = self.selected_part.min(self.parts.saturating_sub(1));
                 self.reload_selected_banner_preview();
                 self.zalipalka_built = None;
+                self.sync_current_video_settings();
             }
         }
     }
@@ -4779,6 +4872,11 @@ impl App {
             self.preview_last_tick = Instant::now();
             self.preview_playhead
                 .store(self.preview_time_secs.to_bits(), Ordering::Relaxed);
+            if self.preview_playing {
+                self.restart_preview_audio(self.preview_time_secs);
+            } else {
+                self.stop_preview_audio();
+            }
         }
     }
 
@@ -4917,6 +5015,9 @@ impl App {
             self.select_video(index);
         }
         if add_item && self.queue.len() < MAX_QUEUE_ITEMS {
+            self.cancel_text_generation();
+            self.cancel_preview_generation();
+            self.cancel_intro_detection();
             self.sync_current_video_settings();
             self.queue.push(QueueItem::default());
             let index = self.queue.len() - 1;
@@ -4930,6 +5031,7 @@ impl App {
             ));
         }
         if remove_item {
+            self.cancel_text_generation();
             self.cancel_preview_generation();
             self.cancel_intro_detection();
             self.preview_menu_open = false;
@@ -4964,10 +5066,12 @@ impl App {
         let restore_mode = self.restore_mode;
         let current_time = self.preview_time_secs;
         let playing = self.preview_playing;
+        let sound_on = self.preview_sound_on;
 
         let mut cut_clicked = false;
         let mut restore_clicked = false;
         let mut pause_clicked = false;
+        let mut sound_clicked = false;
         let mut scrub_target: Option<f64> = None;
         let mut scrub_immediate = false;
         let mut drag_started = false;
@@ -5193,8 +5297,9 @@ impl App {
         let cut_width = 82.0;
         let restore_width = 82.0;
         let pause_width = 56.0;
+        let sound_width = 44.0;
         let row_spacing = ui.spacing().item_spacing.x;
-        let row_width = cut_width + restore_width + pause_width + row_spacing * 2.0;
+        let row_width = cut_width + restore_width + pause_width + sound_width + row_spacing * 3.0;
         ui.horizontal(|ui| {
             ui.add_space(((ui.available_width() - row_width) * 0.5).max(0.0));
             let cut_button = egui::Button::new(
@@ -5237,6 +5342,14 @@ impl App {
                 .inner;
             if pause_clicked_now {
                 pause_clicked = true;
+            }
+            let sound_clicked_now = ui
+                .add_enabled_ui(total.is_some(), |ui| {
+                    draw_sound_button(ui, sound_on, total.is_some())
+                })
+                .inner;
+            if sound_clicked_now {
+                sound_clicked = true;
             }
             // Масштаб шкалы: «−» «×N» «+» у правого края, как в видеоредакторах.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5282,6 +5395,7 @@ impl App {
 
         if drag_started {
             self.timeline_dragging = true;
+            self.stop_preview_audio();
         }
         if drag_stopped {
             self.timeline_dragging = false;
@@ -5289,6 +5403,9 @@ impl App {
         }
         if let Some(time) = scrub_target {
             self.set_preview_time(time, scrub_immediate);
+        }
+        if drag_stopped && self.preview_playing && self.pending_seek_target.is_none() {
+            self.restart_preview_audio(self.preview_time_secs);
         }
         if let Some(index) = restore_index {
             self.restore_cut(index);
@@ -5313,11 +5430,27 @@ impl App {
             self.preview_last_tick = Instant::now();
             self.preview_playhead
                 .store(self.preview_time_secs.to_bits(), Ordering::Relaxed);
+            if self.preview_playing {
+                self.restart_preview_audio(self.preview_time_secs);
+            } else {
+                self.stop_preview_audio();
+            }
+        }
+        if sound_clicked {
+            self.preview_sound_on = !self.preview_sound_on;
+            if self.preview_sound_on {
+                if self.preview_playing && !self.timeline_dragging {
+                    self.restart_preview_audio(self.preview_time_secs);
+                }
+            } else {
+                self.stop_preview_audio();
+            }
         }
         if cut_clicked {
             if let Some(total) = total {
                 self.restore_mode = false;
                 self.preview_playing = false;
+                self.stop_preview_audio();
                 self.preview_playhead
                     .store(self.preview_time_secs.to_bits(), Ordering::Relaxed);
                 self.preview_last_tick = Instant::now();
@@ -5481,7 +5614,7 @@ impl App {
             .filter(|value| value.is_finite() && *value > 0.0)
             .unwrap_or(0.0);
         self.set_log_message(
-            "Qwen3-VL ищет заставку и рекламу: проверяет субтитры и кадры…".to_owned(),
+            "Qwen3.5-9B ищет заставку и рекламу: проверяет субтитры и кадры…".to_owned(),
         );
         let tx = self.sender.clone();
         let repaint = self.egui_ctx.clone();
@@ -6066,11 +6199,16 @@ fn selected_preview_path(publication: &PublicationSettings) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// Ключевые слова для генерации текста превью: сначала берём первую
+/// Ключевые слова для генерации текста превью: сначала берём отдельное
+/// поле «Ключевые слова» под текстом превью, а если оно пустое — первую
 /// включённую площадку (TikTok, затем YouTube Shorts) с заполненными
-/// ключевыми словами, а если таких нет — первые заполненные ключевые слова.
+/// ключевыми словами, затем первые заполненные ключевые слова площадки.
 /// Пустой результат допустим: Qwen сгенерирует текст по одним субтитрам.
 fn preview_text_keywords(publication: &PublicationSettings) -> Option<String> {
+    let own = publication.preview_keywords.trim();
+    if !own.is_empty() {
+        return Some(own.to_owned());
+    }
     for platform in [&publication.tiktok, &publication.youtube] {
         if !platform.enabled {
             continue;
@@ -6736,6 +6874,103 @@ fn draw_play_pause_button(ui: &mut egui::Ui, paused: bool, enabled: bool) -> boo
     enabled && response.clicked()
 }
 
+/// Фильтр `atempo` для ffplay под скорость предпросмотра (1–5×). `atempo`
+/// принимает не больше 2× за один фильтр, поэтому большие скорости собираются
+/// цепочкой. Для обычной скорости фильтр не нужен.
+fn audio_tempo_filter(speed: f64) -> Option<String> {
+    let mut remaining = speed.clamp(1.0, 5.0);
+    if (remaining - 1.0).abs() < 0.001 {
+        return None;
+    }
+    let mut filters = Vec::new();
+    while remaining > 2.0 + 1e-9 {
+        filters.push("atempo=2.0".to_owned());
+        remaining /= 2.0;
+    }
+    if (remaining - 1.0).abs() > 0.001 {
+        filters.push(format!("atempo={remaining:.4}"));
+    }
+    (!filters.is_empty()).then(|| filters.join(","))
+}
+
+/// Кнопка звука рядом с паузой: динамик с волнами или перечёркнутый динамик.
+/// Возвращает true, если по ней кликнули.
+fn draw_sound_button(ui: &mut egui::Ui, sound_on: bool, enabled: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(44.0, 36.0), egui::Sense::click());
+    let fill = if !enabled {
+        PANEL_LIGHT
+    } else if response.hovered() {
+        Color32::from_rgb(138, 118, 255)
+    } else {
+        ACCENT
+    };
+    let icon_color = if enabled {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(120, 126, 140)
+    };
+    ui.painter().rect_filled(rect, 9.0, fill);
+    let center = rect.center();
+    let body = egui::Rect::from_min_size(
+        egui::pos2(center.x - 11.0, center.y - 3.0),
+        Vec2::new(4.5, 6.0),
+    );
+    ui.painter().rect_filled(body, 1.0, icon_color);
+    let cone = vec![
+        egui::pos2(center.x - 7.0, center.y - 3.0),
+        egui::pos2(center.x - 2.0, center.y - 8.0),
+        egui::pos2(center.x - 2.0, center.y + 8.0),
+        egui::pos2(center.x - 7.0, center.y + 3.0),
+    ];
+    ui.painter()
+        .add(egui::Shape::convex_polygon(cone, icon_color, Stroke::NONE));
+    if sound_on {
+        for radius in [5.0_f32, 9.0_f32] {
+            let mut points = Vec::new();
+            for step in 0..=12 {
+                let angle = -0.9 + 1.8 * step as f32 / 12.0;
+                points.push(egui::pos2(
+                    center.x - 1.0 + radius * angle.cos(),
+                    center.y + radius * angle.sin(),
+                ));
+            }
+            ui.painter()
+                .add(egui::Shape::line(points, Stroke::new(1.8_f32, icon_color)));
+        }
+    } else {
+        let x_center = center.x + 3.5;
+        ui.painter().line_segment(
+            [
+                egui::pos2(x_center - 4.0, center.y - 4.0),
+                egui::pos2(x_center + 4.0, center.y + 4.0),
+            ],
+            Stroke::new(2.0_f32, icon_color),
+        );
+        ui.painter().line_segment(
+            [
+                egui::pos2(x_center - 4.0, center.y + 4.0),
+                egui::pos2(x_center + 4.0, center.y - 4.0),
+            ],
+            Stroke::new(2.0_f32, icon_color),
+        );
+    }
+    let response = response.on_hover_cursor(if enabled {
+        egui::CursorIcon::PointingHand
+    } else {
+        egui::CursorIcon::Default
+    });
+    let response = if enabled {
+        response.on_hover_text(if sound_on {
+            "Выключить звук"
+        } else {
+            "Включить звук"
+        })
+    } else {
+        response
+    };
+    enabled && response.clicked()
+}
+
 fn section_title(ui: &mut egui::Ui, number: &str, title: &str, subtitle: &str) {
     ui.horizontal(|ui| {
         if !number.is_empty() {
@@ -7013,6 +7248,7 @@ fn draw_publication_preview_controls(
     ui: &mut egui::Ui,
     preview: &str,
     preview_text: &mut String,
+    preview_keywords: &mut String,
     menu_open: bool,
     generating: bool,
     source_available: bool,
@@ -7103,6 +7339,14 @@ fn draw_publication_preview_controls(
                     .hint_text(RichText::new("Надпись на превью…").color(INPUT_HINT))
                     .text_color(INPUT_TEXT)
                     .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(4.0);
+            ui.add(
+                egui::TextEdit::singleline(preview_keywords)
+                    .char_limit(PUBLICATION_KEYWORDS_LIMIT)
+                    .hint_text(RichText::new("Ввести ключевые слова...").color(INPUT_HINT))
+                    .text_color(INPUT_TEXT)
                     .desired_width(f32::INFINITY),
             );
             ui.add_space(4.0);
@@ -7591,7 +7835,7 @@ fn extract_preview_full_frame(input: &Path, timestamp: f64, output: &Path) -> Re
     Ok(())
 }
 
-/// Запускает Python-скрипт с Qwen3-VL для выбора лучшего из подготовленных
+/// Запускает Python-скрипт с Qwen3.5-9B для выбора лучшего из подготовленных
 /// кадров. Возвращает индекс кадра с нуля; при нераспознанном номере берёт
 /// первый кадр.
 fn run_qwen_preview_selection(
@@ -7687,7 +7931,7 @@ fn compose_cover(
 }
 
 /// Генерирует превью локально: 10 случайных кадров из открытой нарезки
-/// исходного видео, выбор лучшего через Qwen3-VL, затем сборка вертикального
+/// исходного видео, выбор лучшего через Qwen3.5-9B, затем сборка вертикального
 /// превью без пользовательских надписей.
 fn generate_qwen_preview(
     input: &Path,
@@ -7781,7 +8025,7 @@ fn generate_qwen_preview(
         log(
             tx,
             format!(
-                "Превью: подготовлено кадров — {}, Qwen3-VL выбирает лучший…",
+                "Превью: подготовлено кадров — {}, Qwen3.5-9B выбирает лучший…",
                 frames.len()
             ),
         );
@@ -10139,6 +10383,82 @@ fn apply_generated_text(
     }
 }
 
+/// Записывает сгенерированный текст только в ту нарезку, для которой он был
+/// запрошен: ищем ролик по `item_id`, а нарезку — по стабильному `slot`, а не
+/// по позиции в списке (позиции меняются при удалении нарезок и роликов).
+/// Если этот ролик сейчас открыт в интерфейсе, обновляем и видимую копию.
+/// Возвращает `true`, если результат нашёл своего адресата.
+fn store_generated_text(
+    queue: &mut [QueueItem],
+    selected_item_id: Option<u64>,
+    selected_parts: &mut [PartSettings],
+    item_id: u64,
+    part_slot: usize,
+    target: GeneratedTextTarget,
+    text: &str,
+) -> bool {
+    let mut applied = false;
+    if selected_item_id == Some(item_id) {
+        if let Some(part) = selected_parts
+            .iter_mut()
+            .find(|part| part.slot == part_slot)
+        {
+            apply_generated_text(&mut part.publication, target, text);
+            applied = true;
+        }
+    }
+    if let Some(item) = queue.iter_mut().find(|item| item.id == item_id) {
+        if let Some(part) = item
+            .settings
+            .part_settings
+            .iter_mut()
+            .find(|part| part.slot == part_slot)
+        {
+            apply_generated_text(&mut part.publication, target, text);
+            applied = true;
+        }
+    }
+    applied
+}
+
+/// Записывает путь сгенерированного превью только в ту нарезку, для которой
+/// был запрос (ролик по `item_id`, нарезка по стабильному `slot`). Старое
+/// сгенерированное приложение превью этой нарезки удаляется. Если ролик открыт,
+/// обновляется и видимая копия. Возвращает `true`, если адресат найден.
+fn store_generated_preview(
+    queue: &mut [QueueItem],
+    selected_item_id: Option<u64>,
+    selected_parts: &mut [PartSettings],
+    item_id: u64,
+    part_slot: usize,
+    preview_path: &str,
+) -> bool {
+    let mut applied = false;
+    if selected_item_id == Some(item_id) {
+        if let Some(part) = selected_parts
+            .iter_mut()
+            .find(|part| part.slot == part_slot)
+        {
+            remove_generated_preview(&part.publication.preview);
+            part.publication.preview = preview_path.to_owned();
+            applied = true;
+        }
+    }
+    if let Some(item) = queue.iter_mut().find(|item| item.id == item_id) {
+        if let Some(part) = item
+            .settings
+            .part_settings
+            .iter_mut()
+            .find(|part| part.slot == part_slot)
+        {
+            remove_generated_preview(&part.publication.preview);
+            part.publication.preview = preview_path.to_owned();
+            applied = true;
+        }
+    }
+    applied
+}
+
 /// Скрипт Qwen для выбранного поля: описание площадки генерирует
 /// `generate_description.py` (с хештегами), а текст для превью — отдельный
 /// `generate_preview_text.py` (без хештегов).
@@ -10163,7 +10483,7 @@ fn run_qwen_generated_text(
     run_qwen_text_script(script_name, kind, subtitles, keywords)
 }
 
-/// Запускает локальную модель Qwen3-VL-4B через Python-скрипт для генерации
+/// Запускает локальную модель Qwen3.5-9B через Python-скрипт для генерации
 /// описания с хештегами или текста для превью без хештегов по субтитрам и
 /// ключевым словам.
 fn run_qwen_text_script(
@@ -10219,7 +10539,7 @@ fn run_qwen_text_script(
     Ok(trimmed)
 }
 
-/// Запускает локальную модель Qwen3-VL-4B через Python-скрипт для поиска
+/// Запускает локальную модель Qwen3.5-9B через Python-скрипт для поиска
 /// заставок и рекламных вставок: кандидаты по субтитрам проверяются по кадрам,
 /// а участки без текста длительнее 5 секунд проверяются покадрово отдельно.
 /// Возвращает найденные интервалы в секундах (их может быть несколько);
@@ -11955,6 +12275,196 @@ mod tests {
         );
         settings.youtube.keywords.clear();
         assert!(super::preview_text_keywords(&settings).is_none());
+    }
+
+    #[test]
+    fn dedicated_preview_keywords_override_platform_keywords() {
+        let mut settings = super::PublicationSettings::default();
+        assert!(settings.preview_keywords.is_empty());
+        settings.preview_keywords = "  Мемы и реакции  ".to_owned();
+        settings.tiktok.keywords = "Стример".to_owned();
+        settings.youtube.keywords = "Фильм".to_owned();
+        assert_eq!(
+            super::preview_text_keywords(&settings).as_deref(),
+            Some("Мемы и реакции")
+        );
+
+        settings.preview_keywords = "   ".to_owned();
+        assert_eq!(
+            super::preview_text_keywords(&settings).as_deref(),
+            Some("Стример")
+        );
+
+        let mut part = PartSettings::default();
+        part.publication.preview_keywords = "Только для превью".to_owned();
+        part.publication.tiktok.keywords = "Для описания".to_owned();
+        let saved = part.clone();
+        assert_eq!(saved.publication.preview_keywords, "Только для превью");
+        assert_eq!(
+            super::preview_text_keywords(&saved.publication).as_deref(),
+            Some("Только для превью")
+        );
+    }
+
+    #[test]
+    fn generated_text_is_stored_only_in_requested_item_and_slot() {
+        let first = item_with_parts(&[1, 2], 3);
+        let mut second = QueueItem::default();
+        second.path = "second.mp4".to_owned();
+        let first_id = first.id;
+        let second_id = second.id;
+        let mut queue = vec![first, second];
+
+        // Выбран второй ролик: результат для второго слота первого ролика
+        // должен лечь только туда и не появиться в выбранном втором ролике.
+        let mut selected_parts = queue[1].settings.part_settings.clone();
+        assert!(super::store_generated_text(
+            &mut queue,
+            Some(second_id),
+            &mut selected_parts,
+            first_id,
+            2,
+            super::GeneratedTextTarget::Platform(UploadPlatform::TikTok),
+            "Описание второй нарезки",
+        ));
+        assert_eq!(
+            queue[0].settings.part_settings[1]
+                .publication
+                .tiktok
+                .description,
+            "Описание второй нарезки"
+        );
+        assert!(queue[0].settings.part_settings[0]
+            .publication
+            .tiktok
+            .description
+            .is_empty());
+        assert!(selected_parts[0].publication.tiktok.description.is_empty());
+        assert!(queue[1].settings.part_settings[0]
+            .publication
+            .tiktok
+            .description
+            .is_empty());
+
+        // Для выбранного ролика обновляются и видимая копия, и очередь.
+        let mut selected_parts = queue[1].settings.part_settings.clone();
+        assert!(super::store_generated_text(
+            &mut queue,
+            Some(second_id),
+            &mut selected_parts,
+            second_id,
+            0,
+            super::GeneratedTextTarget::PreviewText,
+            "  Текст для превью  ",
+        ));
+        assert_eq!(
+            selected_parts[0].publication.preview_text,
+            "Текст для превью"
+        );
+        assert_eq!(
+            queue[1].settings.part_settings[0].publication.preview_text,
+            "Текст для превью"
+        );
+        assert!(queue[0].settings.part_settings[1]
+            .publication
+            .preview_text
+            .is_empty());
+        assert_eq!(
+            queue[0].settings.part_settings[1]
+                .publication
+                .tiktok
+                .description,
+            "Описание второй нарезки"
+        );
+
+        // Несуществующая нарезка: результат никуда не записывается.
+        let mut selected_parts = queue[0].settings.part_settings.clone();
+        assert!(!super::store_generated_text(
+            &mut queue,
+            Some(first_id),
+            &mut selected_parts,
+            first_id,
+            9,
+            super::GeneratedTextTarget::Platform(UploadPlatform::YouTube),
+            "Лишний результат",
+        ));
+        assert!(selected_parts
+            .iter()
+            .all(|part| part.publication.youtube.description.is_empty()));
+    }
+
+    #[test]
+    fn generated_preview_is_stored_only_in_requested_item_and_slot() {
+        let first = item_with_parts(&[1, 2], 3);
+        let mut second = QueueItem::default();
+        second.path = "second.mp4".to_owned();
+        let first_id = first.id;
+        let second_id = second.id;
+        let mut queue = vec![first, second];
+        let preview = "C:/generated-preview.png";
+
+        let mut selected_parts = queue[1].settings.part_settings.clone();
+        assert!(super::store_generated_preview(
+            &mut queue,
+            Some(second_id),
+            &mut selected_parts,
+            first_id,
+            2,
+            preview,
+        ));
+        assert_eq!(
+            queue[0].settings.part_settings[1].publication.preview,
+            preview
+        );
+        assert!(queue[0].settings.part_settings[0]
+            .publication
+            .preview
+            .is_empty());
+        assert!(selected_parts[0].publication.preview.is_empty());
+        assert!(queue[1].settings.part_settings[0]
+            .publication
+            .preview
+            .is_empty());
+
+        let mut selected_parts = queue[1].settings.part_settings.clone();
+        assert!(super::store_generated_preview(
+            &mut queue,
+            Some(second_id),
+            &mut selected_parts,
+            second_id,
+            0,
+            preview,
+        ));
+        assert_eq!(selected_parts[0].publication.preview, preview);
+        assert_eq!(
+            queue[1].settings.part_settings[0].publication.preview,
+            preview
+        );
+        assert!(queue[0].settings.part_settings[0]
+            .publication
+            .preview
+            .is_empty());
+    }
+
+    #[test]
+    fn builds_audio_tempo_filter_for_preview_speed() {
+        assert_eq!(super::audio_tempo_filter(1.0), None);
+        assert_eq!(
+            super::audio_tempo_filter(1.5).as_deref(),
+            Some("atempo=1.5000")
+        );
+        assert_eq!(
+            super::audio_tempo_filter(2.0).as_deref(),
+            Some("atempo=2.0000")
+        );
+        assert_eq!(
+            super::audio_tempo_filter(4.0).as_deref(),
+            Some("atempo=2.0,atempo=2.0000")
+        );
+        assert_eq!(
+            super::audio_tempo_filter(5.0).as_deref(),
+            Some("atempo=2.0,atempo=2.0,atempo=1.2500")
+        );
     }
 
     #[test]

@@ -1,16 +1,22 @@
 # -*- coding: utf-8 -*-
-"""Генерация описания и хештегов для ролика через локальную модель Qwen3-VL-4B."""
+"""Генерация описания и хештегов для ролика через локальную модель Qwen3.5-9B."""
 
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
 
 DEFAULT_MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
-DEFAULT_MODEL_NAME = "Qwen3-VL-4B-Instruct-Q4_K_M.gguf"
-DEFAULT_MMPROJ_NAME = "mmproj-Qwen3-VL-4B-F16.gguf"
+DEFAULT_MODEL_NAME = "Qwen3.5-9B-Q4_K_M.gguf"
+DEFAULT_MMPROJ_NAME = "mmproj-F16.gguf"
+# На 6 ГБ видеопамяти 9B-модель целиком не помещается: по умолчанию на GPU
+# выгружается часть слоёв, остальные считает CPU. Можно переопределить
+# переменной окружения VIDEO_STUDIO_QWEN_GPU_LAYERS (-1 — все слои, 0 — CPU).
+DEFAULT_GPU_LAYERS = 20
+GPU_LAYERS_ENV = "VIDEO_STUDIO_QWEN_GPU_LAYERS"
 MAX_SUBTITLES_CHARS = 3500
 MIN_HASHTAGS = 5
 MAX_HASHTAGS = 10
@@ -29,17 +35,21 @@ FALLBACK_HASHTAGS = (
 
 
 def locate_qwen_files(models_dir: Path) -> tuple[Path, Path]:
-    """Находит оба файла модели Qwen3-VL-4B (основную модель и mmproj)."""
+    """Находит файлы модели Qwen3.5-9B (основную модель и mmproj)."""
     if not models_dir.is_dir():
         raise FileNotFoundError(f"Папка моделей не найдена: {models_dir}")
 
     model_path = models_dir / DEFAULT_MODEL_NAME
     if not model_path.is_file():
-        candidates = sorted(
-            path
-            for path in models_dir.glob("*Qwen3-VL*.gguf")
-            if "mmproj" not in path.name.lower()
-        )
+        candidates: list[Path] = []
+        seen: set[str] = set()
+        for pattern in ("*Qwen3.5*.gguf", "*Qwen3*.gguf"):
+            for path in sorted(models_dir.glob(pattern)):
+                key = path.name.lower()
+                if not path.is_file() or "mmproj" in key or key in seen:
+                    continue
+                seen.add(key)
+                candidates.append(path)
         if not candidates:
             raise FileNotFoundError(
                 f"Не найден файл модели {DEFAULT_MODEL_NAME} в {models_dir}"
@@ -48,7 +58,19 @@ def locate_qwen_files(models_dir: Path) -> tuple[Path, Path]:
 
     mmproj_path = models_dir / DEFAULT_MMPROJ_NAME
     if not mmproj_path.is_file():
-        candidates = sorted(models_dir.glob("*mmproj*Qwen3-VL*.gguf"))
+        candidates = []
+        seen = set()
+        for pattern in (
+            "*mmproj*Qwen3.5*.gguf",
+            "*mmproj*Qwen3*.gguf",
+            "*mmproj*.gguf",
+        ):
+            for path in sorted(models_dir.glob(pattern)):
+                key = path.name.lower()
+                if not path.is_file() or key in seen:
+                    continue
+                seen.add(key)
+                candidates.append(path)
         if not candidates:
             raise FileNotFoundError(
                 f"Не найден mmproj-файл {DEFAULT_MMPROJ_NAME} в {models_dir}"
@@ -56,6 +78,53 @@ def locate_qwen_files(models_dir: Path) -> tuple[Path, Path]:
         mmproj_path = candidates[0]
 
     return model_path, mmproj_path
+
+
+def _configured_gpu_layers() -> int:
+    raw = os.environ.get(GPU_LAYERS_ENV, "").strip()
+    if not raw:
+        return DEFAULT_GPU_LAYERS
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_GPU_LAYERS
+    return max(-1, value)
+
+
+def _supports_gpu_offload() -> bool:
+    try:
+        from llama_cpp import llama_cpp as llama_backend
+
+        return bool(llama_backend.llama_supports_gpu_offload())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _offload_attempts() -> list[int]:
+    layers = _configured_gpu_layers()
+    attempts: list[int] = []
+    if layers != 0 and _supports_gpu_offload():
+        attempts.append(layers)
+    attempts.append(0)
+    return attempts
+
+
+def _disable_thinking(llm) -> None:
+    """Явно передаёт enable_thinking=False встроенному шаблону Qwen3.5."""
+    base_handler = getattr(llm, "chat_handler", None)
+    if base_handler is None:
+        handlers = getattr(llm, "_chat_handlers", None) or {}
+        base_handler = handlers.get(getattr(llm, "chat_format", None))
+        if base_handler is None:
+            base_handler = handlers.get("chat_template.default")
+    if base_handler is None:
+        return
+
+    def no_think_handler(**kwargs):
+        kwargs.setdefault("enable_thinking", False)
+        return base_handler(**kwargs)
+
+    llm.chat_handler = no_think_handler
 
 
 def _clean_hashtag(raw: str) -> str | None:
@@ -182,31 +251,29 @@ def generate_with_qwen(
 ) -> str:
     try:
         from llama_cpp import Llama
-        from llama_cpp.llama_chat_format import MTMDChatHandler
     except ImportError as error:
         raise RuntimeError(
             "Не установлен пакет llama-cpp-python. Установите его командой: "
             "python -m pip install llama-cpp-python"
         ) from error
 
-    model_path, mmproj_path = locate_qwen_files(models_dir)
+    model_path, _mmproj_path = locate_qwen_files(models_dir)
     messages = build_messages(subtitles, keywords)
 
+    # Для текстовых запросов проектор изображений не нужен: обычный Llama
+    # использует встроенный шаблон Qwen3.5. Явно отключаем thinking, чтобы
+    # модель отвечала сразу и не тратила время и память на mmproj.
     last_error: Exception | None = None
-    for use_gpu, gpu_layers in ((True, -1), (False, 0)):
+    for gpu_layers in _offload_attempts():
+        llm = None
         try:
-            chat_handler = MTMDChatHandler(
-                clip_model_path=str(mmproj_path),
-                verbose=False,
-                use_gpu=use_gpu,
-            )
             llm = Llama(
                 model_path=str(model_path),
-                chat_handler=chat_handler,
                 n_ctx=4096,
                 n_gpu_layers=gpu_layers,
                 verbose=False,
             )
+            _disable_thinking(llm)
             response = llm.create_chat_completion(
                 messages=messages,
                 max_tokens=256,
@@ -218,13 +285,19 @@ def generate_with_qwen(
         except Exception as error:  # noqa: BLE001
             last_error = error
             continue
+        finally:
+            if llm is not None:
+                try:
+                    llm.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
-    raise RuntimeError(f"Не удалось выполнить запрос к Qwen3-VL-4B: {last_error}")
+    raise RuntimeError(f"Не удалось выполнить запрос к Qwen3.5-9B: {last_error}")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Generate short-video description and hashtags via local Qwen3-VL-4B."
+        description="Generate short-video description and hashtags via local Qwen3.5-9B."
     )
     parser.add_argument(
         "--subtitles-file",
@@ -246,7 +319,7 @@ def main() -> int:
         "--models-dir",
         type=Path,
         default=DEFAULT_MODELS_DIR,
-        help="Directory containing Qwen3-VL-4B GGUF and mmproj files",
+        help="Directory containing Qwen3.5-9B GGUF and mmproj files",
     )
     parser.add_argument(
         "--output",

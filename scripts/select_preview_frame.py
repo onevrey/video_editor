@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Выбор лучшего кадра для превью ролика через локальную модель Qwen3-VL-4B.
+"""Выбор лучшего кадра для превью ролика через локальную модель Qwen3.5-9B.
 
 На вход принимает пронумерованные кадры (JPEG/PNG), уменьшенные FFmpeg до
 ширины ~320 пикселей. Модель получает все кадры одним запросом и возвращает
@@ -11,30 +11,40 @@ from __future__ import annotations
 import argparse
 import base64
 import mimetypes
+import os
 import re
 import sys
 from pathlib import Path
 
 DEFAULT_MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
-DEFAULT_MODEL_NAME = "Qwen3-VL-4B-Instruct-Q4_K_M.gguf"
-DEFAULT_MMPROJ_NAME = "mmproj-Qwen3-VL-4B-F16.gguf"
+DEFAULT_MODEL_NAME = "Qwen3.5-9B-Q4_K_M.gguf"
+DEFAULT_MMPROJ_NAME = "mmproj-F16.gguf"
+# На 6 ГБ видеопамяти 9B-модель целиком не помещается: по умолчанию на GPU
+# выгружается часть слоёв, остальные считает CPU. Можно переопределить
+# переменной окружения VIDEO_STUDIO_QWEN_GPU_LAYERS (-1 — все слои, 0 — CPU).
+DEFAULT_GPU_LAYERS = 20
+GPU_LAYERS_ENV = "VIDEO_STUDIO_QWEN_GPU_LAYERS"
 # Контекст выбран с запасом: 10 кадров шириной ~320 px дают около 2000
 # визуальных токенов плюс короткий текстовый запрос.
 QWEN_CONTEXT_SIZE = 16382
 
 
 def locate_qwen_files(models_dir: Path) -> tuple[Path, Path]:
-    """Находит основную модель Qwen3-VL и mmproj в папке models."""
+    """Находит основную модель Qwen3.5 и mmproj в папке models."""
     if not models_dir.is_dir():
         raise FileNotFoundError(f"Папка моделей не найдена: {models_dir}")
 
     model_path = models_dir / DEFAULT_MODEL_NAME
     if not model_path.is_file():
-        candidates = sorted(
-            path
-            for path in models_dir.glob("*Qwen3-VL*.gguf")
-            if "mmproj" not in path.name.lower()
-        )
+        candidates: list[Path] = []
+        seen: set[str] = set()
+        for pattern in ("*Qwen3.5*.gguf", "*Qwen3*.gguf"):
+            for path in sorted(models_dir.glob(pattern)):
+                key = path.name.lower()
+                if not path.is_file() or "mmproj" in key or key in seen:
+                    continue
+                seen.add(key)
+                candidates.append(path)
         if not candidates:
             raise FileNotFoundError(
                 f"Не найден файл модели {DEFAULT_MODEL_NAME} в {models_dir}"
@@ -43,7 +53,19 @@ def locate_qwen_files(models_dir: Path) -> tuple[Path, Path]:
 
     mmproj_path = models_dir / DEFAULT_MMPROJ_NAME
     if not mmproj_path.is_file():
-        candidates = sorted(models_dir.glob("*mmproj*Qwen3-VL*.gguf"))
+        candidates = []
+        seen = set()
+        for pattern in (
+            "*mmproj*Qwen3.5*.gguf",
+            "*mmproj*Qwen3*.gguf",
+            "*mmproj*.gguf",
+        ):
+            for path in sorted(models_dir.glob(pattern)):
+                key = path.name.lower()
+                if not path.is_file() or key in seen:
+                    continue
+                seen.add(key)
+                candidates.append(path)
         if not candidates:
             raise FileNotFoundError(
                 f"Не найден mmproj-файл {DEFAULT_MMPROJ_NAME} в {models_dir}"
@@ -51,6 +73,35 @@ def locate_qwen_files(models_dir: Path) -> tuple[Path, Path]:
         mmproj_path = candidates[0]
 
     return model_path, mmproj_path
+
+
+def _configured_gpu_layers() -> int:
+    raw = os.environ.get(GPU_LAYERS_ENV, "").strip()
+    if not raw:
+        return DEFAULT_GPU_LAYERS
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_GPU_LAYERS
+    return max(-1, value)
+
+
+def _supports_gpu_offload() -> bool:
+    try:
+        from llama_cpp import llama_cpp as llama_backend
+
+        return bool(llama_backend.llama_supports_gpu_offload())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _offload_attempts() -> list[int]:
+    layers = _configured_gpu_layers()
+    attempts: list[int] = []
+    if layers != 0 and _supports_gpu_offload():
+        attempts.append(layers)
+    attempts.append(0)
+    return attempts
 
 
 def _frame_data_url(frame_path: Path) -> str:
@@ -148,15 +199,24 @@ def choose_best_frame(frame_paths: list[Path], models_dir: Path) -> int:
     model_path, mmproj_path = locate_qwen_files(models_dir)
     messages = build_messages(frame_paths)
 
+    class NoThinkMTMDChatHandler(MTMDChatHandler):
+        """Передаёт шаблону Qwen3.5 enable_thinking=False."""
+
+        def __call__(self, **kwargs):
+            kwargs.setdefault("enable_thinking", False)
+            return super().__call__(**kwargs)
+
     last_error: Exception | None = None
-    for use_gpu, gpu_layers in ((True, -1), (False, 0)):
+    for gpu_layers in _offload_attempts():
         llm = None
         raw_content = ""
         try:
-            chat_handler = MTMDChatHandler(
+            chat_handler = NoThinkMTMDChatHandler(
                 clip_model_path=str(mmproj_path),
                 verbose=False,
-                use_gpu=use_gpu,
+                # Проектор остаётся на CPU: так видеопамять 6-ГБ карты
+                # достаётся слоям языковой модели.
+                use_gpu=False,
             )
             llm = Llama(
                 model_path=str(model_path),
@@ -193,12 +253,12 @@ def choose_best_frame(frame_paths: list[Path], models_dir: Path) -> int:
             return 1
         return choice
 
-    raise RuntimeError(f"Не удалось выполнить запрос к Qwen3-VL-4B: {last_error}")
+    raise RuntimeError(f"Не удалось выполнить запрос к Qwen3.5-9B: {last_error}")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Choose the best preview frame among candidates via Qwen3-VL-4B."
+        description="Choose the best preview frame among candidates via Qwen3.5-9B."
     )
     parser.add_argument(
         "--frames",
@@ -211,7 +271,7 @@ def main() -> int:
         "--models-dir",
         type=Path,
         default=DEFAULT_MODELS_DIR,
-        help="Directory containing Qwen3-VL-4B GGUF and mmproj files",
+        help="Directory containing Qwen3.5-9B GGUF and mmproj files",
     )
     parser.add_argument(
         "--output",
