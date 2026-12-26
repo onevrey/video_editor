@@ -53,6 +53,9 @@ LOGIN_LINK_SELECTORS = (
 # первом открытии кнопка входа часто не успевает прогрузиться, и Gemini
 # остаётся «разлогиненным», хотя cookies в порядке.
 FIRST_LOAD_RELOAD_DELAY_SECS = 4.0
+# Сколько раз обновить только страницу сайта (как кнопкой «Обновить» в браузере),
+# если вход не определился, прежде чем перезапускать сам браузер.
+PAGE_RELOAD_RETRIES = 3
 # Сколько секунд ждём готовую картинку в ответе Gemini.
 IMAGE_RESULT_TIMEOUT_SECS = 240.0
 # Картинка считается готовой, если её адрес не менялся столько секунд.
@@ -724,6 +727,23 @@ class GeminiAssistant:
             prompt, closed = self._wait_prompt_or_login(
                 page, timeout=12.0 if attempt < attempts else 20.0
             )
+            # Не вошли — сначала только обновляем страницу сайта (браузер не
+            # трогаем), и лишь потом перезапускаем браузер.
+            for reload_number in range(1, PAGE_RELOAD_RETRIES + 1):
+                if prompt is not None or closed:
+                    break
+                try:
+                    on_login_page = self._is_login_url(page.url or "")
+                except Exception:  # noqa: BLE001
+                    break
+                if on_login_page:
+                    break
+                _log(
+                    "[i] Gemini не показал вход — обновляю страницу "
+                    f"({reload_number}/{PAGE_RELOAD_RETRIES})…"
+                )
+                self._reload_after_first_load(page)
+                prompt, closed = self._wait_prompt_or_login(page, timeout=12.0)
             if prompt is not None:
                 self._logged_in = True
                 self._save_refreshed_cookies()
