@@ -949,6 +949,8 @@ struct App {
     preview_audio_child: Option<Child>,
     /// Скорость, с которой запущен текущий процесс звука.
     preview_audio_speed: f32,
+    /// Сообщение об отсутствии ffplay уже показано (чтобы не повторять его).
+    ffplay_missing_reported: bool,
     preview_frame_dimensions: Option<(usize, usize)>,
     preview_last_stream_started_at: Instant,
     preview_last_tick: Instant,
@@ -1211,6 +1213,7 @@ impl App {
             preview_sound_on: true,
             preview_audio_child: None,
             preview_audio_speed: 0.0,
+            ffplay_missing_reported: false,
             preview_frame_dimensions: None,
             preview_last_stream_started_at: Instant::now(),
             preview_last_tick: Instant::now(),
@@ -2272,6 +2275,15 @@ impl App {
         };
         let start = start.clamp(0.0, total);
         if start >= total - 0.02 {
+            return;
+        }
+        if !ffplay_available() {
+            if !self.ffplay_missing_reported {
+                self.ffplay_missing_reported = true;
+                self.set_log_message(
+                    "Не найден ffplay (поставляется вместе с FFmpeg): звук предпросмотра недоступен.",
+                );
+            }
             return;
         }
         let speed = self.current_part().speed.clamp(1.0, 5.0) as f64;
@@ -6375,7 +6387,11 @@ fn accounts_cookies_directory(platform: AccountPlatform) -> PathBuf {
 }
 
 fn account_name_from_path(path: &Path) -> String {
-    let stem = path
+    // Путь может быть записан с «\\» или «/» независимо от ОС, поэтому берём
+    // последнюю часть по обоим разделителям.
+    let text = path.to_str().unwrap_or("");
+    let file_name = text.rsplit(['/', '\\']).next().unwrap_or("");
+    let stem = Path::new(file_name)
         .file_stem()
         .and_then(|value| value.to_str())
         .unwrap_or("")
@@ -8541,6 +8557,12 @@ fn decode_preview_rgba(
         ));
     }
     Ok(output.stdout)
+}
+
+/// ffplay (звук предпросмотра) найден в PATH; проверяется один раз за запуск.
+fn ffplay_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| tool_exists("ffplay"))
 }
 
 fn tool_exists(name: &str) -> bool {
