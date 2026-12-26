@@ -11259,13 +11259,8 @@ fn run_gemini_preview_request(
         buffer
     });
     let status = child.wait();
-    if status.is_ok() {
-        // Сессия Gemini удаляется после генерации: профиль браузера нужен
-        // только на время работы окна, cookies аккаунта остаются в json/accounts.
-        if let Some(data_dir) = account_data_directory(AccountPlatform::Gemini, &account.id) {
-            let _ = fs::remove_dir_all(data_dir);
-        }
-    }
+    // Профиль браузера Gemini не удаляется: вход (в том числе выполненный вручную
+    // с подтверждением по телефону) сохраняется в `data/accounts/gemini/<id>`.
     let status = status.map_err(|error| format!("ошибка ожидания Gemini: {error}"))?;
     let _ = stdout_thread.join();
     let errors = stderr_thread.join().unwrap_or_default();

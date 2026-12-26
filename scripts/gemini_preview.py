@@ -6,7 +6,9 @@
 открывает https://gemini.google.com/app под cookies выбранного аккаунта,
 прикрепляет готовое превью, отправляет запрос с текстом из поля «Текст для
 превью» и оставляет окно браузера открытым до тех пор, пока пользователь его
-не закроет; после закрытия окна профиль сессии удаляется. Если Google не
+не закроет. Профиль браузера хранится в папке данных аккаунта и не удаляется:
+если Google потребует пароль или подтверждение по телефону, вход выполняется
+вручную один раз, а дальше сохраняется в профиле. Если Google не
 принял сохранённую сессию, открывается страница входа Google: после входа
 пользователя свежие cookies сохраняются в файл аккаунта и запрос отправляется
 автоматически.
@@ -56,6 +58,14 @@ FIRST_LOAD_RELOAD_DELAY_SECS = 4.0
 # Сколько раз обновить только страницу сайта (как кнопкой «Обновить» в браузере),
 # если вход не определился, прежде чем перезапускать сам браузер.
 PAGE_RELOAD_RETRIES = 3
+# Сколько секунд ждать завершения входа после нажатия кнопки «Войти».
+SIGN_IN_CLICK_TIMEOUT_SECS = 40.0
+ACCOUNT_CHOICE_SELECTORS = (
+    "div[data-identifier]",
+    "[data-email]",
+    "li [role='link'][data-identifier]",
+    "ul li div[role='link']",
+)
 # Сколько секунд ждём готовую картинку в ответе Gemini.
 IMAGE_RESULT_TIMEOUT_SECS = 240.0
 # Картинка считается готовой, если её адрес не менялся столько секунд.
@@ -437,19 +447,6 @@ class GeminiAssistant:
         if save_cookies_txt(self.cookies_path, current):
             _log(f"[i] Cookies Gemini обновлены: {self.cookies_path.name}")
 
-    def _remove_profile_dir(self) -> None:
-        for _ in range(20):
-            if not self.profile_dir.exists():
-                break
-            try:
-                shutil.rmtree(self.profile_dir)
-                break
-            except OSError:
-                try:
-                    time.sleep(0.4)
-                except Exception:
-                    break
-
     def close(self) -> None:
         self._save_refreshed_cookies()
         try:
@@ -467,10 +464,9 @@ class GeminiAssistant:
         self._pw = None
 
     def _restart_browser(self) -> None:
-        """Перезапускает браузер с чистым профилем и теми же cookies."""
+        """Перезапускает браузер с тем же профилем (вход в нём сохраняется)."""
         self._logged_in = False
         self.close()
-        self._remove_profile_dir()
         self._start()
 
     @staticmethod
@@ -510,6 +506,70 @@ class GeminiAssistant:
             except Exception:
                 continue
         return False
+
+    def _click_sign_in_control(self, page) -> bool:
+        """Нажимает видимую кнопку «Войти» на странице Gemini."""
+        pattern = re.compile(LOGIN_TEXT_PATTERN, re.IGNORECASE)
+        for role in ("button", "link"):
+            try:
+                target = self._first_visible(page.get_by_role(role, name=pattern), 8)
+                if target is not None:
+                    target.click(timeout=5000)
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        for selector in LOGIN_LINK_SELECTORS:
+            try:
+                target = self._first_visible(page.locator(selector), 6)
+                if target is not None:
+                    target.click(timeout=5000)
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
+
+    def _choose_google_account(self, page) -> bool:
+        """На странице выбора аккаунта Google нажимает первый аккаунт."""
+        for selector in ACCOUNT_CHOICE_SELECTORS:
+            try:
+                target = self._first_visible(page.locator(selector), 6)
+                if target is not None:
+                    target.click(timeout=5000)
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
+
+    def _sign_in_with_button(self, page):
+        """Нажимает «Войти» и, если открылся выбор аккаунта, выбирает аккаунт.
+
+        Возвращает поле запроса Gemini после входа или None, если войти не вышло.
+        """
+        if not self._click_sign_in_control(page):
+            return None
+        _log("[i] Нажата кнопка «Войти» на странице Gemini.")
+        chosen = False
+        deadline = time.time() + SIGN_IN_CLICK_TIMEOUT_SECS
+        while time.time() < deadline:
+            try:
+                if page.is_closed():
+                    return None
+                url = page.url or ""
+            except Exception:  # noqa: BLE001
+                return None
+            if self._is_login_url(url):
+                if not chosen and self._choose_google_account(page):
+                    chosen = True
+                    _log("[i] Выбран аккаунт на странице входа Google.")
+            elif self._is_gemini_app_url(url):
+                prompt = self._find_prompt(page)
+                if prompt is not None and not self._is_logged_out(page):
+                    return prompt
+            try:
+                page.wait_for_timeout(500)
+            except Exception:  # noqa: BLE001
+                return None
+        return None
 
     def _is_logged_out(self, page) -> bool:
         """Страница Gemini открыта без входа в аккаунт?
@@ -592,19 +652,6 @@ class GeminiAssistant:
                 f"URL: {page.url}\nReason: {reason}\n", encoding="utf-8"
             )
         except Exception:
-            pass
-
-    def cleanup_session(self) -> None:
-        """Удаляет профиль браузера Gemini после завершения генерации.
-
-        Свежие cookies аккаунта сохранены в json/accounts/gemini, а сам профиль
-        браузера удаляется.
-        """
-        self._remove_profile_dir()
-        try:
-            if self.data_dir.is_dir() and not any(self.data_dir.iterdir()):
-                self.data_dir.rmdir()
-        except OSError:
             pass
 
     def _start_page(self):
@@ -727,6 +774,12 @@ class GeminiAssistant:
             prompt, closed = self._wait_prompt_or_login(
                 page, timeout=12.0 if attempt < attempts else 20.0
             )
+            # Страница Gemini открылась без входа (видна кнопка «Войти») —
+            # нажимаем её: с cookies Google сразу пускает в аккаунт.
+            if prompt is None and not closed:
+                prompt = self._sign_in_with_button(page)
+                if prompt is not None:
+                    _log("[OK] Вход в Gemini выполнен кнопкой «Войти».")
             # Не вошли — сначала только обновляем страницу сайта (браузер не
             # трогаем), и лишь потом перезапускаем браузер.
             for reload_number in range(1, PAGE_RELOAD_RETRIES + 1):
@@ -757,7 +810,7 @@ class GeminiAssistant:
             if attempt < attempts:
                 _log(
                     f"[i] Cookie-вход в Gemini не сработал (попытка {attempt}/{attempts}) — "
-                    "перезапускаю браузер с тем же аккаунтом…"
+                    "перезапускаю браузер с тем же профилем…"
                 )
                 continue
 
@@ -1492,7 +1545,6 @@ def run_request(payload: dict) -> int:
         return 1
     finally:
         assistant.close()
-        assistant.cleanup_session()
     return 0
 
 
