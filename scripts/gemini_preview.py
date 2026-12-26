@@ -1476,6 +1476,10 @@ class GeminiAssistant:
         return True
 
     CONVERSATION_MENU_SELECTORS = (
+        # Кнопка «⋮» у диалога: появляется при наведении мыши, внутри неё
+        # значок more_vert.
+        "button:has(mat-icon[fonticon='more_vert'])",
+        "button:has(mat-icon[data-mat-icon-name='more_vert'])",
         "button[data-test-id='actions-menu-button']",
         "button[aria-label*='меню' i]",
         "button[aria-label*='menu' i]",
@@ -1528,16 +1532,24 @@ class GeminiAssistant:
             entry = page.locator(f"a[href*='{chat_id}']").first
             entry.wait_for(state="attached", timeout=8000)
             entry.hover(timeout=3000, force=True)
-            container = entry.locator(
-                "xpath=ancestor::*[contains(@class,'conversation')][1]"
-            )
-            if container.count() == 0:
-                container = entry.locator("xpath=..")
-            container.hover(timeout=3000, force=True)
         except Exception:  # noqa: BLE001
             _log("[i] Диалог Gemini не удалён: его нет в списке слева.")
             return False
-        if not self._click_first(page, self.CONVERSATION_MENU_SELECTORS, container):
+        # Кнопка «⋮» лежит в той же строке списка, что и ссылка на диалог:
+        # поднимаемся по предкам (строка списка может быть на 1–5 уровней выше),
+        # наводим мышь на строку, чтобы кнопка появилась, и нажимаем её.
+        menu_opened = False
+        for level in range(1, 6):
+            try:
+                container = entry.locator(f"xpath=ancestor::*[{level}]")
+                container.hover(timeout=2000, force=True)
+                page.wait_for_timeout(250)
+            except Exception:  # noqa: BLE001
+                continue
+            if self._click_first(page, self.CONVERSATION_MENU_SELECTORS, container):
+                menu_opened = True
+                break
+        if not menu_opened:
             _log("[i] Диалог Gemini не удалён: не найдено меню диалога.")
             return False
         try:
